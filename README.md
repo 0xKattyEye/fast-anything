@@ -12,113 +12,155 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555" alt="MIT or Apache-2.0"></a>
 </p>
 
-<br>
-
-<p align="center">Sponsored by</p>
-
 <p align="center">
+  Sponsored by&nbsp;
   <a href="https://neon.com">
     <picture>
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/neon-light.svg">
-      <img src="docs/assets/neon-dark.svg" alt="Neon" width="150">
+      <img src="docs/assets/neon-dark.svg" alt="Neon" width="100" align="middle">
     </picture>
   </a>
 </p>
 
 <p align="center">
-  <a href="#get-started">Get started</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/agents.md">MCP &amp; skills</a> · <a href="docs/languages.md">Languages</a>
+  <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#ai-agents-and-mcp">AI agents</a> · <a href="#cross-language-optimization">Porting</a> · <a href="#supported-languages">Languages</a> · <a href="#documentation">Docs</a>
 </p>
 
 # Fast Anything 4.5
 
 **Fast Anything is an open-source profiler and code optimizer for developers and AI coding agents.**
 
-Give it a command you already run. It finds bottlenecks and tests changes in a copy of your project. It can try built-in optimizations or verify a patch you or your agent wrote. You see the diff, how much time and memory each version used, and whether the outputs matched.
+Give it a command you already run. Fast Anything finds bottlenecks and tests changes in a copy of your project. Compare runtime, memory and output side by side, then review the diff and choose what to apply.
 
-Run it in your terminal or connect your coding agent. Fast Anything includes **[15 MCP tools](docs/agents.md#tool-map)** and **[5 skills](docs/agents.md#included-skills)** that guide agents through profiling, optimization and verification. You decide which changes to apply.
-
-<!-- cli45 -->
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/terminal-v4.5.png">
-    <img src="docs/assets/terminal-v4.5.gif" width="960" alt="Fast Anything 4.5 runs Make it faster, compares three changes and asks before applying the winning patch">
+    <img src="docs/assets/terminal-v4.5.gif" width="960" alt="Fast Anything compares three edits to an invoice report, shows the winning diff and asks before applying it">
   </picture>
 </p>
 
-Recorded in the 4.5 terminal menu with waiting time shortened. To try it from a built checkout, run `node dist/cli.js --cwd examples/ts-invoices` and choose **Make it faster**. Results vary by machine.
+<p align="center"><em>Recorded in the 4.5 terminal menu with waiting time shortened. <a href="#quick-start">Run the invoice example</a>.</em></p>
 
-## Get started
+## Quick start
 
-Once 4.5.0 is published, use Node.js 24.14 or newer, npm and Git. The native worker and profiler are distributed separately for each supported platform.
+With Node.js 24.14+, npm and Git, install the current public release and open the menu from your project directory.
 
 ```sh
-npm install --global @el4cteo/fast-anything@4.5.0
-fast --version
-fast inspect --cwd ../my-app
+npm install --global @el4cteo/fast-anything
+fast
 ```
 
-To try 4.5.0 before publication, build from source with Rust 1.101+ and a native linker. [Windows setup](docs/windows.md) · [Upgrading from 4.0.1](docs/migrating-from-v4.md)
+Choose **Try an example** to explore the CLI or **Make it faster** to test a command from your project. Check your version with `fast --version`. Until 4.5.0 is published, use the source build below to try it.
+
+> [!IMPORTANT]
+> Run trusted commands on disposable data. Even in a project copy, commands have your permissions and can reach external services. [Safety guide](docs/safety.md)
+
+<details>
+<summary><strong>Build from source</strong> and run the invoice example</summary>
+
+From the 4.5 checkout, with Rust 1.101+ and a native linker installed, run the following commands. [Windows setup](docs/windows.md)
 
 ```sh
 npm ci
 npm run build
-node dist/cli.js --version
+node dist/cli.js --cwd examples/ts-invoices
 ```
 
-The version should be `4.5.0`. Run `node dist/cli.js` to open the menu.
+Choose **Make it faster** and select **invoices**. Review the patch before applying it. For the other examples below, replace `fast` with `node dist/cli.js` from the repository root and use `--cwd` to select your project.
 
-> [!IMPORTANT]
-> Workloads and checks run with your permissions. Use trusted code and disposable data. A private copy can still reach external services. [Read the safety guide](docs/safety.md).
+</details>
 
-### Profile a project
+## Features
 
-Use a project that has an npm script called `bench`. Configure the project's build before scanning if your command runs compiled output.
+| What you want to know | What Fast Anything checks |
+| --- | --- |
+| Where does the time go? | [Profile a command](docs/cli.md) and trace expensive calls, repeated work, startup and child processes. |
+| Can this code run faster? | [Try built-in edits or your own patch](docs/search.md) in a private copy. Compare repeated runs against the original and an unchanged control. |
+| Does the change preserve behavior? | Run project checks, compare outputs and [replay calls](docs/call-replay.md) where supported. |
+| What does the speedup cost? | Track CPU time, peak memory, I/O and available GPU counters. Set [resource limits](docs/limits.md) or check for [memory growth](docs/leaks-node.md). |
+| Will it hold up on larger inputs? | [Scale the workload](docs/scale.md), [compare saved scans](docs/compare.md) and [measure timing noise](docs/noise.md). |
+| Which change caused a slowdown? | [Compare Git revisions](docs/regressions.md) or [review a pull request](docs/pull-requests.md) locally. |
+
+For a Python project with a repeatable `report.py` command, start with a profile and try a same-language edit.
 
 ```sh
-fast scan --cwd ../my-app --script bench
-fast context --cwd ../my-app
+fast scan -- python report.py
+fast optimize --native --confirm -- python report.py
+fast diff
 ```
 
-Look at the measured process and any gaps in coverage. If a wrapper waits on another executable, investigate that child before editing the wrapper. [Search for a change or verify your own edit](docs/search.md).
+`--confirm` retests the selected patch in fresh copies. If the evidence is inconclusive, Fast Anything can finish without a winner. Review the diff before using `fast apply`. Use `fast undo` to revert an applied patch.
 
-### Try a built-in edit from source
+## AI agents and MCP
+
+Fast Anything includes **[15 MCP tools](docs/agents.md#tool-map)** for measuring and editing code and **[5 skills](docs/agents.md#included-skills)** that guide your agent through each decision.
+
+From the project directory, print the configuration for your MCP client.
 
 ```sh
-node dist/cli.js optimize --cwd examples/ts-invoices --native --confirm --runs 13 --budget 3m
-node dist/cli.js diff --cwd examples/ts-invoices
-node dist/cli.js report --cwd examples/ts-invoices
+fast mcp --config json
 ```
 
-A trial can also end with no winner. Confirmation uses new copies and a fresh run order. It may reuse inputs, so test the chosen change on independent cases before shipping.
+Add the generated entry to your client’s settings. Use `--config toml` for TOML clients. [Agent setup](docs/agents.md)
 
-## What’s new in 4.5
+| Skill | Try asking your agent |
+| --- | --- |
+| [fast-anything](skills/fast-anything/SKILL.md) | “Find a repeatable command that represents our invoice export. Tell me what you would measure.” |
+| [fast-profile](skills/fast-profile/SKILL.md) | “Why is the export slow? Show me the most expensive call and its callers. Leave the code unchanged.” |
+| [fast-optimize](skills/fast-optimize/SKILL.md) | “Speed up the export. Try reusing the currency formatter and check that every invoice total still matches.” |
+| [fast-resources](skills/fast-resources/SKILL.md) | “Check whether memory keeps growing across repeated exports or just peaks during one run.” |
+| [fast-verify](skills/fast-verify/SKILL.md) | “Compare my patch with the original. Show me the timing uncertainty, peak memory and failed checks before I decide.” |
 
-- Ask `fast_diagnose` for the first useful finding, its limitations and a next step. Review estimated verification costs before spending the rest of the session.
-- Use [scale](docs/scale.md) to track costs as inputs grow, [compare](docs/compare.md) to review saved scans and [noise](docs/noise.md) to estimate timing variation.
-- [Test several files together](docs/search.md#work-on-several-source-files-with-one-command) with `--whole`. [Confirm a selected patch](docs/search.md#confirm-one-patch-after-selection) before applying it.
+## Cross-language optimization
 
-## Use with a coding agent
+> Should I optimize this Python function in place or move it to Rust?
 
-```sh
-fast mcp --config json --cwd ../my-app
-```
+Fast Anything measures how much of the total runtime the function accounts for. Your agent can use that evidence to estimate the maximum possible speedup and weigh it against data conversion, build requirements and maintenance.
 
-Start with `fast_inspect` and `{"compact":true}`. Request full results for raw samples.
+If you choose a port, the agent can prepare just that function in a private copy. Compare the full command, including startup and data transfer, against the original and a same-language alternative. [How agents evaluate a port](skills/fast-optimize/references/porting.md)
 
-[Agent setup](docs/agents.md) · [Start](skills/fast-anything/SKILL.md) · [Profile](skills/fast-profile/SKILL.md) · [Optimize](skills/fast-optimize/SKILL.md) · [Resources](skills/fast-resources/SKILL.md) · [Verify](skills/fast-verify/SKILL.md)
+## Supported languages
+
+<p align="center">
+  <img src="docs/assets/languages/python.svg" alt="Python" title="Python" width="36" height="36">
+  <img src="docs/assets/languages/javascript.svg" alt="JavaScript" title="JavaScript" width="36" height="36">
+  <img src="docs/assets/languages/typescript.svg" alt="TypeScript" title="TypeScript" width="36" height="36">
+  <img src="docs/assets/languages/go.svg" alt="Go" title="Go" width="36" height="36">
+  <img src="docs/assets/languages/c.svg" alt="C" title="C" width="36" height="36">
+  <img src="docs/assets/languages/cplusplus.svg" alt="C++" title="C++" width="36" height="36">
+  <img src="docs/assets/languages/csharp.svg" alt="C#" title="C#" width="36" height="36">
+  <img src="docs/assets/languages/java.svg" alt="Java" title="Java" width="36" height="36">
+  <img src="docs/assets/languages/kotlin.svg" alt="Kotlin" title="Kotlin" width="36" height="36">
+  <img src="docs/assets/languages/php.svg" alt="PHP" title="PHP" width="36" height="36">
+  <img src="docs/assets/languages/ruby.svg" alt="Ruby" title="Ruby" width="36" height="36">
+  <img src="docs/assets/languages/swift.svg" alt="Swift" title="Swift" width="36" height="36">
+</p>
+
+Fast Anything recognizes **62 source families**. The checks available depend on the language, function signature and installed tools.
+
+| Coverage | Languages and runtimes |
+| --- | --- |
+| Integrated call replay, generated inputs and write checks | Python, plus JavaScript and TypeScript on Node.js |
+| Automatic call probes for compatible functions | 47 additional families including Rust, Go, C, C++, C#, Java, Kotlin, PHP, Ruby, Swift, Lua and Luau |
+| Example drivers or recorded inputs | 12 more families including SQL, WebAssembly and Solidity |
+
+You can compare **any runnable command with repeatable output**. Function profiling and automatic edits vary by language. Run `fast languages --language rust` to inspect one language or `fast doctor` to check your local setup. [Full support matrix](docs/languages.md)
 
 ## Documentation
 
-- [Upgrade guide](docs/migrating-from-v4.md) · [CLI reference](docs/cli.md) · [Supported languages](docs/languages.md) · [Call replay](docs/call-replay.md)
-- [Memory leaks](docs/leaks-node.md) · [Build size](docs/size.md) · [Resource limits](docs/limits.md) · [Local services](docs/services.md)
-- [Project checks](docs/checks.md) · [Pull requests](docs/pull-requests.md) · [Regression testing](docs/regressions.md) · [Testing and packaging](docs/testing.md)
-- [Changelog](CHANGELOG.md)
+- **Getting started** · [CLI reference](docs/cli.md) · [Upgrade from 4.0.1](docs/migrating-from-v4.md) · [4.5 release notes](CHANGELOG.md#450)
+- **Optimization** · [Search and verification](docs/search.md) · [Call replay](docs/call-replay.md) · [TypeScript projects](docs/typescript.md)
+- **Monitoring** · [Memory leaks](docs/leaks-node.md) · [Build size](docs/size.md) · [Resource limits](docs/limits.md) · [Local services](docs/services.md)
+- **Development** · [Project checks](docs/checks.md) · [Pull requests](docs/pull-requests.md) · [Regression testing](docs/regressions.md) · [Testing and packaging](docs/testing.md)
 
-## Community
+## Community and sponsors
 
-[Contributors](CONTRIBUTORS.md) · [Report an issue](https://github.com/EL4CTEO/fast-anything/issues)
+[Meet the contributors](CONTRIBUTORS.md) · [Report an issue](https://github.com/EL4CTEO/fast-anything/issues) · [Sponsor development](https://github.com/sponsors/EL4CTEO)
 
-## Star history
+[Neon](https://neon.com) sponsors Fast Anything through its open source program.
+
+<details>
+<summary>Star history</summary>
 
 <a href="https://www.star-history.com/#EL4CTEO/fast-anything&amp;Date">
   <picture>
@@ -127,11 +169,7 @@ Start with `fast_inspect` and `{"compact":true}`. Request full results for raw s
   </picture>
 </a>
 
-## Sponsors
-
-[Neon](https://neon.com) sponsors Fast Anything through its open source program.
-
-Fast Anything is free and open source. If it saves you time, [sponsoring](https://github.com/sponsors/EL4CTEO) keeps it maintained.
+</details>
 
 ## License
 
