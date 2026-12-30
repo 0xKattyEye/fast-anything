@@ -1,15 +1,16 @@
 # Archived Fast Anything V5 benchmarks
 
-These observations describe a private development checkout labeled 5.0.0. The released code and its dependencies can differ. See the [evaluation protocol](../evaluation.md) for how to test a new version.
+These are archived Windows x64 observations from a private 5.0.0 development build. The released code and its dependencies can differ. See the [evaluation protocol](../evaluation.md) for how to test a new version.
 
 ## Verified edits
 
-We scanned **14 projects on Windows x64**. Two custom edits passed twice with identical output. The repeat trials used 15 runs each for the original, an unchanged control and the edit.
+We scanned **14 projects on Windows x64**. Two custom edits passed twice with identical output. The repeat trials used 15 runs each for the original, an unchanged control and the edit. The separate invoice demo used a built-in edit and 13 runs per group. Memory refers to peak Windows job commit. [Raw samples](v5-trials.json)
 
 | Workload | Original | Edited | Speedup | 95% interval | Peak memory change |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | DuckDB · Five reports from one CSV | 0.947 s | 0.325 s | **2.92×** | 2.61–3.13× | -12.0% |
 | Fast Anything · Inspect a 238-file build | 0.716 s | 0.604 s | **1.19×** | 1.14–1.25× | +3.8% |
+| Invoice demo · Format and filter an invoice report | 0.859 s | 0.133 s | **6.47×** | 6.26–6.75× | -25.7% |
 
 ## Original workloads
 

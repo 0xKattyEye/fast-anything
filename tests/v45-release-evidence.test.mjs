@@ -9,7 +9,6 @@ const inputs = () => [
   ...['trials', 'projects', 'pull-requests'].map((name) =>
     JSON.parse(read('docs/benchmarks/v5-' + name + '.json')),
   ),
-  read('README.md'),
   read('docs/benchmarks/v5-study.md'),
 ];
 

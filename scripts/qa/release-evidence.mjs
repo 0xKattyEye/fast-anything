@@ -26,10 +26,10 @@ function median(samples, runs) {
   return samples.toSorted((a, b) => a - b)[Math.floor(runs / 2)];
 }
 
-export function verifyEvidence(trials, projects, reviews, readme, study) {
+export function verifyEvidence(trials, projects, reviews, study) {
   assert.equal(trials.version, '5.0.0');
   assert.equal(trials.units, 'seconds');
-  assert.match(readme, /archived Windows x64 observations from a private 5\.0\.0 development build/i);
+  assert.match(study, /archived Windows x64 observations from a private 5\.0\.0 development build/i);
   assert.deepEqual(
     trials.comparisons.map((p) => p.id),
     ['duckdb', 'self', 'invoices'],
@@ -61,8 +61,7 @@ export function verifyEvidence(trials, projects, reviews, readme, study) {
     ]
       .join(' | ')
       .trim();
-    assert.ok(rows(readme).includes(row), 'README needs ' + row);
-    if (project.id !== 'invoices') assert.ok(rows(study).includes(row), 'Study needs ' + row);
+    assert.ok(rows(study).includes(row), 'Study needs ' + row);
   }
 
   assert.equal(projects.projects.length, 14);
@@ -91,7 +90,6 @@ if (import.meta.main) {
     archive('trials'),
     archive('projects'),
     archive('pull-requests'),
-    read('README.md'),
     read('docs/benchmarks/v5-study.md'),
   );
   console.log('Checked 6 archived comparisons, 64 recorded resource observations and 10 PR outcomes.');
