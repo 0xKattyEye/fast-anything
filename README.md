@@ -31,7 +31,11 @@
 
 # Fast Anything 4.5
 
-Find where a command spends time, try a change in a private copy and compare the results. Review the diff, output checks, timing uncertainty and memory cost before you decide what to apply. Use the CLI or connect a coding agent through MCP.
+**Fast Anything is an open-source profiler and code optimizer for developers and AI coding agents.**
+
+Give it a command you already run. It finds bottlenecks and tests changes in a copy of your project. It can try built-in optimizations or verify a patch you or your agent wrote. You see the diff, how much time and memory each version used, and whether the outputs matched.
+
+Run it in your terminal or connect your agent through [MCP](docs/agents.md). You decide which changes to apply.
 
 <!-- cli45 -->
 <p align="center">
