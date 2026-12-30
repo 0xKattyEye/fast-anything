@@ -47,10 +47,12 @@ With Node.js 24.14+, npm and Git, install the current public release and open th
 
 ```sh
 npm install --global @el4cteo/fast-anything
-fast
+fast-anything
 ```
 
-Choose **Try an example** to explore the CLI or **Make it faster** to test a command from your project. Check your version with `fast --version`. Until 4.5.0 is published, use the source build below to try it.
+Choose **Try an example** to explore the CLI or **Make it faster** to test a command from your project. Check your version with `fast-anything --version`.
+
+The examples below use the `fast` alias included in 4.5. If npm installs 4.0.1, use the source build below to try 4.5.
 
 > [!IMPORTANT]
 > Run trusted commands on disposable data. Even in a project copy, commands have your permissions and can reach external services. [Safety guide](docs/safety.md)
@@ -115,7 +117,7 @@ Add the generated entry to your client’s settings. Use `--config toml` for TOM
 
 > Should I optimize this Python function in place or move it to Rust?
 
-Fast Anything measures how much of the total runtime the function accounts for. Your agent can use that evidence to estimate the maximum possible speedup and weigh it against data conversion, build requirements and maintenance.
+When a function profile is available, your agent can use the measured share of runtime to estimate how much a port could speed up the whole command. It can weigh that potential gain against data conversion, build requirements and maintenance.
 
 If you choose a port, the agent can prepare just that function in a private copy. Compare the full command, including startup and data transfer, against the original and a same-language alternative. [How agents evaluate a port](skills/fast-optimize/references/porting.md)
 
@@ -136,15 +138,16 @@ If you choose a port, the agent can prepare just that function in a private copy
   <img src="docs/assets/languages/swift.svg" alt="Swift" title="Swift" width="36" height="36">
 </p>
 
-Fast Anything recognizes **62 source families**. The checks available depend on the language, function signature and installed tools.
+Fast Anything can compare any command with repeatable output. For individual functions, **17 source families** have built-in profiling or an optional profiler adapter. The CLI recognizes 62 source families in total.
 
-| Coverage | Languages and runtimes |
-| --- | --- |
-| Integrated call replay, generated inputs and write checks | Python, plus JavaScript and TypeScript on Node.js |
-| Automatic call probes for compatible functions | 47 additional families including Rust, Go, C, C++, C#, Java, Kotlin, PHP, Ruby, Swift, Lua and Luau |
-| Example drivers or recorded inputs | 12 more families including SQL, WebAssembly and Solidity |
+| Languages and runtimes | Function profiling | Call verification |
+| --- | --- | --- |
+| **3** · Python, JavaScript and TypeScript (Node.js for JS/TS) | Built in | Replay, generated inputs and checks for observed writes |
+| **14** · Blood, C, C++, C#, CUDA (host code), Go, Java, Kotlin, PHP, PowerShell, R, Ruby, Rust and Swift | Optional adapter | Automatic probes for eligible functions |
+| **33** · Includes Dart, GDScript, Lua, Luau, Scala and Zig | Bring your own profiler | Automatic probes for eligible functions |
+| **12** · Includes SQL, Solidity and WebAssembly | Bring your own profiler | Supply a driver for calls or use stdin cases for the whole command |
 
-You can compare **any runnable command with repeatable output**. Function profiling and automatic edits vary by language. Run `fast languages --language rust` to inspect one language or `fast doctor` to check your local setup. [Full support matrix](docs/languages.md)
+Coverage depends on your toolchain and the functions your command reaches. Automatic edits vary by language. Check one language with `fast languages --language rust` or inspect installed tools with `fast doctor`. [Full support matrix](docs/languages.md)
 
 ## Documentation
 
