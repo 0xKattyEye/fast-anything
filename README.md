@@ -37,11 +37,11 @@ Find where a command spends time, try a change in a private copy and compare the
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/terminal-v4.5.png">
-    <img src="docs/assets/terminal-v4.5.gif" width="960" alt="Fast Anything 4.5 tests an edit on the bundled invoice example, confirms it and shows the diff">
+    <img src="docs/assets/terminal-v4.5.gif" width="960" alt="Fast Anything 4.5 runs Make it faster, compares three changes and asks before applying the winning patch">
   </picture>
 </p>
 
-The animation is a condensed replay of the [invoice example](#try-a-built-in-edit-from-source). Results vary by machine.
+Recorded in the 4.5 terminal menu with waiting time shortened. To try it from a built checkout, run `node dist/cli.js --cwd examples/ts-invoices` and choose **Make it faster**. Results vary by machine.
 
 ## Get started
 
