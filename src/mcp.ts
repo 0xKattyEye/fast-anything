@@ -68,12 +68,12 @@ function listed(schema: z.ZodType, description: string) {
     const pick =
       ' Pick argv (no shell), fast.toml workload' +
       scenario +
-      ' or package.json script (optional workspace name or path).';
+      ' or package.json script (workspace name/path optional).';
     description = description.replace(/^[^\n]+/, (primary) => primary + pick);
   }
   if (json.properties?.gain && json.properties.slowdown) {
     grouped.push('gain', 'slowdown');
-    description += ' Minimum gain and allowed slowdown are fractions (0.05 = 5%).';
+    description += ' Min gain and max slowdown are fractions (0.05 = 5%).';
   }
   for (const key of grouped) {
     const field = json.properties?.[key];
@@ -160,7 +160,7 @@ export async function serve(root: string, legacy = false) {
       compact: brief,
     });
     const description =
-      'Start here for speed. Profile a trusted command in a copy. Get ranked experiments and verification args. For compiled projects, set [checks].build in fast.toml first. Optional test and budget in seconds. Example argv ["node","bench.mjs"].';
+      'Profile a trusted command in a copy for ranked experiments and verification args. For compiled projects set [checks].build in fast.toml. Optional test and budget (seconds).';
     const annotations = {
       title: 'Diagnose a workload',
       readOnlyHint: false,
@@ -318,10 +318,10 @@ export async function serve(root: string, legacy = false) {
       catalog.push({ name, ...listing, annotations });
     }
   }
-  add('doctor', 'List local runtimes and compilers.', {}, true);
+  add('doctor', 'Check local tools and profiling support.', {}, true);
   add(
     'languages',
-    'List families or pass a language/extension for PATH and replay details.',
+    'List profiling, replay and PATH matches by language or extension.',
     { language: s.language },
     true,
   );

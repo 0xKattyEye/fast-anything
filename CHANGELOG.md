@@ -6,6 +6,8 @@ See the [upgrade guide](docs/migrating-from-v4.md), [agent setup](docs/agents.md
 
 ### Profiling and diagnosis
 
+- Align `languages` and `doctor` with the 21 source families that have built-in function timing. Vue and Svelte expose component calls and profile generated JavaScript on Node.
+- The JSON inventory now reports `profile` as `builtin`, `node` or `custom`. Use `replay` to distinguish integrated replay, automatic probes and drivers. Ruby call replay now works with JSON 3.
 - Add `fast_diagnose` alongside the 14 existing MCP tools. Report measured child process costs where available, gaps in function coverage and steps for investigating wrappers.
 - Compare saved scans, inspect input scaling and estimate timing noise with `compare`, `scale` and `noise`.
 - Separate build time from runtime. Report repeated inputs by call site, costly imports, callers and incomplete samples. Represent unavailable call counts as null.

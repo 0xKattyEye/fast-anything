@@ -138,16 +138,19 @@ If you choose a port, the agent can prepare just that function in a private copy
   <img src="docs/assets/languages/swift.svg" alt="Swift" title="Swift" width="36" height="36">
 </p>
 
-Fast Anything can compare any command with repeatable output. For individual functions, **17 source families** have built-in profiling or an optional profiler adapter. The CLI recognizes 62 source families in total.
+Fast Anything recognizes **62 source families**. It includes **function profiling for 21** and can check calls in **50**, including Vue and Svelte components rendered on Node.js.
 
 | Languages and runtimes | Function profiling | Call verification |
 | --- | --- | --- |
 | **3** · Python, JavaScript and TypeScript (Node.js for JS/TS) | Built in | Replay, generated inputs and checks for observed writes |
-| **14** · Blood, C, C++, C#, CUDA (host code), Go, Java, Kotlin, PHP, PowerShell, R, Ruby, Rust and Swift | Optional adapter | Automatic probes for eligible functions |
-| **33** · Includes Dart, GDScript, Lua, Luau, Scala and Zig | Bring your own profiler | Automatic probes for eligible functions |
-| **12** · Includes SQL, Solidity and WebAssembly | Bring your own profiler | Supply a driver for calls or use stdin cases for the whole command |
+| **18** · Blood, C, C++, C#, CUDA (host code), Dart, Go, Java, Kotlin/JVM, Lua, PHP, PowerShell, R, Ruby, Rust, Scala, Shell (Bash 5+) and Swift | Built in | Automatic probes for eligible functions |
+| **2** · Vue and Svelte | Node.js profiles the generated JavaScript | Automatic probes in eligible component scripts during server-side rendering |
+| **27** · Includes GDScript, Julia, Luau and Zig | Custom profiler | Automatic probes for eligible functions |
+| **12** · Includes SQL, Solidity and WebAssembly | Custom profiler | Supply a driver for calls or use stdin cases for the whole command |
 
-Coverage depends on your toolchain and the functions your command reaches. Automatic edits vary by language. Check one language with `fast languages --language rust` or inspect installed tools with `fast doctor`. [Full support matrix](docs/languages.md)
+Built-in profilers use your local runtime or compiler. A scan can capture a call even when it only measures the whole command. For any language, you can compare a repeatable command with observable results. Automatic edits vary by language.
+
+Run `fast languages --language rust` for one language or `fast doctor --details` to check local tools. [Language requirements and examples](docs/languages.md)
 
 ## Documentation
 

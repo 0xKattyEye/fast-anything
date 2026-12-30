@@ -9,13 +9,42 @@ import { best, currentAttempt } from './state.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+function profileSummary() {
+  const names = coverage.profile.map((id) =>
+    id === 'cuda' ? 'CUDA (host)' : id === 'shell' ? 'Shell (Bash 5+)' : languageName(id),
+  );
+  return `Built-in function profiling for ${names.length} source families · ${names.join(' · ')}`;
+}
+
+function componentSummary() {
+  return (
+    coverage.components.map(languageName).join(' and ') +
+    ' · Node times generated JavaScript. Server-side renders can capture component calls.'
+  );
+}
+
 export function languagesView(root: string, name?: string): View {
   const languageSupport = languageInfo(name);
   const one = name ? languageSupport[0] : undefined;
   const message = one
     ? [
-        one.language + ' · ' + one.extensions.map((ext) => '.' + ext).join(' '),
-        'Profile · ' + one.profile + '   Replay · ' + one.replay,
+        languageName(one.language) + ' · ' + one.extensions.map((ext) => '.' + ext).join(' '),
+        'Function profiling · ' +
+          (
+            {
+              builtin: 'Built in',
+              node: 'Generated JavaScript on Node',
+              custom: 'Custom profiler',
+            } as const
+          )[one.profile],
+        'Call verification · ' +
+          (
+            {
+              integrated: 'Integrated replay',
+              automatic: 'Automatic probe for eligible functions',
+              driver: 'Driver or stdin cases',
+            } as const
+          )[one.replay],
         'Tools on PATH · ' + (one.onPath.join(', ') || 'none of ' + one.tools.join(', ')),
         one.note,
         ...(one.example ? ['From the package root · ' + one.example] : []),
@@ -23,7 +52,9 @@ export function languagesView(root: string, name?: string): View {
       ].join('\n')
     : [
         coverage.sources.length + ' recognized source families',
-        'Integrated replay · ' + coverage.replay.join(', '),
+        profileSummary(),
+        componentSummary(),
+        'Integrated replay · ' + coverage.replay.map(languageName).join(', '),
         'Additional automatic probes for eligible functions · ' + coverage.callProbes.length,
         'Source families with example drivers or stdin cases · ' +
           languageSupport.filter((row) => row.replay === 'driver' && row.example).length,
@@ -49,16 +80,22 @@ export async function doctorView(root: string, progress: Progress, signal?: Abor
     languageSupport,
     support: coverage,
     message:
-      'Replay    Python · JavaScript · TypeScript\nCalls     ' +
+      'Profile   ' +
+      profileSummary() +
+      '\nNode      ' +
+      componentSummary() +
+      '\nReplay    ' +
+      coverage.replay.map(languageName).join(' · ') +
+      '\nCalls     ' +
       coverage.callProbes.map(languageName).join(' · ') +
-      ' (eligible functions)\nDriver    --calls with fast-replay.json for other languages\nInputs    --inputs cases.json --focus FILE -- COMMAND for stdin and stdout\nProfile   Ruby · PHP · Go · Java · Kotlin · C · C++ · C# · CUDA · Swift · R · PowerShell · Blood\nWorkload  Any executable with observable output\nPort      ' +
+      ' (eligible functions)\nDriver    --calls with fast-replay.json for other languages\nInputs    --inputs cases.json --focus FILE -- COMMAND for stdin and stdout\nWorkload  Any executable with observable output\nPort      ' +
       targets(root)
         .filter((t) => !t.manual)
         .map((t) => languageName(t.language))
         .join(' · ') +
       '\nScope     ' +
       coverage.sources.length +
-      ' recognized source families and custom text files\nEngine    ' +
+      ' recognized source families and custom text files\nLocal     Support depends on the command and toolchain. Use --details for tools on PATH.\nEngine    ' +
       version,
   };
 }

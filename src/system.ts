@@ -98,6 +98,11 @@ export async function tools(signal?: AbortSignal) {
     'ruby',
     'java',
     'javac',
+    'jfr',
+    'dart',
+    'blood',
+    'swiftc',
+    ...(process.platform === 'win32' ? [] : ['bash', 'scala', 'scalac']),
     'php',
     'pwsh',
     'swift',
@@ -116,9 +121,17 @@ export async function tools(signal?: AbortSignal) {
         new Promise<[string, string | null]>((resolve) => {
           const flag = versionFlag(name);
           const options = { cwd, encoding: 'utf8', timeout: 4500, windowsHide: true, signal } as const;
-          execFile(toolPath(name), [flag], options, (error, stdout, stderr) =>
-            resolve([name, error ? null : clean((stdout || stderr).split('\n')[0] ?? '').trim()]),
-          );
+          execFile(toolPath(name), [flag], options, (error, stdout, stderr) => {
+            const lines = clean(stdout || stderr || '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+            const release =
+              name === 'nvcc'
+                ? lines.find((line) => /Cuda compilation tools, release/i.test(line))
+                : undefined;
+            resolve([name, error ? null : (release ?? lines[0] ?? null)]);
+          });
         }),
     ),
   );

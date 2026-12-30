@@ -50,11 +50,79 @@ test('source support matrix distinguishes installed launchers, profiles, automat
     assert.equal(row.replay, replay);
     assert.deepEqual(row.onPath, []);
   }
-  assert.equal(languageInfo('Rust', {})[0].profile, 'optional');
+  assert.equal(languageInfo('Rust', {})[0].profile, 'builtin');
   assert.equal(languageInfo('Zig', {})[0].profile, 'custom');
-  assert.equal(languageInfo('Go', {})[0].profile, 'optional');
+  assert.equal(languageInfo('Go', {})[0].profile, 'builtin');
   assert.deepEqual(languageInfo('d', { ldc2: 'yes' })[0].onPath, ['ldc2']);
   assert.throws(() => languageInfo('__proto__', {}), /unknown language/i);
+});
+test('function timers, Node components and call probes are independent capabilities', () => {
+  const rows = languageInfo(undefined, {});
+  const direct =
+    'python javascript typescript blood c cpp cuda csharp dart go java kotlin lua php powershell r ruby rust scala shell swift'
+      .split(' ')
+      .sort();
+  assert.deepEqual([...coverage.profile].sort(), direct);
+  assert.deepEqual(
+    rows
+      .filter((r) => r.profile === 'builtin')
+      .map((r) => r.language)
+      .sort(),
+    direct,
+  );
+  assert.deepEqual(
+    rows.filter((r) => r.profile === 'node').map((r) => r.language),
+    ['vue', 'svelte'],
+  );
+  const groups = new Map();
+  for (const row of rows) {
+    const key = row.profile + '/' + row.replay;
+    groups.set(key, (groups.get(key) ?? 0) + 1);
+  }
+  assert.deepEqual(Object.fromEntries(groups), {
+    'builtin/integrated': 3,
+    'builtin/automatic': 18,
+    'node/automatic': 2,
+    'custom/automatic': 27,
+    'custom/driver': 12,
+  });
+  assert.match(languageInfo('bash', {})[0].note, /Bash 5/);
+  assert.match(languageInfo('shell', {})[0].example, /-- bash app.sh/);
+  assert.match(languageInfo('cuda', {})[0].note, /host/);
+  assert.equal(languageInfo('luau', {})[0].profile, 'custom');
+  for (const id of ['vue', 'svelte']) assert.match(languageInfo(id, {})[0].note, /generated JavaScript/);
+});
+test('doctor and languages describe the same support as the README', () => {
+  const [doctor, languages] = ['doctor', 'languages'].map((action) => {
+    const proc = spawnSync(process.execPath, [resolve('dist/cli.js'), action, '--json'], {
+      encoding: 'utf8',
+      cwd: home,
+      timeout: 30000,
+      windowsHide: true,
+    });
+    assert.equal(proc.status, 0, proc.stderr || proc.stdout);
+    return JSON.parse(proc.stdout);
+  });
+  assert.deepEqual(doctor.support, languages.support);
+  assert.deepEqual(doctor.languageSupport, languages.languageSupport);
+  for (const view of [doctor, languages]) {
+    assert.match(view.message, /Built-in function profiling for 21 source families/);
+    assert.match(view.message, /Rust.*Dart.*Lua.*Scala.*Bash/);
+    assert.match(view.message, /Vue and Svelte/);
+  }
+  const readme = readFileSync(resolve('README.md'), 'utf8')
+    .split('## Supported languages')[1]
+    .split('\n## ')[0];
+  const counts = [...readme.matchAll(/^\| \*\*(\d+)\*\*/gm)].map((m) => Number(m[1]));
+  assert.deepEqual(counts, [3, 18, 2, 27, 12]);
+  assert.equal(
+    counts.reduce((sum, n) => sum + n, 0),
+    languages.languageSupport.length,
+  );
+  assert.ok(readme.includes('function profiling for ' + coverage.profile.length));
+  assert.ok(
+    readme.includes('check calls in **' + (coverage.replay.length + coverage.callProbes.length) + '**'),
+  );
 });
 test('profile paths match only tracked, unprotected files after normalization', () => {
   const root = join(home, 'tracked');

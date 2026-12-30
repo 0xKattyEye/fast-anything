@@ -55,16 +55,19 @@ export function project({ v, w, details, add, prose, group }: Page) {
       add(
         '  ' +
           row.language.padEnd(13) +
-          row.profile.padEnd(13) +
+          { builtin: 'Built in', node: 'Node JS', custom: 'Custom' }[row.profile].padEnd(13) +
           row.replay.padEnd(13) +
           clip(row.onPath.join(', ') || '—', w - 43),
       );
-    prose('Tool names indicate a PATH match. Run doctor to check common versions.', 2);
+    prose(
+      'Node JS refers to generated JavaScript. A PATH match alone does not confirm a working toolchain.',
+      2,
+    );
   }
   if (v.tools) {
-    group('Installed tools');
+    group('Local tool checks');
     for (const [tool, ver] of Object.entries(v.tools))
-      add('  ' + (ver ? mint('✓') : muted('·')) + ' ' + tool.padEnd(13) + clip(ver ?? 'not found', w - 19));
+      add('  ' + (ver ? mint('✓') : muted('·')) + ' ' + tool.padEnd(13) + clip(ver ?? 'unavailable', w - 19));
   }
   if (v.history) {
     group('Sessions in this project');

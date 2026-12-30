@@ -130,13 +130,17 @@ export function manualTarget(lang: string) {
 const registry = new Map(
   Object.entries(extensions).flatMap(([lang, list]) => list.split(' ').map((ext) => [ext, lang] as const)),
 );
+const integratedReplay = ['python', 'javascript', 'typescript'];
 export const coverage = {
-  replay: ['python', 'javascript', 'typescript'],
+  replay: integratedReplay,
   callProbes: automatic,
   callDriver: 'Use --calls with a trusted fast-replay.json for other languages and unsupported signatures.',
   commandReplay:
     'Use --inputs cases.json --focus FILE -- COMMAND to replay stdin and compare stdout for any executable.',
+  // Direct function timing. The worker handles some runtimes itself, others
+  // through the bundled fa-profiler. Replay is an independent capability.
   profile: [
+    ...integratedReplay,
     'ruby',
     'java',
     'kotlin',
@@ -151,7 +155,12 @@ export const coverage = {
     'powershell',
     'rust',
     'blood',
+    'dart',
+    'lua',
+    'scala',
+    'shell',
   ],
+  components: ['vue', 'svelte'],
   workload: 'Any executable workload with deterministic results',
   sources: Object.keys(extensions),
 };
@@ -164,11 +173,13 @@ const alternatives: Record<string, string[]> = {
   cpp: ['g++', 'cl'],
   rust: ['cargo'],
   python: ['python3', 'py'],
-  kotlin: ['gradle'],
+  kotlin: ['gradle', 'java', 'jfr'],
+  java: ['javac', 'jfr'],
+  scala: ['scala', 'scala-cli', 'sbt', 'java', 'jfr'],
   swift: ['swift'],
   powershell: ['powershell'],
   shell: ['bash'],
-  lua: ['lua5.4'],
+  lua: ['lua5.3', 'lua5.4', 'lua5.5'],
   erlang: ['erlc'],
   d: ['ldc2', 'gdc'],
   clojure: ['clojure'],
@@ -182,18 +193,25 @@ const alternatives: Record<string, string[]> = {
   verilog: ['verilator'],
 };
 const hints: Record<string, string> = {
-  cuda: 'Free functions on the host. Exercise GPU kernels in the complete workload.',
+  cuda: 'Time host functions with nvcc and a compatible GPU. Kernel execution is part of the workload. Kernel time is not reported separately.',
+  csharp:
+    'Use dotnet run with an SDK project. The profiling helper needs Roslyn and TraceEvent from NuGet on first use.',
+  java: 'Use a JDK with Flight Recorder and jfr for function timing.',
+  kotlin:
+    'Profile Kotlin/JVM with a Gradle application and a JDK with Flight Recorder. Android runtime profiling is unavailable.',
+  scala: 'Use a JDK with jfr and Scala sources. Run Scala directly or launch compiled classes with java.',
+  lua: 'Run a Lua 5.3+ script directly. Luau uses a different runtime.',
+  dart: 'Run a Dart VM script and let main return so the profiler can collect samples.',
+  swift: 'Use a SwiftPM executable product or a supported Xcode scheme for function profiling.',
   objectivec:
     'Free C or C++ functions in .m or .mm files. Exercise Objective-C messages in the complete workload.',
-  vue: 'Select a named function in a script block with --calls --focus Component.vue::name and a Node SSR workload.',
-  svelte:
-    'Select a named function in a script block with --calls --focus Component.svelte::name and a Node SSR workload.',
-  shell: 'Supported shell functions compare exit status and stdout for string arguments.',
+  shell:
+    'Use Bash 5+ for function timing. Supported shell functions compare exit status and stdout for string arguments.',
   powershell: 'Use a plain function with explicit parameters and a deterministic PowerShell script.',
   gdscript: 'Run a Godot 4 headless script. Use disposable project data.',
   zig: 'Use a conventional main function in the selected Zig file.',
   blood:
-    'Select a function that needs no service. Building a program takes Clang 16 or newer beside the Blood toolchain.',
+    'Use a Blood package with Clang 16+ for function timing. A standalone .blood file runs as a whole.',
   sql: 'Bind query inputs to a database fixture with fast-replay.json. See examples/v4-driver.',
   wasm: 'Build the module and call its exports from a driver. See examples/v4-wasm.',
   css: 'Exercise a deterministic page at fixed viewport sizes. Compare computed layout in a local driver.',
@@ -257,6 +275,7 @@ const samples: Record<string, [string, string?]> = {
   assembly: ['v4-assembly'],
   cobol: ['v4-cobol', '--focus invoice.cob::price-order -- node check.mjs'],
   blood: ['blood', '-- blood run'],
+  shell: ['shell', '-- bash app.sh'],
   sql: ['v4-driver'],
   wasm: ['v4-wasm'],
   css: ['v4-css'],
@@ -270,19 +289,7 @@ const samples: Record<string, [string, string?]> = {
 function exampleCommand(name: string) {
   const sample =
     samples[name] ??
-    ([
-      'go',
-      'rust',
-      'java',
-      'php',
-      'ruby',
-      'csharp',
-      'r',
-      'powershell',
-      'shell',
-      'swift',
-      'kotlin',
-    ].includes(name)
+    (['go', 'rust', 'java', 'php', 'ruby', 'csharp', 'r', 'powershell', 'swift', 'kotlin'].includes(name)
       ? [name]
       : undefined);
   if (!sample) return;
@@ -305,6 +312,7 @@ export function languageInfo(filter?: string, installed?: Record<string, string 
   const available = executableLookup(installed);
   return (key ? [key] : coverage.sources).map((name) => {
     const integrated = coverage.replay.includes(name);
+    const component = coverage.components.includes(name);
     const probe = coverage.callProbes.includes(name);
     const tools = [executables[name] ?? name, ...(alternatives[name] ?? [])];
     return {
@@ -312,19 +320,21 @@ export function languageInfo(filter?: string, installed?: Record<string, string 
       extensions: extensions[name]!.split(' '),
       tools,
       onPath: tools.filter(available),
-      profile: integrated ? 'integrated' : coverage.profile.includes(name) ? 'optional' : 'custom',
+      profile: coverage.profile.includes(name) ? 'builtin' : component ? 'node' : 'custom',
       replay: integrated ? 'integrated' : probe ? 'automatic' : 'driver',
       stdin: true,
       workload: true,
       example: exampleCommand(name),
       note:
         hints[name] ??
-        (integrated
-          ? 'Integrated replay includes observed writes for supported functions.'
-          : probe
-            ? 'Select a supported function reached by the original workload.'
-            : 'Provide a trusted driver or a repeatable executable.'),
-    };
+        (component
+          ? `Node profiles generated JavaScript. For component calls, use --calls --focus Component.${name}::name with a Node server-side render.`
+          : integrated
+            ? 'Integrated replay includes observed writes for supported functions.'
+            : probe
+              ? 'Select a supported function reached by the original workload.'
+              : 'Provide a trusted driver or a repeatable executable.'),
+    } as const;
   });
 }
 export function protectedSource(file: string) {
