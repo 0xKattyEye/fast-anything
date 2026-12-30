@@ -12,8 +12,6 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555" alt="MIT or Apache-2.0"></a>
 </p>
 
-
-
 <br>
 
 <p align="center">Sponsored by</p>
@@ -27,93 +25,105 @@
   </a>
 </p>
 
-# Fast Anything V4
+<p align="center">
+  <a href="#get-started">Get started</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/agents.md">MCP &amp; skills</a> · <a href="docs/languages.md">Languages</a> · <a href="#benchmarks">Benchmarks</a>
+</p>
 
-Give Fast Anything a command that feels slow. It profiles the run, tries a change in a private copy and shows you the diff, the time saved and the memory cost.
+# Fast Anything 4.5
 
-Run `fast-anything` for the guided menu. Use the arrow keys to choose a task or press `/` to search. Your coding agent can work with the same measurements through [MCP](docs/agents.md).
+Find where a command spends time, try a change in a private copy and compare the results. Review the diff, output checks, timing uncertainty and memory cost before you decide what to apply. Use the CLI or connect a coding agent through MCP.
 
-![Fast Anything 4.0.1 terminal menu showing performance, memory and build checks](docs/assets/terminal-v4.png)
+## Get started
 
-## Install
-
-```sh
-npm install -g @el4cteo/fast-anything
-fast-anything doctor
-fast-anything demo memory
-```
-
-Use Node.js 24.14 or newer and Git. The npm command installs the latest **published** version. Check `fast-anything --version`. To run exactly 4.0.1 from source, see [Build from source](#build-from-source).
-
-`cargo install fast-anything` installs a small [launcher](launcher) that runs the matching npm version through `npx`.
-
-## Try it on your project
-
-In a project with an npm `bench` script, start with a repeatable command and inspect what took time.
+For the published package, use Node.js 24.14 or newer, npm and Git. The native worker and profiler are distributed separately for each supported platform.
 
 ```sh
-fast-anything inspect
-fast-anything scan --script bench
-fast-anything context
+npm install --global @el4cteo/fast-anything@4.5.0
+fast --version
+fast inspect --cwd ../my-app
 ```
 
-| To do this | Run |
-| --- | --- |
-| Try a speed improvement in a copy | `fast-anything demo speed` |
-| Check for growing memory use | `fast-anything demo leaks` |
-| Measure a command and its children | `fast-anything resources -- node app.js` |
-| Compare two builds | `fast-anything size --artifact dist --compare previous` |
-| Preview a [configured revision check](docs/pull-requests.md) | `fast-anything pr --base main --head HEAD --dry-run` |
-| Open a local report | `fast-anything studio` |
+For an unpublished checkout, build from source with Rust 1.101+ and a native linker. [Windows setup](docs/windows.md) · [Upgrading from 4.0.1](docs/migrating-from-v4.md)
 
-Use trusted code and disposable data. Commands run with your permissions. Review the `diff` before `apply`. If the results disagree or the measurements are too noisy, the trial cannot qualify as a verified speedup.
+```sh
+npm ci
+npm run build
+node dist/cli.js --version
+```
+
+The version should be `4.5.0`. Run `node dist/cli.js` to open the menu.
+
+> [!IMPORTANT]
+> Workloads and checks run with your permissions. Use trusted code and disposable data. A private copy can still reach external services. [Read the safety guide](docs/safety.md).
+
+### Profile a project
+
+Use a project that has an npm script called `bench`. Configure the project's build before scanning if your command runs compiled output.
+
+```sh
+fast scan --cwd ../my-app --script bench
+fast context --cwd ../my-app
+```
+
+Look at the measured process and any gaps in coverage. If a wrapper waits on another executable, investigate that child before editing the wrapper. [Search for a change or verify your own edit](docs/search.md).
+
+### Try a built-in edit from source
+
+```sh
+node dist/cli.js optimize --cwd examples/ts-invoices --native --confirm --runs 13 --budget 3m
+node dist/cli.js diff --cwd examples/ts-invoices
+node dist/cli.js report --cwd examples/ts-invoices
+```
+
+A trial can also end with no winner. Confirmation uses new copies and a fresh run order. It may reuse inputs, so test the chosen change on independent cases before shipping.
+
+## What’s new in 4.5
+
+- Ask `fast_diagnose` for the first useful finding, its limitations and a next step. Review estimated verification costs before spending the rest of the session.
+- Use [scale](docs/scale.md) to track costs as inputs grow, [compare](docs/compare.md) to review saved scans and [noise](docs/noise.md) to estimate timing variation.
+- [Test several files together](docs/search.md#work-on-several-source-files-with-one-command) with `--whole`. [Confirm a selected patch](docs/search.md#confirm-one-patch-after-selection) before applying it.
 
 ## Benchmarks
 
-Each row measures one workload. The times are medians of 11 whole-command runs per revision, interleaved with an unchanged control.
+These are **archived Windows x64 observations from a private 5.0.0 development build** that preceded 4.5. The first two patches were custom edits. The invoice example used a built-in edit. Each row shows the repeat comparison on one workload, with matching standard output. Speedup is the ratio of medians. These figures cannot establish the performance of 4.5 or the benefit to an agent across projects.
 
-| Workload | Before | After | Speedup |
-| --- | ---: | ---: | ---: |
-| [NetworkX · cluster a graph of 18,772 authors](scripts/qa/feats/networkx/README.md) | 4.384 s | 1.856 s | **2.36×** |
-| [VS Code · rank 22,589 paths for 68 queries](scripts/qa/feats/vscode/README.md) | 1.975 s | 0.844 s | **2.34×** |
-| [Pygments · highlight the Lodash test file](scripts/qa/feats/pygments/README.md) | 1.385 s | 0.910 s | **1.52×** |
-| [Zod · build 128 enum schemas and validate 1,024 inputs](scripts/qa/feats/zod/README.md) | 0.895 s | 0.657 s | **1.36×** |
+| Workload | Original | Edited | Speedup | 95% interval | Peak memory change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DuckDB · Five reports from one CSV | 0.947 s | 0.325 s | **2.92×** | 2.61–3.13× | -12.0% |
+| Fast Anything · Inspect a 238-file build | 0.716 s | 0.604 s | **1.19×** | 1.14–1.25× | +3.8% |
+| Invoice demo · Format and filter an invoice report | 0.859 s | 0.133 s | **6.47×** | 6.26–6.75× | -25.7% |
 
-Fast Anything found the Zod edit. Coding agents wrote the other three changes. Fast Anything verified matching output and measured each one. The numbers apply to these workloads and the machines used for the studies.
+Each group had 15 runs for the custom edits and 13 for invoices. Memory refers to peak Windows job commit. [Raw samples](docs/benchmarks/v5-trials.json) · [Study and limitations](docs/benchmarks/v5-study.md) · [Validation protocol](docs/evaluation.md)
 
-[Raw samples](docs/benchmarks/v4-real.json) · [Methods and memory results](docs/v4-benchmarks.md) · [Seven historical PRs](docs/benchmarks/v4-history.md) · [Interactive results](https://fastanything.com/benchmarks)
-
-Run `npm run evidence:verify` from a source checkout to check the stored samples and recalculate intervals.
-
-## Work with an AI agent
+## Use with a coding agent
 
 ```sh
-fast-anything mcp --config json --cwd ../my-app
+fast mcp --config json --cwd ../my-app
 ```
 
-This prints the connection settings for your client. The CLI and the MCP server share sessions, so an agent can verify a patch and you can review it later. See the [agent guide](docs/agents.md).
+Start with `fast_inspect` and `{"compact":true}`. Request full results for raw samples.
 
-## Docs
+[Agent setup](docs/agents.md) · [Start](skills/fast-anything/SKILL.md) · [Profile](skills/fast-profile/SKILL.md) · [Optimize](skills/fast-optimize/SKILL.md) · [Resources](skills/fast-resources/SKILL.md) · [Verify](skills/fast-verify/SKILL.md)
 
-[V4 overview](docs/v4.md) · [CLI guide](docs/cli.md) · [AI agents](docs/agents.md) · [Languages](docs/languages.md) · [TypeScript projects](docs/typescript.md) · [Benchmarks](docs/benchmarks.md) · [Coming from V3](docs/v4.md#what-changed-since-v3) · [Changelog](CHANGELOG.md)
+## Documentation
 
-## Build from source
+- [Upgrade guide](docs/migrating-from-v4.md) · [CLI reference](docs/cli.md) · [Supported languages](docs/languages.md) · [Call replay](docs/call-replay.md)
+- [Memory leaks](docs/leaks-node.md) · [Build size](docs/size.md) · [Resource limits](docs/limits.md) · [Local services](docs/services.md)
+- [Project checks](docs/checks.md) · [Pull requests](docs/pull-requests.md) · [Regression testing](docs/regressions.md) · [Testing and packaging](docs/testing.md)
+- [Changelog](CHANGELOG.md)
 
-You need Node 24.14 or newer, npm, Git, Rust 1.100 or newer and a native linker.
+## Community
 
-```sh
-git clone --branch v4.0.1 --depth 1 https://github.com/EL4CTEO/fast-anything.git
-cd fast-anything
-npm ci
-npm run build
-node dist/cli.js demo memory
-```
+[Contributors](CONTRIBUTORS.md) · [Report an issue](https://github.com/EL4CTEO/fast-anything/issues)
 
-## Contributors
+## Star history
 
-Everyone who sent a pull request or reported an issue is in [CONTRIBUTORS.md](https://github.com/EL4CTEO/fast-anything/blob/main/CONTRIBUTORS.md).
-
-<a href="https://github.com/EL4CTEO/fast-anything/graphs/contributors"><img src="https://contrib.rocks/image?repo=EL4CTEO/fast-anything" alt="Contributors"></a>
+<a href="https://www.star-history.com/#EL4CTEO/fast-anything&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=EL4CTEO/fast-anything&amp;type=Date&amp;theme=dark">
+    <img alt="GitHub star history for Fast Anything" src="https://api.star-history.com/svg?repos=EL4CTEO/fast-anything&amp;type=Date" width="100%">
+  </picture>
+</a>
 
 ## Sponsors
 
@@ -123,4 +133,4 @@ Fast Anything is free and open source. If it saves you time, [sponsoring](https:
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Choose either [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
