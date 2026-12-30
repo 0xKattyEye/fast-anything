@@ -35,7 +35,7 @@
 
 Give it a command you already run. It finds bottlenecks and tests changes in a copy of your project. It can try built-in optimizations or verify a patch you or your agent wrote. You see the diff, how much time and memory each version used, and whether the outputs matched.
 
-Run it in your terminal or connect your agent through [MCP](docs/agents.md). You decide which changes to apply.
+Run it in your terminal or connect your coding agent. Fast Anything includes **[15 MCP tools](docs/agents.md#tool-map)** and **[5 skills](docs/agents.md#included-skills)** that guide agents through profiling, optimization and verification. You decide which changes to apply.
 
 <!-- cli45 -->
 <p align="center">
