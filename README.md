@@ -33,9 +33,19 @@
 
 Find where a command spends time, try a change in a private copy and compare the results. Review the diff, output checks, timing uncertainty and memory cost before you decide what to apply. Use the CLI or connect a coding agent through MCP.
 
+<!-- cli45 -->
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/terminal-v4.5.png">
+    <img src="docs/assets/terminal-v4.5.gif" width="960" alt="Fast Anything 4.5 tests an edit on the bundled invoice example, confirms it and shows the diff">
+  </picture>
+</p>
+
+The animation is a condensed replay of the [invoice example](#try-a-built-in-edit-from-source). Results vary by machine.
+
 ## Get started
 
-For the published package, use Node.js 24.14 or newer, npm and Git. The native worker and profiler are distributed separately for each supported platform.
+Once 4.5.0 is published, use Node.js 24.14 or newer, npm and Git. The native worker and profiler are distributed separately for each supported platform.
 
 ```sh
 npm install --global @el4cteo/fast-anything@4.5.0
@@ -43,7 +53,7 @@ fast --version
 fast inspect --cwd ../my-app
 ```
 
-For an unpublished checkout, build from source with Rust 1.101+ and a native linker. [Windows setup](docs/windows.md) · [Upgrading from 4.0.1](docs/migrating-from-v4.md)
+To try 4.5.0 before publication, build from source with Rust 1.101+ and a native linker. [Windows setup](docs/windows.md) · [Upgrading from 4.0.1](docs/migrating-from-v4.md)
 
 ```sh
 npm ci
@@ -85,6 +95,23 @@ A trial can also end with no winner. Confirmation uses new copies and a fresh ru
 
 ## Benchmarks
 
+Five Windows x64 workloads, one agent-written edit each. Fast Anything 4.5 checked the output and compared the full commands. Four trials were inconclusive. Blender exceeded the memory budget.
+
+| Project | Task | Before | After | Verdict |
+| --- | --- | ---: | ---: | --- |
+| Blender | Render four Cycles frames | 2.957 s | 2.851 s | Memory limit |
+| FFmpeg | Transcode 24 frames at 4K | 1.499 s | 1.475 s | Inconclusive |
+| PyTorch | Classify 128 sequences on CPU | 5.657 s | 5.560 s | Inconclusive |
+| Godot | Find 96 optimal paths | 1.521 s | 1.451 s | Inconclusive |
+| DuckDB | Rank suppliers on 10M rows | 0.882 s | 0.911 s | Inconclusive |
+
+The independent repeat showed a large drop in pathfinding time, so we retested Godot alone for 13 new rounds. The whole command went from 1.510 to 1.418 s (1.065×, 95% interval 1.062–1.070×). The CLI accepted the edit.
+
+These results measure the edits on one machine. They do not measure whether an agent performs better with the tool. [Method, CPU and memory](docs/benchmarks/v4.5.md) · [Raw samples](docs/benchmarks/v4.5.json)
+
+<details>
+<summary>Earlier development measurements</summary>
+
 These are **archived Windows x64 observations from a private 5.0.0 development build** that preceded 4.5. The first two patches were custom edits. The invoice example used a built-in edit. Each row shows the repeat comparison on one workload, with matching standard output. Speedup is the ratio of medians. These figures cannot establish the performance of 4.5 or the benefit to an agent across projects.
 
 | Workload | Original | Edited | Speedup | 95% interval | Peak memory change |
@@ -94,6 +121,8 @@ These are **archived Windows x64 observations from a private 5.0.0 development b
 | Invoice demo · Format and filter an invoice report | 0.859 s | 0.133 s | **6.47×** | 6.26–6.75× | -25.7% |
 
 Each group had 15 runs for the custom edits and 13 for invoices. Memory refers to peak Windows job commit. [Raw samples](docs/benchmarks/v5-trials.json) · [Study and limitations](docs/benchmarks/v5-study.md) · [Validation protocol](docs/evaluation.md)
+
+</details>
 
 ## Use with a coding agent
 
