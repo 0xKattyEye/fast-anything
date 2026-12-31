@@ -1,6 +1,7 @@
 //! `sequential-waits`: independent waits in async code that run one after another.
 
 use crate::ctx::{allowed, ev, finish, make_id, num, pct, place, secs, share, with_line};
+use crate::waiting::{Looped, looped, waited};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::graph::{SmellKind, Symbol};
 use fa_core::profile::{IoGroup, IoKind};
@@ -42,6 +43,15 @@ fn awaited_at(sym: &Symbol, line: u32) -> bool {
     sym.calls.iter().any(|c| c.line == line && c.awaited)
 }
 
+/// Whether the loop around the wait of `g` waits for it once for each pass, one after the other. A
+/// callback timer in the loop's own function is a pause; one behind a call for each item is work waited for.
+pub(crate) fn one_by_one(g: &IoGroup, at: &Looped<'_>) -> bool {
+    at.symbol.is_async
+        && !at.span.polls
+        && (at.climbed || g.key != crate::waiting::TIMER)
+        && (await_in_loop(at.symbol, at.line) || (g.kind == IoKind::Sleep && at.awaited))
+}
+
 impl Detector for SequentialWaits {
     fn id(&self) -> &'static str {
         "sequential-waits"
@@ -57,7 +67,9 @@ impl Detector for SequentialWaits {
             if matches!(g.kind, IoKind::Http | IoKind::Sql | IoKind::Sleep)
                 && let Some(site) = &g.site
             {
-                by_site.entry(site.id()).or_default().push(g);
+                // The loop is often one call above the wait: `for (const id of ids) await price(id)`.
+                let up = looped(input.graph, g).filter(|at| at.climbed && at.awaited && one_by_one(g, at));
+                by_site.entry(up.map_or_else(|| site.id(), |at| at.id)).or_default().push(g);
             }
         }
         let mut out = Vec::new();
@@ -66,7 +78,16 @@ impl Detector for SequentialWaits {
             if !sym.is_async {
                 continue;
             }
+            let up = |g: &IoGroup| {
+                looped(input.graph, g).filter(|at| at.climbed && at.id == site_id && at.awaited && one_by_one(g, at))
+            };
             let looped = |g: &IoGroup| {
+                if up(g).is_some() {
+                    return true;
+                }
+                if g.key == crate::waiting::TIMER {
+                    return false;
+                }
                 g.site_line.is_some_and(|line| {
                     // Source-only hints intentionally ignore sleep. A measured
                     // promise/coroutine timer still explains elapsed time. Only
@@ -77,7 +98,9 @@ impl Detector for SequentialWaits {
                             && sym.loops.iter().any(|span| span.line <= line && line <= span.end_line))
                 })
             };
-            let awaited = |g: &IoGroup| g.site_line.is_some_and(|l| awaited_at(sym, l));
+            let line_of = |g: &IoGroup| up(g).map(|at| at.line).or(g.site_line);
+            let awaited =
+                |g: &IoGroup| g.key != crate::waiting::TIMER && g.site_line.is_some_and(|l| awaited_at(sym, l));
             let mut chosen: Vec<&IoGroup> = groups.iter().copied().filter(|g| looped(g)).collect();
             let keys: BTreeSet<&str> = groups.iter().copied().filter(|g| awaited(g)).map(|g| g.key.as_str()).collect();
             let in_sequence = keys.len() >= MIN_SEQUENCE;
@@ -91,7 +114,7 @@ impl Detector for SequentialWaits {
             if chosen.is_empty() {
                 continue;
             }
-            let total: f64 = chosen.iter().map(|g| g.total_s).sum();
+            let total = waited(input, &chosen);
             let sh = share(input, total);
             let count: u64 = chosen.iter().map(|g| g.count).sum();
             if sh < MIN_WAIT_SHARE || count < 2 {
@@ -112,7 +135,7 @@ impl Detector for SequentialWaits {
             };
             let mut locations = Vec::new();
             for g in &chosen {
-                if let Some(line) = g.site_line {
+                if let Some(line) = line_of(g) {
                     let why = if looped(g) {
                         "awaited one at a time in a loop"
                     } else {
@@ -321,6 +344,44 @@ mod tests {
         assert!(run(&w).is_empty());
         w.config.plays.disabled.clear();
         assert_eq!(run(&w).len(), 1);
+    }
+
+    /// `load` awaits `price` for each id; the timer that `price` waits on sits one call below.
+    fn behind_a_call(awaited: bool) -> World {
+        let mut w = World::new(2.0);
+        let mut load = sym("load", 2, 6).looping(4, 5).smell(SmellKind::AwaitInLoop, 4).asynchronous();
+        load.calls.push(fa_core::graph::CallSite {
+            callee: "price".into(),
+            line: 4,
+            loop_depth: 1,
+            awaited,
+            resolved: Some("app/sync.py::price".into()),
+        });
+        if !awaited {
+            // `await gather(*[price(i) for i in ids])`: the await on the line is another call's.
+            load = load.awaits("gather", 4);
+        }
+        w.code(FILE, vec![sym("price", 1, 1), load]);
+        w.io(IoKind::Sleep, 40, 1.8, (FILE, "price", 1), None);
+        w.profile.io[0].key = crate::waiting::TIMER.into();
+        let idle = w.func("<v8>", "(idle)", fa_core::profile::Origin::Runtime, 1.85, 1.85);
+        w.stack(&[idle], 1.85);
+        w
+    }
+
+    #[test]
+    fn a_wait_behind_a_call_awaited_in_a_loop_is_placed_on_the_loop() {
+        let found = crate::detect(&behind_a_call(true).input());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].detector.as_str(), found[0].locations[0].line), ("sequential-waits", 4));
+        close(found[0].share, 0.9);
+        assert_readable(&found);
+    }
+
+    #[test]
+    fn calls_gathered_together_are_not_one_after_another() {
+        // `await Promise.all(ids.map((id) => price(id)))`: the call in the loop is not awaited by itself.
+        assert!(run(&behind_a_call(false)).is_empty());
     }
 
     #[test]

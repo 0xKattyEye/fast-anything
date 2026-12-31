@@ -60,7 +60,8 @@ pub const JS_SPEEDUP: (f64, f64) = (1.5, 4.0);
 pub const JS_PORT_FIRST_SHARE: f64 = 0.3;
 
 /// Smells that make code slow by their shape, whatever it computes.
-const ALGORITHMIC: [SmellKind; 9] = [
+const ALGORITHMIC: [SmellKind; 10] = [
+    SmellKind::ArrayAppendInLoop,
     SmellKind::NestedLoop,
     SmellKind::LinearSearchInLoop,
     SmellKind::SortInLoop,
@@ -87,16 +88,28 @@ fn smell_words(kind: SmellKind) -> &'static str {
         SmellKind::DeepCopyInLoop => "copying whole objects inside a loop",
         SmellKind::SerializeInLoop => "converting data again and again in a loop",
         SmellKind::RecursionWithoutMemo => "a recursive function that repeats the same work",
+        SmellKind::ArrayAppendInLoop => "growing an array with += inside a loop",
         _ => "a slow pattern",
     }
 }
 
 /// The seconds at the line of a pattern that is paid for on that very line. None where the profile does not
 /// place most of the function's time, and for a pattern that is spread over a loop or a whole function.
-fn at_line(f: &FunctionStat, kind: SmellKind, line: u32) -> Option<f64> {
+/// Python only takes a sample between two instructions, so the time of a search or a copy made in C
+/// shows on a later line: there the whole loop around the pattern stands for its line.
+fn at_line(f: &FunctionStat, symbol: &Symbol, kind: SmellKind, line: u32) -> Option<f64> {
     let spread = matches!(kind, SmellKind::NestedLoop | SmellKind::RecursionWithoutMemo);
     let placed = f.lines.values().sum::<f64>();
-    (!spread && placed > 0.0 && placed >= 0.5 * f.self_s).then(|| f.lines.get(&line).copied().unwrap_or(0.0))
+    let around = f
+        .symbol
+        .file
+        .ends_with(".py")
+        .then(|| {
+            symbol.loops.iter().filter(|l| l.line <= line && line <= l.end_line).min_by_key(|l| l.end_line - l.line)
+        })
+        .flatten();
+    let (from, to) = around.map_or((line, line), |l| (line, l.end_line));
+    (!spread && placed > 0.0 && placed >= 0.5 * f.self_s).then(|| f.lines.range(from..=to).map(|(_, s)| s).sum())
 }
 
 /// The project call tree as the profile saw it.
@@ -183,6 +196,8 @@ struct Walk<'a, 'b> {
     foreign_any: BTreeMap<(u32, ()), f64>,
     /// The part of each project function's time in which it waits for Python to load a module.
     loading: HashMap<u32, f64>,
+    /// Seconds each function spent blocked on a lock.
+    locked: BTreeMap<String, f64>,
     seen: HashSet<u32>,
     regions: Vec<Region>,
 }
@@ -237,8 +252,14 @@ impl Walk<'_, '_> {
             return None;
         }
         let members = self.members(f);
-        let waiting: f64 =
-            p.io.iter().filter(|g| g.site.as_ref().is_some_and(|s| members.contains(&s.id()))).map(|g| g.total_s).sum();
+        // A callback timer runs beside the code: its time is not time the code was stopped.
+        let outside: f64 = p
+            .io
+            .iter()
+            .filter(|g| g.key != crate::waiting::TIMER && g.site.as_ref().is_some_and(|s| members.contains(&s.id())))
+            .map(|g| g.total_s)
+            .sum();
+        let waiting = outside + self.locked.iter().filter(|(id, _)| members.contains(*id)).map(|(_, s)| s).sum::<f64>();
         let loading = self.loading.get(&f).copied().unwrap_or(0.0);
         if (fs.total_s - waiting.min(fs.total_s)) / fs.total_s - loading < MIN_CPU_PART {
             return None;
@@ -455,6 +476,7 @@ impl Detector for HotCompute {
             reach: &reach,
             tree: Tree::build(p),
             loading: loading(p),
+            locked: crate::waiting::lock_seconds(input).into_iter().map(|(id, (s, _))| (id, s)).collect(),
             foreign: below_project(p, bucket, false),
             foreign_any: below_project(p, |fs| bucket(fs).map(|_| ()), true),
             seen: HashSet::new(),
@@ -574,7 +596,7 @@ fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<
         let f = &p.functions[*i as usize];
         if let Some((file, sym)) = input.graph.find(&f.symbol.id()) {
             for s in sym.smells.iter().filter(|s| ALGORITHMIC.contains(&s.kind)) {
-                let spent = at_line(f, s.kind, s.line);
+                let spent = at_line(f, sym, s.kind, s.line);
                 if spent.is_some_and(|spent| spent < HOT_SELF * root.total_s) {
                     continue;
                 }

@@ -22,7 +22,7 @@ use std::time::Instant;
 use tempfile::NamedTempFile;
 
 // Bump on any field-order or schema change in FileIndex or its nested types.
-const FORMAT: &[u8] = b"fa-graph/v3";
+const FORMAT: &[u8] = b"fa-graph/v4";
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Keep the verified input buffer for small incremental rewrites. A large
 /// project releases its buffer immediately after decoding as before.
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn positional_cache_v3_field_order() {
+    fn positional_cache_v4_field_order() {
         use fa_core::graph::{Smell, SmellKind, Symbol};
         // A round trip alone would miss two fields swapping positions in
         // both the reader and writer. Pin the names in serialization order.
@@ -380,7 +380,7 @@ mod tests {
             r#""default":null,"variadic":false,"keyword_variadic":false,"keyword_only":false}],"returns":null,"#,
             r#""is_async":false,"is_generator":false,"exported":false,"decorators":[],"calls":[{"callee":"","#,
             r#""line":0,"loop_depth":0,"awaited":false,"resolved":null}],"loops":[{"line":0,"end_line":0,"#,
-            r#""depth":0,"over":null}],"effects":{"io":[],"nondeterministic":[],"writes_global":[],"#,
+            r#""depth":0,"over":null,"polls":false}],"effects":{"io":[],"nondeterministic":[],"writes_global":[],"#,
             r#""reads_global":[],"mutates_params":[],"reads_self":[],"writes_self":[]},"smells":["#,
             r#"{"kind":"nested-loop","line":0,"detail":""}],"body_hash":""}],"imports":[{"module":"","#,
             r#""names":[],"line":0,"top_level":false,"deferrable":false,"resolved":null}]}"#,

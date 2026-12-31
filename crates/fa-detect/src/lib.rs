@@ -30,6 +30,7 @@ pub mod slow_startup;
 pub mod slow_tests;
 #[cfg(test)]
 mod testkit;
+pub mod waiting;
 
 pub use caveats::caveats;
 pub use plan::plan;
@@ -53,6 +54,9 @@ pub fn detectors() -> Vec<Box<dyn Detector>> {
         Box::new(library_hotspot::LibraryHotspot),
         Box::new(slow_tests::SlowTests),
         Box::new(memory_churn::MemoryChurn),
+        Box::new(waiting::Polling),
+        Box::new(waiting::LockWait),
+        Box::new(waiting::IdleWait),
     ]
 }
 
@@ -71,6 +75,16 @@ pub fn detect(input: &DetectInput<'_>) -> Vec<Finding> {
         f.plays.retain(|p| input.config.play_enabled(*p));
     }
     all.retain(|f| !f.plays.is_empty() && f.share >= MIN_SHARE);
+    // A function that reads and parses the same file again is named for that: the parsing is not a cause of its own.
+    let reread: Vec<String> = all
+        .iter()
+        .filter(|f| f.evidence.iter().any(|e| e.label == repeated_io::REREAD))
+        .filter_map(|f| f.targets.first().map(fa_core::SymbolRef::id))
+        .collect();
+    all.retain(|f| {
+        !matches!(f.detector.as_str(), "hot-compute" | "serialization")
+            || !f.targets.first().is_some_and(|t| reread.contains(&t.id()))
+    });
     sort(&mut all);
     let mut merged = dedupe::dedupe(all, input.graph);
     sort(&mut merged);
@@ -108,7 +122,10 @@ mod tests {
                 "serialization",
                 "library-hotspot",
                 "slow-tests",
-                "memory-churn"
+                "memory-churn",
+                "polling",
+                "lock-wait",
+                "idle-wait"
             ]
         );
         for id in ids {

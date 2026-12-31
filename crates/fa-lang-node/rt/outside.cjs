@@ -1392,12 +1392,41 @@ function installLoadPatching() {
   };
 }
 
+/** Times `setTimeout`: how long until the callback ran, and who asked. A cleared timer never counts. */
+function hookTimer() {
+  const real = globalThis.setTimeout;
+  if (typeof real !== "function" || real.__faHooked) return;
+  const hooked = function setTimeout(callback, delay, ...rest) {
+    const io = sinks.io;
+    if (!io || sinks.loading || typeof callback !== "function" || !(delay >= 1)) return real.apply(this, arguments); /*fa:real*/
+    const token = io.begin("sleep", "setTimeout");
+    const t0 = hr();
+    let done = false;
+    return real.call(this, function (...values) {
+      if (!done) {
+        done = true;
+        io.end(token, Number(hr() - t0) / 1e9, undefined, String(delay));
+      }
+      return callback.apply(this, values); /*fa:real*/
+    }, delay, ...rest); /*fa:real*/
+  };
+  // `util.promisify(setTimeout)` and friends live on as properties of the function.
+  for (const key of Reflect.ownKeys(real)) {
+    if (key === "length" || key === "name" || key === "prototype") continue;
+    Object.defineProperty(hooked, key, Object.getOwnPropertyDescriptor(real, key));
+  }
+  Object.defineProperty(hooked, "length", { value: real.length, configurable: true });
+  hooked.__faHooked = true;
+  globalThis.setTimeout = hooked;
+}
+
 /** Hooks fetch, http and https, and with `files` / `processes` also fs and child_process. Call once, early. */
 function patchBuiltins(options) {
   patchFetch();
-  // Only time explicit promise waits while profiling. Callback timers can
-  // schedule unrelated work and do not imply that their caller is blocked.
+  // A callback timer can schedule unrelated work and does not imply that its caller is blocked: the
+  // detectors count one only as far as the program was idle, and only where a loop waits for it.
   if (options && options.timers && sinks.io) {
+    hookTimer();
     const timers = require("node:timers/promises");
     if (hookMethod(timers, "setTimeout", (_self, args) => ({
       kind: "sleep", key: "timers/promises.setTimeout", fp: typeof args[0] === "number" ? String(args[0]) : undefined

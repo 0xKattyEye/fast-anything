@@ -8,6 +8,7 @@ use std::time::Duration;
 mod cargo;
 #[path = "../../fa-profiles/src/rust/command.rs"]
 mod rust_command;
+mod waits;
 use cargo::cargo_run;
 #[cfg(test)]
 use cargo::default_bin;
@@ -806,11 +807,19 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     }
     notes.extend(data["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)));
     let mut functions = data["functions"].clone();
-    let (index, links) = if r.quick { (Value::Null, Value::Null) } else { describe(p, r, &data, &mut functions) };
+    let (index, links, graph) =
+        if r.quick { (Value::Null, Value::Null, None) } else { describe(p, r, &data, &mut functions) };
+    let issues = match (&graph, functions.as_array()) {
+        (Some(graph), Some(rows)) => {
+            let profiled = data["profileSeconds"].as_f64().filter(|&s| s > 0.0).unwrap_or(sample.sample.wall_s);
+            waits::find(&r.base, graph, rows, sample.sample.wall_s, sample.sample.cpu_s, profiled)
+        }
+        _ => Vec::new(),
+    };
     notes.push("Whole-workload verification compares checks, exit, output, declared files, state and timing. No per-call replay or write trace.".into());
     let mut out = json!({"level":"workload","functions":functions,"profileArgv":args,"seconds":sample.sample.wall_s,"workload":w.name,
       "command":w.run.display(),"files":0,"symbols":0,"languages":[],"probes":0,"notes":notes,
-      "issues":[],"hot":[],"flame":flame(&data),"account":crate::account::of(&stacked(&data), &Default::default()),"ports":p.config.play_enabled(fa_core::PlayKind::NativePort),
+      "issues":issues,"hot":[],"flame":flame(&data),"account":crate::account::of(&stacked(&data), &Default::default()),"ports":p.config.play_enabled(fa_core::PlayKind::NativePort),
       "checks":crate::context::checks(&p.config),"built":p.config.checks.build.is_some(),
       "tests":p.config.checks.test.is_some(),"runs":p.config.proof.runs,"gain":p.config.proof.min_gain.0});
     if let Some(Cmd::Argv(build)) = &p.config.checks.build
@@ -921,8 +930,9 @@ fn flame(data: &Value) -> Vec<Value> {
 /// map knows about it: where it ends, its loops and the slow patterns in its body. Returns the
 /// numbers of the map, or null when no measured file is in a language the map reads, and what is known
 /// around the heaviest functions: who calls them and what they call.
-fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (Value, Value) {
-    let Some(rows) = functions.as_array_mut() else { return (Value::Null, Value::Null) };
+fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (Value, Value, Option<Graph>) {
+    let none = (Value::Null, Value::Null, None);
+    let Some(rows) = functions.as_array_mut() else { return none };
     let files: Vec<String> = rows
         .iter()
         .filter_map(|row| row["file"].as_str())
@@ -930,7 +940,7 @@ fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (V
         .map(str::to_owned)
         .collect();
     if files.is_empty() {
-        return (Value::Null, Value::Null);
+        return none;
     }
     let paths: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
     let options = fa_graph::IndexOptions {
@@ -942,7 +952,7 @@ fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (V
     let Ok((built, cache)) =
         fa_graph::build_cached(&r.base, &options, home, &Events, fa_graph::Scope::Observed(&paths))
     else {
-        return (Value::Null, Value::Null);
+        return none;
     };
     let mut spans = Vec::new();
     for row in rows {
@@ -966,7 +976,7 @@ fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (V
     let links = data["edges"]
         .is_array()
         .then(|| crate::context::describe(&stacked(data), &built.graph, true, &spans, &Default::default(), &r.base).1);
-    (index, json!(links))
+    (index, json!(links), Some(built.graph))
 }
 
 #[cfg(test)]

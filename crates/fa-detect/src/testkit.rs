@@ -135,7 +135,7 @@ impl SymExt for Symbol {
     }
 
     fn looping(mut self, line: u32, end: u32) -> Self {
-        self.loops.push(LoopInfo { line, end_line: end, depth: 1, over: None });
+        self.loops.push(LoopInfo { line, end_line: end, depth: 1, over: None, polls: false });
         self
     }
 

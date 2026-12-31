@@ -341,7 +341,10 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     let mut issues = Vec::new();
     let mut wait_sites = Vec::new();
     for mut f in findings {
-        if matches!(f.detector.as_str(), "n-plus-one" | "sequential-waits" | "repeated-io") {
+        if matches!(
+            f.detector.as_str(),
+            "n-plus-one" | "sequential-waits" | "repeated-io" | "polling" | "lock-wait" | "idle-wait"
+        ) {
             wait_sites.extend(f.targets.iter().cloned());
         }
         // A live request or statement can contain user data. Counts and durations
@@ -354,7 +357,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         let portable = f.plays.contains(&fa_core::PlayKind::NativePort);
         issues.push(json!({"id":f.id,"kind":f.detector,"title":f.title,"targets":f.targets,
          "share":f.share,"strategies":strategies,"portable":portable,"locations":f.locations,
-         "evidence":f.evidence,"risk":f.risk,"blockers":f.blockers}));
+         "evidence":f.evidence,"risk":f.risk,"blockers":f.blockers,"certainty":"measured"}));
     }
     issues.sort_by(|a, b| b["share"].as_f64().partial_cmp(&a["share"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
     let started = children::Children::of(&m, seen, &r.base).with_observation(observed, reporting_pids);

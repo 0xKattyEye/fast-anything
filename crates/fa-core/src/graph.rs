@@ -90,6 +90,8 @@ pub struct LoopInfo {
     /// the loop goes over a slice or a view of it (`items[:n]`, `enumerate(items)`, `items.slice(1)`,
     /// `Object.entries(items)`).
     pub over: Option<String>,
+    /// A `while`, or a loop that can leave early: its end depends on a condition, not on a list.
+    pub polls: bool,
 }
 
 /// What a function does besides computing its result. Each list holds the evidence as written in
@@ -152,6 +154,10 @@ pub enum SmellKind {
     RecursionWithoutMemo,
     /// Reading the same file or computing the same value on every call.
     RepeatedWork,
+    /// A line that takes a lock: the time on it is time spent blocked.
+    LockAcquire,
+    /// `$list += $item` on an array in a loop (PowerShell copies the whole array each time).
+    ArrayAppendInLoop,
     /// A heavy module imported at the top of a file that only one rarely-used function needs.
     HeavyTopLevelImport,
 }
