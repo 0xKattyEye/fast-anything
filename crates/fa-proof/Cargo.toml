@@ -1,6 +1,6 @@
 [package]
 name = "fa-proof"
-description = "fast-anything: the referee (checks, replay, fuzzing, A/B timing, verdict)"
+description = "fast-anything: compares an edited copy of the code with the original (replay, fuzzing, output and write checks)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 fa-core = { workspace = true }
 fa-sys = { workspace = true }
-fa-stats = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

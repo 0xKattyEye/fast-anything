@@ -900,7 +900,7 @@ function describe(file, line0, name, entry, root) {
     }
   }
   if ((kind === "method" && !owner) || (kind !== "method" && indent > 0))
-    blockers.push("method or nested function (top-level functions and static methods only for now)");
+    blockers.push("method or nested function");
   if (kind === "function" && m[4]) blockers.push("async");
   if (kind === "function" && m[5]) blockers.push("generator (function*)");
   if (kind === "binding" && m[5]) blockers.push("async");

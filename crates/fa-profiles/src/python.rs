@@ -1,10 +1,8 @@
-//! Python backend: profile with cProfile, record real calls, scaffold a PyO3 crate, build it,
-//! replay the recordings against it, and swap it in with a small reversible shim.
+//! Python backend: profiles the run with cProfile and reads the functions with ast.
 
-use crate::backend::{self, Profile, Recording};
-use crate::hotspot::Hotspot;
-use crate::state::{Ctx, Port, Verify};
-use crate::util::{combined, forward_slashes, output, relative, rust_ident, tail};
+use crate::backend::Profile;
+use crate::measurement::Ctx;
+use crate::util::{combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
@@ -14,9 +12,6 @@ use std::time::Duration;
 
 const RUNNER: &str = include_str!("python/runner.py");
 const HOOK: &str = include_str!("python/sitecustomize.py");
-const PYO3: &str = "0.30";
-/// rust-numpy, for NDArray parameters and results; its versions follow PyO3's.
-const NUMPY: &str = "0.30";
 pub const DISABLE_ENV: &str = "FAST_ANYTHING_DISABLE";
 
 pub fn is_python(program: &str) -> bool {
@@ -131,23 +126,16 @@ pub fn resolve(program: &str, args: &[String], root: &Path) -> Result<String> {
     Ok(exe)
 }
 
-/// Drop a leading Windows `py` launcher version selector when `ctx.state.command` started with `py`.
+/// Drop a leading Windows `py` launcher version selector when `ctx.command` started with `py`.
 /// Shared by `profile`, `record` (via `helper`), and `bench` so the resolved `python.exe` and
 /// `runner.py` never receive launcher-only flags like `-3`, `-3.13`, or `-V:3.13`.
 fn strip_launcher_selector<'a>(ctx: &Ctx, args: &'a [String]) -> &'a [String] {
     if cfg!(windows) {
-        let program = ctx.state.command.first().map(String::as_str).unwrap_or_default();
+        let program = ctx.command.first().map(String::as_str).unwrap_or_default();
         split_py_launcher_selector(program, args).1
     } else {
         args
     }
-}
-
-/// What bench runs for Python: the resolved interpreter with any Windows `py` launcher version
-/// selector stripped.
-pub fn bench_command(ctx: &Ctx, python: &str) -> Result<(String, Vec<String>)> {
-    let args = strip_launcher_selector(ctx, ctx.state.command.get(1..).unwrap_or_default());
-    Ok((python.to_string(), args.to_vec()))
 }
 
 /// Make Python write UTF-8 to a pipe: on Windows (before Python 3.15) that is the ANSI code page, which
@@ -164,10 +152,6 @@ fn helper_command(ctx: &Ctx, python: &str, runner: &Path, mode: &str, job_path: 
     cmd
 }
 
-fn helper(ctx: &Ctx, python: &str, mode: &str, job: Value, app_args: &[String]) -> Result<Output> {
-    helper_for(ctx, python, mode, job, app_args, None)
-}
-
 /// helper, stopping the run from outside after `limit` (the app may ignore the runner's Ctrl+C).
 fn helper_for(
     ctx: &Ctx,
@@ -179,7 +163,7 @@ fn helper_for(
 ) -> Result<Output> {
     let runner = ctx.fast.join("runner.py");
     fs::write(&runner, RUNNER)?;
-    let job_path = ctx.fast.join(format!("job-{mode}.json"));
+    let job_path = ctx.fast.join("job-profile.json");
     fs::write(&job_path, serde_json::to_vec_pretty(&job)?)?;
     let mut cmd = helper_command(ctx, python, &runner, mode, &job_path, app_args);
     if mode != "verify" {
@@ -193,7 +177,7 @@ fn helper_for(
         );
     }
     if !out.status.success() {
-        bail!("the python {mode} run failed ({}):\n{}", out.status, tail(&combined(&out), 30));
+        bail!("the python profile run failed ({}):\n{}", out.status, tail(&combined(&out), 30));
     }
     Ok(out)
 }
@@ -215,10 +199,8 @@ fn watch_workers(ctx: &Ctx, cmd: &mut Command, runner: &Path, job: &Path, mode: 
     // so the main process is still profiled or recorded, and its worker processes aren't (#212).
     let joined = match crate::util::join_search_path(paths) {
         Ok(joined) => joined,
-        Err(e) => {
-            crate::ui::warn(format!("not hooking multiprocessing workers, only the main process is covered: {e}"));
-            return Ok(());
-        }
+        // only the main process is covered then
+        Err(_) => return Ok(()),
     };
     cmd.env("PYTHONPATH", joined)
         .env("FAST_ANYTHING_CHILDREN", &children)
@@ -240,847 +222,18 @@ pub fn profile(
     let out = ctx.fast.join("profile.json");
     let job = json!({ "root": ctx.root, "out": out, "max": 40, "duration": duration, "keep_failed": keep_failed });
     let limit = duration.map(|d| Duration::from_secs_f64(d + 15.0));
-    let run = helper_for(ctx, python, "profile", job, app_args, limit)?;
+    helper_for(ctx, python, "profile", job, app_args, limit)?;
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&out)?).context("reading the profile")?;
-    Ok(profile.printed(&run))
-}
-
-const MAIN_GUARD: &[&str] =
-    &["if__name__==\"__main__\":", "if__name__=='__main__':", "if\"__main__\"==__name__:", "if'__main__'==__name__:"];
-
-fn main_guard(text: &str) -> Option<usize> {
-    backend::line_starting(text, MAIN_GUARD)
-}
-
-pub fn record(
-    ctx: &Ctx,
-    python: &str,
-    app_args: &[String],
-    hs: &Hotspot,
-    out: &Path,
-    limit: usize,
-) -> Result<Recording> {
-    let module = hs.module.as_deref().context("this function can't be imported")?;
-    let meta = out.with_extension("meta.json");
-    let job = json!({ "module": module, "func": hs.name, "owner": hs.owner, "out": out, "meta": meta, "limit": limit });
-    if module != "__main__" {
-        helper(ctx, python, "record", job, app_args)?;
-    } else {
-        // The entry script can't be patched from outside: insert a wrapping line before its
-        // if __name__ == "__main__" block for this run, then put the file back byte for byte.
-        let file = ctx.root.join(&hs.file);
-        let original = fs::read_to_string(&file).with_context(|| format!("reading {}", hs.file))?;
-        let backup_dir = ctx.fast.join("backup");
-        fs::create_dir_all(&backup_dir)?;
-        let backup = backup_dir.join(crate::util::slug(&hs.file));
-        fs::write(&backup, &original)?;
-        let wrap = match hs.owner.as_deref() {
-            Some(cls) => format!(
-                "try:\n    {cls}.{f} = staticmethod(__fast_anything_wrap__({cls}.{f}))\nexcept NameError:\n    pass",
-                f = hs.name
-            ),
-            None => format!("try:\n    {f} = __fast_anything_wrap__({f})\nexcept NameError:\n    pass", f = hs.name),
-        };
-        fs::write(&file, backend::insert_marked(&original, "#", &format!("recording {}", hs.id), &wrap, main_guard))?;
-        let run = helper(ctx, python, "record", job, app_args);
-        fs::write(&file, &original)
-            .with_context(|| format!("restoring {} (a copy is in {})", hs.file, backup.display()))?;
-        let _ = fs::remove_file(&backup);
-        run?;
-    }
-    serde_json::from_str(&fs::read_to_string(&meta)?).context("reading the recording summary")
-}
-
-// ------------------------------------------------------------------ the Rust crate
-
-/// Rust type for a Python annotation, if there's an obvious one.
-pub fn rust_type(annotation: &str, owned: bool) -> Option<String> {
-    rust_type_in(annotation, owned, &|_| None)
-}
-
-/// rust_type, with `known` naming the Rust type for other names (structs generated for dataclasses).
-fn rust_type_in(annotation: &str, owned: bool, known: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    rust_type_at(annotation, owned, false, known)
-}
-
-/// `returned`: a tuple[T, ...] in the result has to stay a tuple, and a Vec would come back as a list.
-fn rust_type_at(
-    annotation: &str,
-    owned: bool,
-    returned: bool,
-    known: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let a: String = annotation.chars().filter(|c| !c.is_whitespace()).collect();
-    let a = a.trim_start_matches("typing.");
-    let inner = |prefix: &[&str]| {
-        prefix
-            .iter()
-            .find_map(|p| a.strip_prefix(p).and_then(|r| r.strip_prefix('[')).and_then(|r| r.strip_suffix(']')))
-    };
-    if let Some(x) = a.strip_suffix("|None").or_else(|| a.strip_prefix("None|")).or_else(|| inner(&["Optional"])) {
-        return rust_type_at(x, owned, returned, known).map(|t| format!("Option<{t}>"));
-    }
-    Some(match a {
-        "int" => "i64".into(),
-        "float" => "f64".into(),
-        "bool" => "bool".into(),
-        "str" if owned => "String".into(),
-        "str" => "&str".into(),
-        "bytes" if owned => "Vec<u8>".into(),
-        "bytes" => "&[u8]".into(),
-        "bytearray" if owned => "Vec<u8>".into(),
-        // PyO3's &[u8] only takes bytes; a Cow borrows those and copies a bytearray
-        "bytearray" => "std::borrow::Cow<'_, [u8]>".into(),
-        "None" if owned => "()".into(),
-        _ => {
-            if let Some(t) = known(a) {
-                t
-            } else if let Some(x) = inner(&["NDArray", "npt.NDArray", "np.typing.NDArray", "numpy.typing.NDArray"]) {
-                let elem = numpy_elem(x)?;
-                if owned {
-                    format!("Py<numpy::PyArrayDyn<{elem}>>")
-                } else {
-                    format!("numpy::PyReadonlyArrayDyn<'_, {elem}>")
-                }
-            } else if let Some(x) = inner(&["list", "List", "Sequence"]) {
-                format!("Vec<{}>", rust_type_at(x, true, returned, known)?)
-            } else if let Some(x) = inner(&["tuple", "Tuple"]) {
-                let raw_parts = split_top(x);
-                let any_length = raw_parts.len() == 2 && raw_parts[1].trim() == "...";
-                if any_length && returned {
-                    "Py<pyo3::types::PyTuple>".into()
-                } else if any_length {
-                    format!("Vec<{}>", rust_type_in(&raw_parts[0], true, known)?)
-                } else {
-                    let parts: Option<Vec<String>> =
-                        raw_parts.iter().map(|p| rust_type_at(p, true, returned, known)).collect();
-                    let parts = parts?;
-                    if parts.iter().any(|p| p == "...") {
-                        return None;
-                    }
-                    if parts.len() == 1 { format!("({},)", parts[0]) } else { format!("({})", parts.join(", ")) }
-                }
-            } else if let Some(x) = inner(&["dict", "Dict", "Mapping"]) {
-                let kv = split_top(x);
-                if kv.len() != 2 {
-                    return None;
-                }
-                let key = rust_type_in(&kv[0], true, known)?;
-                let value = rust_type_at(&kv[1], true, returned, known)?;
-                if key.contains("f64") {
-                    return None; // f64 is neither Eq nor Hash: no HashMap key
-                }
-                if returned {
-                    // a HashMap would come back in a random order; a dict keeps the order it was built in
-                    "Py<pyo3::types::PyDict>".into()
-                } else {
-                    format!("std::collections::HashMap<{key}, {value}>")
-                }
-            } else {
-                let x = inner(&["set", "Set", "frozenset"])?;
-                let elem = rust_type_in(x, true, known)?;
-                if elem.contains("f64") {
-                    return None; // f64 is neither Eq nor Hash: no HashSet element
-                }
-                format!("std::collections::HashSet<{elem}>")
-            }
-        }
-    })
-}
-
-/// Rust element type for a NumPy dtype in NDArray[...]: np.float64 -> f64.
-fn numpy_elem(dtype: &str) -> Option<&'static str> {
-    let d = dtype.trim_start_matches("numpy.").trim_start_matches("np.");
-    Some(match d {
-        "float64" | "double" => "f64",
-        "float32" | "single" => "f32",
-        "int64" => "i64",
-        "int32" => "i32",
-        "int16" => "i16",
-        "int8" => "i8",
-        "uint64" => "u64",
-        "uint32" => "u32",
-        "uint16" => "u16",
-        "uint8" => "u8",
-        "bool" | "bool_" => "bool",
-        _ => return None,
-    })
-}
-
-/// NumPy's name for a dtype string as recorded ("<f8" -> float64).
-fn dtype_name(dtype: &str) -> &str {
-    match dtype.trim_start_matches(['<', '>', '|', '=']) {
-        "f8" => "float64",
-        "f4" => "float32",
-        "i8" => "int64",
-        "i4" => "int32",
-        "i2" => "int16",
-        "i1" => "int8",
-        "u8" => "uint64",
-        "u4" => "uint32",
-        "u2" => "uint16",
-        "u1" => "uint8",
-        "b1" => "bool",
-        other => other,
-    }
-}
-
-/// A recorded array as Python would show it: array([1.0, 2.5], dtype=float64), or just its shape.
-fn array_value(dtype: &str, shape: &[Value], data: &str) -> String {
-    let kind = dtype.trim_start_matches(['<', '>', '|', '=']);
-    let name = dtype_name(dtype);
-    let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
-    let size: usize = kind.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0);
-    let bytes = base64_decode(data).filter(|_| dims.len() == 1 && size > 0 && size <= 8 && !dtype.starts_with('>'));
-    let Some(bytes) = bytes else {
-        let trailing = if dims.len() == 1 { "," } else { "" };
-        return format!("array(shape=({}{trailing}), dtype={name})", dims.join(", "));
-    };
-    let mut values: Vec<String> = bytes
-        .chunks_exact(size)
-        .take(8)
-        .map(|c| {
-            let mut b = [0u8; 8];
-            b[..size].copy_from_slice(c);
-            match kind.as_bytes()[0] {
-                b'f' if size == 8 => format!("{:?}", f64::from_le_bytes(b)),
-                b'f' => format!("{:?}", f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                b'b' => (if b[0] != 0 { "True" } else { "False" }).to_string(),
-                b'i' => {
-                    let shift = 64 - 8 * size as u32;
-                    ((i64::from_le_bytes(b) << shift) >> shift).to_string()
-                }
-                _ => u64::from_le_bytes(b).to_string(),
-            }
-        })
-        .collect();
-    if bytes.len() / size > 8 {
-        values.push("…".into());
-    }
-    format!("array([{}], dtype={name})", values.join(", "))
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let digit = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
-    for c in text.bytes().filter(|&c| c != b'=') {
-        acc = (acc << 6) | digit(c)? as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// Split "a,b[c,d],e" on top-level commas.
-fn split_top(s: &str) -> Vec<String> {
-    let (mut depth, mut cur, mut out) = (0, String::new(), vec![]);
-    for c in s.chars() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    out.push(cur);
-    out
-}
-
-fn ident(name: &str) -> String {
-    rust_ident(name)
-}
-
-/// Unescape a single Python string literal (as emitted by `ast.unparse`, e.g. `'\\n'`, `"don't"`).
-/// Returns None for compound expressions (`"a" + "b"`), prefixes (`b"..."`), or unknown escapes.
-fn parse_py_str_literal(v: &str) -> Option<String> {
-    let quote = match v.as_bytes() {
-        [q @ (b'\'' | b'"'), .., end] if v.len() >= 2 && *end == *q => *q as char,
-        _ => return None,
-    };
-    let inner = &v[1..v.len() - 1];
-    let mut chars = inner.chars().peekable();
-    let mut out = String::with_capacity(inner.len());
-    while let Some(c) = chars.next() {
-        if c == quote {
-            // Unescaped closing quote before the end, e.g. `"a" + "b"`.
-            return None;
-        }
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let esc = chars.next()?;
-        match esc {
-            '\\' => out.push('\\'),
-            '\'' => out.push('\''),
-            '"' => out.push('"'),
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'f' => out.push('\x0c'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\x0b'),
-            '0'..='7' => {
-                let mut val = esc.to_digit(8)?;
-                for _ in 0..2 {
-                    if let Some(&d) = chars.peek()
-                        && ('0'..='7').contains(&d)
-                    {
-                        val = val * 8 + chars.next()?.to_digit(8)?;
-                    } else {
-                        break;
-                    }
-                }
-                out.push(char::from_u32(val)?);
-            }
-            'x' | 'u' | 'U' => {
-                let n = match esc {
-                    'x' => 2,
-                    'u' => 4,
-                    _ => 8,
-                };
-                let mut hex = String::with_capacity(n);
-                for _ in 0..n {
-                    let d = chars.next()?;
-                    if !d.is_ascii_hexdigit() {
-                        return None;
-                    }
-                    hex.push(d);
-                }
-                let code = u32::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(code)?);
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// A Python default value as a PyO3 signature default compatible with `rust_ty`, if it's a simple literal.
-fn rust_default(value: &str, rust_ty: &str) -> Option<String> {
-    let v = value.trim();
-    if v == "None" {
-        return Some("None".into());
-    }
-    let (inner, is_option) = match rust_ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
-        Some(inner) => (inner, true),
-        None => (rust_ty, false),
-    };
-    let lit = match inner {
-        "bool" => match v {
-            "True" => "true".into(),
-            "False" => "false".into(),
-            _ => return None,
-        },
-        "i64" => v.parse::<i64>().ok()?.to_string(),
-        "f64" => {
-            let stripped = v.strip_prefix('+').unwrap_or(v);
-            let unsigned = stripped.strip_prefix('-').unwrap_or(stripped);
-            if !unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            if !stripped.parse::<f64>().is_ok_and(f64::is_finite) {
-                return None;
-            }
-            if stripped.contains(['.', 'e', 'E']) {
-                stripped.to_string()
-            } else if stripped == "-0" {
-                "0.0".into()
-            } else {
-                format!("{stripped}.0")
-            }
-        }
-        "&str" => format!("{:?}", parse_py_str_literal(v)?),
-        _ => return None,
-    };
-    Some(if is_option { format!("Some({lit})") } else { lit })
-}
-
-/// The PyO3 signature default for a parameter: its typed literal, or None when the Python default
-/// isn't a compatible literal (the port then gets Option<T> = None and applies the default itself).
-fn signature_default(p: &crate::hotspot::Param, rust_ty: &str) -> Option<String> {
-    p.default.as_deref().map(|d| rust_default(d, rust_ty).unwrap_or_else(|| "None".into()))
-}
-
-/// The annotation names this class (as a whole word: Point in list[Point], not in PointCloud).
-fn mentions(annotation: Option<&str>, class: &str) -> bool {
-    annotation.is_some_and(|a| a.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == class))
-}
-
-/// Rust name for the struct of a dataclass or NamedTuple: its own, unless that would hide a Rust
-/// prelude type (a NamedTuple called Box).
-fn struct_name(class: &str) -> String {
-    const PRELUDE: &[&str] = &[
-        "Box",
-        "Vec",
-        "String",
-        "Option",
-        "Some",
-        "None",
-        "Result",
-        "Ok",
-        "Err",
-        "Self",
-        "Copy",
-        "Clone",
-        "Send",
-        "Sync",
-        "Sized",
-        "Drop",
-        "Fn",
-        "FnMut",
-        "FnOnce",
-        "Default",
-        "Iterator",
-        "ToString",
-        "ToOwned",
-        "Into",
-        "From",
-        "AsRef",
-        "AsMut",
-        "Eq",
-        "PartialEq",
-        "Ord",
-        "PartialOrd",
-        "Extend",
-        "IntoIterator",
-        "Unpin",
-    ];
-    if PRELUDE.contains(&class) { format!("Py{class}") } else { class.to_string() }
-}
-
-/// `#[derive(FromPyObject)]` structs for the dataclasses and NamedTuples the parameters use, when
-/// every field has a Rust type; PyO3 reads them field by field, by attribute.
-/// Returns (Python class name, Rust struct definition).
-fn record_structs(hs: &Hotspot) -> Vec<(String, String)> {
-    let mut out = vec![];
-    let in_params = |name: &str| hs.params.iter().any(|p| mentions(p.annotation.as_deref(), name));
-    for (name, fields) in hs.records.iter().filter(|(name, _)| in_params(name)) {
-        let Some(types) =
-            fields.iter().map(|f| f.annotation.as_deref().and_then(|a| rust_type(a, true))).collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let mut def = format!("#[derive(FromPyObject)]\n#[allow(dead_code)]\nstruct {} {{\n", struct_name(name));
-        for (f, ty) in fields.iter().zip(types) {
-            if ident(&f.name) != f.name {
-                def.push_str(&format!("    #[pyo3(attribute(\"{}\"))]\n", f.name));
-            }
-            def.push_str(&format!("    {}: {ty},\n", ident(&f.name)));
-        }
-        def.push_str("}\n\n");
-        out.push((name.clone(), def));
-    }
-    out
-}
-
-fn param_rust_type(p: &crate::hotspot::Param, known: &dyn Fn(&str) -> Option<String>) -> String {
-    // `*args` arrives as one tuple and `**kwargs` as an optional dict (None when no keyword was passed).
-    if p.splat {
-        return "&Bound<'_, PyTuple>".into();
-    }
-    if p.kwsplat {
-        return "Option<&Bound<'_, PyDict>>".into();
-    }
-    p.annotation.as_deref().and_then(|a| rust_type_in(a, false, known)).unwrap_or_else(|| "&Bound<'_, PyAny>".into())
-}
-
-pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
-    let structs = record_structs(hs);
-    let known = |a: &str| structs.iter().any(|(name, _)| name == a).then(|| struct_name(a));
-    let param_tys: Vec<String> = hs.params.iter().map(|p| param_rust_type(p, &known)).collect();
-    let mut params: Vec<String> = hs
-        .params
-        .iter()
-        .zip(&param_tys)
-        .map(|(p, base_ty)| {
-            let ty = if signature_default(p, base_ty).as_deref() == Some("None") && !base_ty.starts_with("Option<") {
-                format!("Option<{base_ty}>")
-            } else {
-                base_ty.clone()
-            };
-            format!("{}: {ty}", ident(&p.name))
-        })
-        .collect();
-    let signature = if hs.params.iter().any(|p| p.default.is_some() || p.kwonly || p.splat || p.kwsplat) {
-        let mut parts = vec![];
-        for (i, (p, base_ty)) in hs.params.iter().zip(&param_tys).enumerate() {
-            // A bare `*` starts the keyword-only parameters, unless `*args` already did.
-            if p.kwonly && (i == 0 || !(hs.params[i - 1].kwonly || hs.params[i - 1].splat)) {
-                parts.push("*".to_string());
-            }
-            parts.push(if p.splat {
-                format!("*{}", ident(&p.name))
-            } else if p.kwsplat {
-                format!("**{}", ident(&p.name))
-            } else {
-                match signature_default(p, base_ty) {
-                    Some(d) => format!("{} = {d}", ident(&p.name)),
-                    None => ident(&p.name),
-                }
-            });
-        }
-        format!("#[pyo3(signature = ({}))]\n", parts.join(", "))
-    } else {
-        String::new()
-    };
-    // Generated record structs derive only FromPyObject (for parameters); a returned
-    // dataclass/NamedTuple must construct the original Python class as Py<PyAny>.
-    let ret = hs
-        .returns
-        .as_deref()
-        .and_then(|a| rust_type_at(a, true, true, &|_| None))
-        .unwrap_or_else(|| "Py<PyAny>".into());
-    if ret.contains("PyTuple") || ret.contains("PyDict") {
-        params.insert(0, "py: Python<'_>".into());
-    }
-    let func = ident(&hs.name);
-    let pyfunction = if func.strip_prefix("r#").unwrap_or(&func) == hs.name {
-        "#[pyfunction]".to_string()
-    } else {
-        format!("#[pyfunction(name = {:?})]", hs.name)
-    };
-    format!(
-        "//! Rust port of {id} ({file}:{line}), generated by fast-anything.\n\
-         //! Replace the todo!() with a faithful, fast port. TASK.md has the original and real calls.\n\
-         //! Check it with:  fast verify {id}\n\n\
-         use pyo3::prelude::*;\n\
-         {types}\n\
-         {structs}\
-         {pyfunction}\n\
-         {signature}\
-         #[allow(unused_variables)]\n\
-         fn {func}({params}) -> PyResult<{ret}> {{\n    todo!(\"port {id}\")\n}}\n\n\
-         #[pymodule]\n\
-         fn {ext}(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n    m.add_function(wrap_pyfunction!({func}, m)?)?;\n    Ok(())\n}}\n",
-        id = port.id,
-        file = hs.file,
-        line = hs.line,
-        params = params.join(", "),
-        ext = port.ext,
-        types = match (hs.params.iter().any(|p| p.splat), hs.params.iter().any(|p| p.kwsplat),) {
-            (true, true) => "use pyo3::types::{PyDict, PyTuple};\n",
-            (true, false) => "use pyo3::types::PyTuple;\n",
-            (false, true) => "use pyo3::types::PyDict;\n",
-            (false, false) => "",
-        },
-        structs = structs.iter().map(|(_, def)| def.as_str()).collect::<String>(),
-    )
-}
-
-fn cargo_toml(port: &Port, numpy: bool) -> String {
-    format!(
-        "# Rust port of {id}, generated by fast-anything.\n\
-         [package]\nname = \"{ext}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n\
-         [lib]\nname = \"{ext}\"\ncrate-type = [\"cdylib\"]\n\n\
-         [dependencies]\npyo3 = {{ version = \"{PYO3}\", features = [\"extension-module\", \"abi3-py310\"] }}\n{numpy}\n{profile}",
-        id = port.id,
-        ext = port.ext,
-        numpy = if numpy { format!("numpy = \"{NUMPY}\"\n") } else { String::new() },
-        profile = backend::RELEASE_PROFILE,
-    )
-}
-
-/// Render a recorded JSON value the way Python would print it.
-fn py_value(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(b) => {
-            if *b {
-                "True".into()
-            } else {
-                "False".into()
-            }
-        }
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
-        Value::Array(items) => format!("[{}]", items.iter().map(py_value).collect::<Vec<_>>().join(", ")),
-        Value::Object(map) => match map.iter().next() {
-            Some((tag, Value::Array(items))) if tag == "$tuple" => {
-                let inner: Vec<String> = items.iter().map(py_value).collect();
-                if inner.len() == 1 { format!("({},)", inner[0]) } else { format!("({})", inner.join(", ")) }
-            }
-            Some((tag, Value::Array(items))) if tag == "$set" && items.is_empty() => "set()".into(),
-            Some((tag, Value::Array(items))) if tag == "$set" => {
-                format!("{{{}}}", items.iter().map(py_value).collect::<Vec<_>>().join(", "))
-            }
-            Some((tag, Value::Array(pairs))) if tag == "$dict" => {
-                let inner: Vec<String> = pairs
-                    .iter()
-                    .filter_map(|p| p.as_array())
-                    .filter(|p| p.len() == 2)
-                    .map(|p| format!("{}: {}", py_value(&p[0]), py_value(&p[1])))
-                    .collect();
-                format!("{{{}}}", inner.join(", "))
-            }
-            Some((tag, Value::String(s))) if tag == "$bytes" => {
-                format!("__import__('base64').b64decode({s:?})")
-            }
-            Some((tag, Value::String(s))) if tag == "$bytearray" => {
-                format!("bytearray(__import__('base64').b64decode({s:?}))")
-            }
-            Some((tag, Value::String(s))) if tag == "$float" => format!("float({s:?})"),
-            Some((tag, Value::Array(p))) if tag == "$ndarray" && p.len() == 3 => array_value(
-                p[0].as_str().unwrap_or_default(),
-                p[1].as_array().map(Vec::as_slice).unwrap_or_default(),
-                p[2].as_str().unwrap_or_default(),
-            ),
-            Some((tag, Value::Array(p))) if tag == "$npscalar" && p.len() == 2 => {
-                format!("np.{}({})", dtype_name(p[0].as_str().unwrap_or_default()), py_value(&p[1]))
-            }
-            Some((tag, Value::Array(parts))) if tag == "$obj" && parts.len() == 3 => {
-                let class = parts[1].as_str().unwrap_or_default();
-                let fields: Vec<String> = parts[2]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|f| f.as_array().filter(|f| f.len() == 2))
-                    .map(|f| format!("{}={}", f[0].as_str().unwrap_or_default(), py_value(&f[1])))
-                    .collect();
-                format!("{}({})", class.rsplit('.').next().unwrap_or(class), fields.join(", "))
-            }
-            _ => v.to_string(),
-        },
-    }
-}
-
-fn clip(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
-}
-
-pub fn sample_calls(path: &Path, func: &str, n: usize) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else { return vec![] };
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .take(n)
-        .map(|case| {
-            let mut args: Vec<String> =
-                case["args"].as_array().map(|a| a.iter().map(py_value).collect()).unwrap_or_default();
-            if let Some(kw) = case["kwargs"].as_object() {
-                args.extend(kw.iter().map(|(k, v)| format!("{k}={}", py_value(v))));
-            }
-            let outcome = match case.get("raises") {
-                Some(e) => format!("raises {}", e.as_str().unwrap_or("an exception")),
-                None => py_value(&case["result"]),
-            };
-            format!("{}  ->  {}", clip(&format!("{func}({})", args.join(", ")), 110), clip(&outcome, 60))
-        })
-        .collect()
-}
-
-pub fn task_md(hs: &Hotspot, helpers: &[Hotspot], port: &Port, crate_dir: &Path, held_out: usize) -> String {
-    let fence = "```";
-    let samples = sample_calls(&crate_dir.join("recordings.jsonl"), &hs.name, 8).join("\n");
-    let mut notes = String::new();
-    for w in &hs.warnings {
-        notes.push_str(&format!("- Note: {w}.\n"));
-    }
-    let structs: Vec<String> = record_structs(hs).into_iter().map(|(name, _)| name).collect();
-    for (name, fields) in &hs.records {
-        let list: Vec<String> =
-            fields.iter().map(|f| format!("{}: {}", f.name, f.annotation.as_deref().unwrap_or("?"))).collect();
-        notes.push_str(&format!("- Note: `{name}` is a dataclass/NamedTuple in {} ({}).", hs.file, list.join(", ")));
-        if structs.contains(name) {
-            notes.push_str(&format!(
-                " As a parameter it arrives as the Rust struct `{}` in src/lib.rs.",
-                struct_name(name)
-            ));
-        }
-        if mentions(hs.returns.as_deref(), name) {
-            notes.push_str(&format!(
-                " The result must be a `{name}` too: get the class with `py.import(\"{}\")?.getattr(\"{name}\")?` and call it; verify checks the class and every field.",
-                hs.module.as_deref().unwrap_or_default()
-            ));
-        }
-        notes.push('\n');
-    }
-    if lib_rs(hs, port).contains("numpy::") {
-        notes.push_str("- Note: NDArray parameters arrive as `numpy::PyReadonlyArrayDyn` (`.as_array()` gives an ndarray view, `.as_slice()` a slice when contiguous); return arrays as `Py<numpy::PyArrayDyn<T>>`, e.g. `numpy::ndarray::Array::from(vec).into_dyn().into_pyarray(py).unbind()` with `use numpy::IntoPyArray`. verify compares shape, dtype and values.\n");
-    }
-    let known = |a: &str| structs.iter().any(|name| name == a).then(|| struct_name(a));
-    for p in hs.params.iter().filter(|p| p.splat || p.kwsplat) {
-        notes.push_str(&format!(
-            "- Note: `{}{}` arrives as {}.\n",
-            if p.splat { "*" } else { "**" },
-            p.name,
-            if p.splat {
-                "a `PyTuple` of the extra positional arguments"
-            } else {
-                "an `Option<&Bound<PyDict>>`: None when no keyword argument was passed"
-            },
-        ));
-    }
-    for p in hs.params.iter().filter(|p| !p.splat && !p.kwsplat) {
-        let ty = param_rust_type(p, &known);
-        if let Some(d) = p.default.as_deref().filter(|d| rust_default(d, &ty).is_none()) {
-            notes.push_str(&format!(
-                "- Note: `{}` defaults to `{d}` in Python; the Rust signature takes `None` for it, use that default then.\n",
-                p.name
-            ));
-        }
-    }
-    format!(
-        "# Port `{id}` to Rust\n\n\
-You're in a Rust crate fast-anything generated for this: `{dir}`.\n\
-Write `{func}` in `src/lib.rs` so it behaves **exactly** like the Python below, and runs fast.\n\
-Only edit files in this folder. Don't touch the Python project.\n\n\
-## The original ({file}:{line})\n\n{fence}python\n{source}\n{fence}\n\n\
-{helpers}## Real calls\n\n\
-fast-anything recorded {recorded} real calls (out of {seen} while the app ran). A few:\n\n{fence}\n{samples}\n{fence}\n\n{held}\
-## Rules\n\n\
-- Same result for every input, edge cases included: empty input, zero, negatives, NaN and infinity, non-ASCII text, very long input. verify tests these too.\n\
-- Python `str` indexes by Unicode code point: use `.chars()` (or bytes only after checking `is_ascii()`).\n\
-- Python ints don't overflow. `i64` is fine unless the recorded values are bigger.\n\
-- Floats must match within 1e-9 of their size (or of the largest value in the same list), and zeros keep their sign: -0.0 is not 0.0. Keep the same order of float operations.\n\
-- `.sum()` of an empty float iterator is -0.0 in Rust: start float sums with `fold(0.0, |a, x| a + x)`.\n\
-- `str.split()` splits on everything `str.isspace()` accepts, which is four characters more than Rust's `split_whitespace`: `\\x1c`-`\\x1f` are whitespace in Python and not in Rust. Where the original splits, split on `c.is_whitespace() || ('\\x1c'..='\\x1f').contains(&c)`.\n\
-- `round(x, n)` rounds the exact binary value with ties to even (`0.3125` rounds to `0.312`, not `0.313`), while `(x * 1000.0).round()` breaks ties away from zero: use `round_ties_even()` on the scaled value, or format with `:.n` and parse it back.\n\
-- Where Python raises, raise too (`PyValueError::new_err(...)`, `PyKeyError`, ...).\n\
-- Make it fast: no needless allocation or cloning, borrow inputs, `with_capacity`, fast paths for common cases.\n\
-- std only, unless a crate clearly pays off. Keep the function and module names as they are.\n\
-{notes}\n\
-## Check\n\n\
-Run `cargo check` here. Then fast-anything builds the crate in release mode and replays all {total} recorded calls against it\n\
-(`fast verify {id}`).\n",
-        id = port.id,
-        dir = crate_dir.display(),
-        func = hs.name,
-        file = hs.file,
-        line = hs.line,
-        source = hs.source,
-        recorded = port.recorded.saturating_sub(held_out),
-        held = backend::held_out_note(held_out),
-        total = port.recorded,
-        seen = crate::util::thousands(port.calls_seen),
-        helpers = helpers_md(hs, helpers),
-    )
-}
-
-/// Create the crate (never overwriting a src/lib.rs that's already there) and its TASK.md.
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    let dir = ctx.crate_dir(port);
-    fs::create_dir_all(dir.join("src"))?;
-    fs::create_dir_all(dir.join(".cargo"))?;
-    fs::write(dir.join("Cargo.toml"), cargo_toml(port, lib_rs(hs, port).contains("numpy::")))?;
-    fs::write(dir.join(".cargo/config.toml"), backend::CARGO_CONFIG)?;
-    let lib = dir.join("src/lib.rs");
-    if !lib.exists() {
-        fs::write(&lib, lib_rs(hs, port))?;
-    }
-    let task = task_md(hs, helpers, port, &dir, ctx.held_out(port));
-    fs::write(dir.join("TASK.md"), &task)?;
-    Ok(task)
-}
-
-/// TASK.md section listing the same-file functions the target calls, to port alongside it.
-pub fn helpers_md(hs: &Hotspot, helpers: &[Hotspot]) -> String {
-    if hs.calls.is_empty() {
-        return String::new();
-    }
-    let mut out = "## Helpers it calls\n\nPort these as private Rust functions in the same crate (they stay in Python for everyone else).\n\n".to_string();
-    for name in &hs.calls {
-        match helpers.iter().find(|h| &h.name == name) {
-            Some(h) => out.push_str(&format!("```python\n{}\n```\n\n", h.source)),
-            None => out.push_str(&format!("- `{name}`: read it in {}\n", hs.file)),
-        }
-    }
-    out
-}
-
-// ------------------------------------------------------------------ verify
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    let python = ctx.runtime()?;
-    let replay = backend::replay(ctx, port)?;
-    let out = replay.out;
-    let job = json!({
-        "base": ctx.base_dir(), "libdir": ctx.lib_dir(), "ext": port.ext, "module": port.module,
-        "module_file": ctx.root.join(&port.file),
-        "func": port.func, "owner": port.owner, "cases": replay.cases, "held_out": replay.held_out, "out": out, "budget": 0.5,
-    });
-    helper(ctx, python, "verify", job, &[])?;
-    let mut v: Verify = serde_json::from_str(&fs::read_to_string(&out)?).context("reading verify results")?;
-    v.built = true;
-    Ok(v)
-}
-
-// ------------------------------------------------------------------ the shim
-
-/// Lines appended to the module (between markers) that swap in the Rust function.
-pub fn shim(port: &Port, lib_rel: &str) -> String {
-    let f = &port.func;
-    [
-        "# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.",
-        &format!("# Undo with:  fast disable {}", port.id),
-        "def _fast_anything_load():",
-        "    import os, sys",
-        "    if os.environ.get(\"FAST_ANYTHING_DISABLE\"):",
-        "        return None",
-        &format!("    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"{lib_rel}\"))"),
-        "    if lib not in sys.path:",
-        "        sys.path.append(lib)",
-        "    try:",
-        &format!("        from {} import {f}", port.ext),
-        "    except ImportError:",
-        "        return None",
-        &format!("    return {f}"),
-        &match port.owner.as_deref() {
-            Some(cls) => format!("{cls}.{f} = staticmethod(_fast_anything_load() or {cls}.{f})"),
-            None => format!("{f} = _fast_anything_load() or {f}"),
-        },
-        "del _fast_anything_load",
-    ]
-    .join("\n")
-}
-
-pub fn strip_shim(text: &str, id: &str) -> String {
-    backend::strip_marked(text, "#", id)
-}
-
-pub fn add_shim(text: &str, port: &Port, lib_rel: &str) -> String {
-    if port.module == "__main__" {
-        // before the if __name__ == "__main__" block, so the app's main code sees the Rust version
-        backend::insert_marked(text, "#", &port.id, &shim(port, lib_rel), main_guard)
-    } else {
-        backend::append_marked(text, "#", &port.id, &shim(port, lib_rel))
-    }
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let from = file.parent().context("module has no folder")?;
-    let lib_rel = forward_slashes(&relative(from, &ctx.lib_dir()));
-    fs::write(&file, add_shim(&text, port, &lib_rel)).with_context(|| format!("writing {}", port.file))
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    fs::write(&file, strip_shim(&text, &port.id)).with_context(|| format!("writing {}", port.file))
+    Ok(profile)
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
-    fn py_launcher_version_selectors_split_and_strip_for_bench() {
+    fn py_launcher_version_selectors_split_and_strip_for_profile() {
         let argv = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         for (prog, raw, want_sel, want_rest) in [
             ("py", "-3 app.py", Some("-3"), vec!["app.py"]),
@@ -1111,12 +264,11 @@ mod tests {
             assert_eq!(rest, want_rest.as_slice(), "{prog} {raw}");
         }
 
-        // Verify bench_command strips the selector on Windows and leaves non-Windows untouched.
-        let dir = std::env::temp_dir().join(format!("fa-py-bench-cmd-{}", std::process::id()));
+        // The profiled command loses the selector on Windows and leaves non-Windows untouched.
+        let dir = std::env::temp_dir().join(format!("fa-py-launcher-cmd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut ctx = Ctx::open(&dir).unwrap();
-        ctx.state.runtime = Some("C:\\Python313\\python.exe".into());
+        let mut ctx = Ctx::new(&dir).unwrap();
         for (cmd, win_want, non_win_want) in [
             (argv("py -3 app.py"), argv("app.py"), argv("-3 app.py")),
             (argv("py -3.13 app.py --flag"), argv("app.py --flag"), argv("-3.13 app.py --flag")),
@@ -1124,35 +276,30 @@ mod tests {
             (argv("py app.py"), argv("app.py"), argv("app.py")),
             (argv("python app.py"), argv("app.py"), argv("app.py")),
         ] {
-            ctx.state.command = cmd.clone();
-            let (exe, got) = crate::backend::Lang::Python.bench_command(&ctx).unwrap();
-            assert_eq!(exe, "C:\\Python313\\python.exe");
+            ctx.command = cmd.clone();
             let want = if cfg!(windows) { win_want } else { non_win_want };
-            assert_eq!(got, want, "{cmd:?}");
-            // Verify profile and record pass the exact same stripped args to runner.py (no selector after --).
-            for mode in ["profile", "record"] {
-                let helper_cmd = helper_command(
-                    &ctx,
-                    "C:\\Python313\\python.exe",
-                    Path::new("runner.py"),
-                    mode,
-                    Path::new("job.json"),
-                    &cmd[1..],
-                );
-                let passed: Vec<String> = helper_cmd
-                    .get_args()
-                    .skip_while(|a| *a != "--")
-                    .skip(1)
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-                assert_eq!(passed, want, "{mode} runner args for {cmd:?}");
-            }
+            // runner.py gets the stripped args (no selector after --).
+            let helper_cmd = helper_command(
+                &ctx,
+                "C:\\Python313\\python.exe",
+                Path::new("runner.py"),
+                "profile",
+                Path::new("job.json"),
+                &cmd[1..],
+            );
+            let passed: Vec<String> = helper_cmd
+                .get_args()
+                .skip_while(|a| *a != "--")
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(passed, want, "profile runner args for {cmd:?}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn py_launcher_scan_and_bench_work_with_version_selectors() {
+    fn py_launcher_scan_works_with_version_selectors() {
         if !cfg!(windows) || !Command::new("py").arg("--version").output().is_ok_and(|o| o.status.success()) {
             eprintln!("no Windows py launcher on PATH, skipping");
             return;
@@ -1188,61 +335,9 @@ mod tests {
             vec!["py".into(), "app.py".into()],
             vec!["python".into(), "app.py".into()],
         ] {
-            crate::pipeline::scan(&dir, cmd.clone(), None).unwrap_or_else(|e| panic!("scan {cmd:?} failed: {e:#}"));
-            let ctx = Ctx::open(&dir).unwrap();
-            let (_, bench_args) = crate::backend::Lang::Python.bench_command(&ctx).unwrap();
-            assert_eq!(bench_args, ["app.py"], "bench args for {cmd:?}");
-            let ported = crate::pipeline::port(&dir, Some("work.crunch"), 10)
-                .unwrap_or_else(|e| panic!("port {cmd:?} failed: {e:#}"));
-            assert_eq!(ported.calls_seen, 50, "recorded calls for {cmd:?}");
-            crate::pipeline::enable(&dir, Some("work.crunch"), true)
-                .unwrap_or_else(|e| panic!("enable {cmd:?} failed: {e:#}"));
-            crate::pipeline::bench(&dir, 1).unwrap_or_else(|e| panic!("bench {cmd:?} failed: {e:#}"));
-            crate::pipeline::disable(&dir, Some("work.crunch"))
-                .unwrap_or_else(|e| panic!("disable {cmd:?} failed: {e:#}"));
+            crate::testing::scan(&dir, cmd.clone(), None).unwrap_or_else(|e| panic!("scan {cmd:?} failed: {e:#}"));
         }
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn port() -> Port {
-        Port {
-            id: "fuzzy.levenshtein".into(),
-            file: "fuzzy.py".into(),
-            module: "fuzzy".into(),
-            func: "levenshtein".into(),
-            ext: "fa_fuzzy_levenshtein".into(),
-            crate_dir: ".fast/ports/fuzzy.levenshtein".into(),
-            recorded: 3,
-            calls_seen: 10,
-            verify: None,
-            enabled: false,
-            lang: crate::backend::Lang::Python,
-            owner: None,
-            line: 1,
-            sources: vec![],
-        }
-    }
-
-    #[test]
-    fn shim_round_trips() {
-        for original in ["def f():\n    return 1\n", "def f():\r\n    return 1\r\n", "x = 1"] {
-            let on = add_shim(original, &port(), ".fast/lib");
-            assert!(on.contains("from fa_fuzzy_levenshtein import levenshtein"));
-            assert_eq!(add_shim(&on, &port(), ".fast/lib"), on, "enabling twice changes nothing");
-            let off = strip_shim(&on, "fuzzy.levenshtein");
-            assert_eq!(off.trim_end(), original.trim_end());
-            if original.ends_with('\n') {
-                assert_eq!(off, original);
-            }
-        }
-    }
-
-    #[test]
-    fn shim_for_a_static_method() {
-        let port = Port { owner: Some("Text".into()), ..port() };
-        let on = add_shim("class Text:\n    pass\n", &port, ".fast/lib");
-        assert!(on.contains("Text.levenshtein = staticmethod(_fast_anything_load() or Text.levenshtein)"), "{on}");
-        assert_eq!(strip_shim(&on, "fuzzy.levenshtein"), "class Text:\n    pass\n");
     }
 
     #[test]
@@ -1263,7 +358,7 @@ mod tests {
         let app = "import time\n\ndef work(n):\n    return sum(i * i for i in range(n))\n\nif __name__ == '__main__':\n    while True:\n        work(20000)\n        time.sleep(0.05)\n        if work(1) > 0:\n            time.sleep(3600)\n";
         fs::write(dir.join("app.py"), app.replace("work(1) > 0", "time.time() < 0")).unwrap();
         fs::write(dir.join("slow.py"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let started = std::time::Instant::now();
         let looping = profile(&ctx, python, &["app.py".into()], Some(1.0), false);
         let blocked = profile(&ctx, python, &["slow.py".into()], Some(1.0), false);
@@ -1345,7 +440,7 @@ mod tests {
                      assert info['owner'] == 'Text' and info['blockers'] == [], info\n\
                      assert [(p['name'], p['default']) for p in info['params']] == [('a', None), ('b', \"'x'\")], info['params']\n\
                      info = describe(f, 9, 'capped', None, d)\n\
-                     assert info['blockers'] == ['classmethod that uses cls (one that doesn\\'t can move)'], info\n";
+                     assert info['blockers'] == ['classmethod that uses cls'], info\n";
         let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1626,7 +721,7 @@ sys.exit(1 if fails else 0)
              \x20   print(total)\n",
         )
         .unwrap();
-        let scanned = crate::pipeline::scan(&dir, vec![python.into(), "app.py".into()], None);
+        let scanned = crate::testing::scan(&dir, vec![python.into(), "app.py".into()], None);
         let _ = fs::remove_dir_all(&dir);
         let scanned = scanned.unwrap();
         let h = scanned
@@ -1662,11 +757,11 @@ sys.exit(1 if fails else 0)
         )
         .unwrap();
         let cmd: Vec<String> = vec![python.into(), "app.py".into()];
-        let default = crate::pipeline::scan(&dir, cmd.clone(), None);
-        let kept = crate::pipeline::scan_with(&dir, cmd, None, false, true);
-        // a raised exception is kept too, and its traceback stays in the app's output
+        let default = crate::testing::scan(&dir, cmd.clone(), None);
+        let kept = crate::testing::scan_keeping_failed(&dir, cmd);
+        // a raised exception is kept too
         fs::write(dir.join("boom.py"), "from work import crunch\ncrunch(2000)\nraise ValueError('boom')\n").unwrap();
-        let raised = crate::pipeline::scan_with(&dir, vec![python.into(), "boom.py".into()], None, false, true);
+        let raised = crate::testing::scan_keeping_failed(&dir, vec![python.into(), "boom.py".into()]);
         let _ = fs::remove_dir_all(&dir);
         assert!(default.is_err(), "without --keep-failed a failing run still aborts the scan");
         let kept = kept.unwrap();
@@ -1678,7 +773,6 @@ sys.exit(1 if fails else 0)
         );
         let raised = raised.unwrap();
         assert!(raised.notes.iter().any(|n| n.contains("raised ValueError")), "{:?}", raised.notes);
-        assert!(raised.app_output.is_some());
     }
 
     #[test]
@@ -1713,7 +807,7 @@ sys.exit(1 if fails else 0)
              \x20   print(sum(parse_clock('12:34:56', ' win ') for _ in range(300)))\n",
         )
         .unwrap();
-        let scanned = crate::pipeline::scan(&dir, vec![python.into(), "app.py".into()], None);
+        let scanned = crate::testing::scan(&dir, vec![python.into(), "app.py".into()], None);
         let _ = fs::remove_dir_all(&dir);
         let scanned = scanned.unwrap();
         let h = scanned
@@ -1725,165 +819,6 @@ sys.exit(1 if fails else 0)
     }
 
     #[test]
-    fn maps_annotations() {
-        assert_eq!(rust_type("str", false).as_deref(), Some("&str"));
-        assert_eq!(rust_type("str", true).as_deref(), Some("String"));
-        assert_eq!(rust_type("bytes", false).as_deref(), Some("&[u8]"));
-        assert_eq!(rust_type("bytes", true).as_deref(), Some("Vec<u8>"));
-        assert_eq!(rust_type("bytearray", false).as_deref(), Some("std::borrow::Cow<'_, [u8]>"));
-        assert_eq!(rust_type("bytearray", true).as_deref(), Some("Vec<u8>"));
-        assert_eq!(rust_type("list[int]", false).as_deref(), Some("Vec<i64>"));
-        assert_eq!(rust_type("List[str]", false).as_deref(), Some("Vec<String>"));
-        assert_eq!(rust_type("list[bytes]", false).as_deref(), Some("Vec<Vec<u8>>"));
-        assert_eq!(rust_type("tuple[int, float]", true).as_deref(), Some("(i64, f64)"));
-        assert_eq!(rust_type("tuple[int]", true).as_deref(), Some("(i64,)"));
-        assert_eq!(
-            rust_type("dict[str, list[float]]", true).as_deref(),
-            Some("std::collections::HashMap<String, Vec<f64>>")
-        );
-        assert_eq!(rust_type("float | None", false).as_deref(), Some("Option<f64>"));
-        assert_eq!(rust_type("Optional[int]", false).as_deref(), Some("Option<i64>"));
-        assert_eq!(rust_type("MyClass", false), None);
-        assert_eq!(rust_type("tuple[int, ...]", true).as_deref(), Some("Vec<i64>"));
-        assert_eq!(rust_type("tuple[str, ...]", true).as_deref(), Some("Vec<String>"));
-        // f64 is neither Eq nor Hash: no HashSet or HashMap of it would compile
-        assert_eq!(rust_type("set[int]", false).as_deref(), Some("std::collections::HashSet<i64>"));
-        for no_hash in ["set[float]", "frozenset[float]", "dict[float, int]", "dict[tuple[int, float], str]"] {
-            assert_eq!(rust_type(no_hash, false), None, "{no_hash}");
-        }
-        assert_eq!(
-            rust_type("dict[str, float]", false).as_deref(),
-            Some("std::collections::HashMap<String, f64>"),
-            "only the key has to be hashable"
-        );
-    }
-
-    #[test]
-    fn dicts_come_back_in_order_and_bytearrays_are_accepted() {
-        use crate::hotspot::Param;
-        let param = |name: &str, annotation: &str| Param {
-            name: name.into(),
-            annotation: Some(annotation.into()),
-            ..Param::default()
-        };
-        // a returned dict is built by the port, so it keeps the order it was built in
-        for (returns, want) in [
-            ("dict[str, int]", "(py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>>"),
-            ("typing.Dict[str, list[float]]", "-> PyResult<Py<pyo3::types::PyDict>>"),
-            ("Mapping[str, int]", "-> PyResult<Py<pyo3::types::PyDict>>"),
-            ("dict[str, int] | None", "-> PyResult<Option<Py<pyo3::types::PyDict>>>"),
-            ("list[dict[str, int]]", "-> PyResult<Vec<Py<pyo3::types::PyDict>>>"),
-            ("tuple[int, dict[str, int]]", "-> PyResult<(i64, Py<pyo3::types::PyDict>)>"),
-            ("dict[float, int]", "-> PyResult<Py<PyAny>>"),
-        ] {
-            let lib = lib_rs(&Hotspot { returns: Some(returns.into()), ..Hotspot::default() }, &port());
-            assert!(lib.contains(want), "{returns}:\n{lib}");
-            assert!(!lib.contains("HashMap"), "{returns}:\n{lib}");
-        }
-        // a parameter is only read, so a HashMap does
-        let hs = Hotspot {
-            name: "f".into(),
-            params: vec![param("d", "dict[str, int]"), param("raw", "bytearray"), param("frozen", "bytes")],
-            returns: Some("int".into()),
-            ..Hotspot::default()
-        };
-        let lib = lib_rs(&hs, &port());
-        assert!(
-            lib.contains(
-                "fn f(d: std::collections::HashMap<String, i64>, raw: std::borrow::Cow<'_, [u8]>, frozen: &[u8]) -> PyResult<i64>"
-            ),
-            "{lib}"
-        );
-        let hs = Hotspot { params: vec![param("seen", "set[float]")], ..Hotspot::default() };
-        assert!(lib_rs(&hs, &port()).contains("(seen: &Bound<'_, PyAny>)"), "an f64 set has no Rust type");
-        let v: Value = serde_json::from_str(r#"{"$bytearray": "aGVsbG8="}"#).unwrap();
-        assert_eq!(py_value(&v), r#"bytearray(__import__('base64').b64decode("aGVsbG8="))"#);
-    }
-
-    #[test]
-    fn renders_python_values() {
-        let v: Value = serde_json::from_str(
-            r#"[null, true, "a", {"$bytes": "aGVsbG8="}, {"$tuple": [1, 2]}, {"$dict": [["k", 1.5]]}]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            py_value(&v),
-            r#"[None, True, "a", __import__('base64').b64decode("aGVsbG8="), (1, 2), {"k": 1.5}]"#
-        );
-        let sets: Value = serde_json::from_str(r#"[{"$set": []}, {"$set": [1]}, {"$dict": []}]"#).unwrap();
-        assert_eq!(py_value(&sets), "[set(), {1}, {}]");
-    }
-
-    #[test]
-    fn signature_keeps_required_params_before_optional() {
-        use crate::hotspot::Param;
-        let param = |name: &str, annotation: &str, default: Option<&str>, kwonly: bool| Param {
-            name: name.into(),
-            annotation: Some(annotation.into()),
-            default: default.map(Into::into),
-            kwonly,
-            splat: false,
-            kwsplat: false,
-        };
-        let mut hs = Hotspot {
-            name: "join_words".into(),
-            params: vec![
-                param("words", "list[str]", None, false),
-                param("n", "int", Some("3"), false),
-                param("sep", "str", Some("SEP"), false),
-            ],
-            ..Hotspot::default()
-        };
-        let lib = lib_rs(&hs, &port());
-        assert!(lib.contains("#[pyo3(signature = (words, n = 3, sep = None))]"), "{lib}");
-        assert!(lib.contains("fn join_words(words: Vec<String>, n: i64, sep: Option<&str>)"), "{lib}");
-
-        hs.params = vec![param("a", "int", Some("1"), false), param("b", "int", None, true)];
-        let lib = lib_rs(&hs, &port());
-        assert!(lib.contains("#[pyo3(signature = (a = 1, *, b))]"), "{lib}");
-        assert!(lib.contains("fn join_words(a: i64, b: i64)"), "{lib}");
-    }
-
-    #[test]
-    fn star_args_and_kwargs_reach_the_stub_signature() {
-        use crate::hotspot::Param;
-        let p = |name: &str, annotation: Option<&str>| Param {
-            name: name.into(),
-            annotation: annotation.map(Into::into),
-            ..Param::default()
-        };
-        let mut hs = Hotspot {
-            name: "total".into(),
-            params: vec![
-                p("a", Some("int")),
-                Param { splat: true, ..p("args", None) },
-                Param { kwonly: true, default: Some("2".into()), ..p("scale", Some("int")) },
-                Param { kwsplat: true, ..p("kw", None) },
-            ],
-            ..Hotspot::default()
-        };
-        let lib = lib_rs(&hs, &port());
-        assert!(lib.contains("use pyo3::types::{PyDict, PyTuple};"), "{lib}");
-        assert!(lib.contains("#[pyo3(signature = (a, *args, scale = 2, **kw))]"), "{lib}");
-        assert!(
-            lib.contains("fn total(a: i64, args: &Bound<'_, PyTuple>, scale: i64, kw: Option<&Bound<'_, PyDict>>)"),
-            "{lib}"
-        );
-
-        // only **kwargs: no bare `*`, only the dict import
-        hs.params = vec![p("a", Some("int")), Param { kwsplat: true, ..p("kw", None) }];
-        let lib = lib_rs(&hs, &port());
-        assert!(lib.contains("use pyo3::types::PyDict;") && !lib.contains("PyTuple"), "{lib}");
-        assert!(lib.contains("#[pyo3(signature = (a, **kw))]"), "{lib}");
-
-        // a plain signature is unchanged: no extra imports, no signature attribute
-        hs.params = vec![p("a", Some("int"))];
-        let lib = lib_rs(&hs, &port());
-        assert!(!lib.contains("pyo3::types") && !lib.contains("#[pyo3("), "{lib}");
-        assert!(lib.contains("use pyo3::prelude::*;\n\n#[pyfunction]"), "{lib}");
-    }
-
-    #[test]
     fn a_project_path_with_the_separator_skips_worker_hooks_instead_of_failing() {
         let sep = if cfg!(windows) { ';' } else { ':' };
         let has_path = |cmd: &Command| cmd.get_envs().any(|(k, v)| k == "PYTHONPATH" && v.is_some());
@@ -1891,138 +826,11 @@ sys.exit(1 if fails else 0)
             let dir = std::env::temp_dir().join(format!("fa-py-workers-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            let ctx = Ctx::open(&dir).unwrap();
+            let ctx = Ctx::new(&dir).unwrap();
             let mut cmd = Command::new("python3");
             watch_workers(&ctx, &mut cmd, Path::new("runner.py"), Path::new("job.json"), "scan").unwrap();
             assert_eq!(has_path(&cmd), hooked, "{name}");
             let _ = fs::remove_dir_all(&dir);
-        }
-    }
-
-    #[test]
-    fn task_md_warns_about_python_whitespace_and_rounding() {
-        let dir = std::env::temp_dir().join(format!("fa-py-task-traps-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let hs = Hotspot { name: "split_words".into(), file: "work.py".into(), line: 1, ..Hotspot::default() };
-        let md = task_md(&hs, &[], &port(), &dir, 0);
-        let _ = fs::remove_dir_all(&dir);
-        // 0.3125 * 1000.0 is exact, so a port that rounds the scaled value lands on 0.313: the
-        // brief has to name the trap, not only the 1e-9 tolerance above it.
-        assert!(md.contains("str.isspace()"), "{md}");
-        assert!(md.contains("\\x1c"), "the whitespace rule names the code points Python splits on: {md}");
-        assert!(md.contains("round_ties_even"), "the rounding rule must name what to use instead: {md}");
-        assert!(md.contains("0.312"), "{md}");
-    }
-
-    #[test]
-    fn scaffold_defaults_match_rust_types_and_unescape_strings() {
-        use crate::hotspot::Param;
-        let p = |name: &str, annotation: Option<&str>, default: Option<&str>| Param {
-            name: name.into(),
-            annotation: annotation.map(Into::into),
-            default: default.map(Into::into),
-            kwonly: false,
-            splat: false,
-            kwsplat: false,
-        };
-        let hs = Hotspot {
-            name: "scale".into(),
-            file: "work.py".into(),
-            line: 1,
-            params: vec![
-                p("xs", Some("list[float]"), None),
-                p("factor", Some("float"), Some("1")),
-                p("bias", Some("float"), Some("-2")),
-                p("pos_i", Some("int"), Some("+1")),
-                p("pos_f", Some("float"), Some("+2")),
-                p("pos_fd", Some("float"), Some("+1.5")),
-                p("big_f", Some("float"), Some("100000000000000000000")),
-                p("neg_z", Some("float"), Some("-0")),
-                p("neg_zf", Some("float"), Some("-0.0")),
-                p("tol", Some("float"), Some("1e-6")),
-                p("flag", Some("bool"), Some("False")),
-                p("opt_b", Some("bool | None"), Some("True")),
-                p("bad_b", Some("bool"), Some("1")),
-                p("sep", Some("str"), Some(r"'\n'")),
-                p("quote", Some("str"), Some(r#""don't""#)),
-                p("tab", Some("str"), Some(r"'\t'")),
-                p("slash", Some("str"), Some(r"'\\'")),
-                p("cap", Some("int | None"), Some("10")),
-                p("opt_none", Some("int | None"), Some("None")),
-                p("opt_const", Some("Optional[int]"), Some("CONST")),
-                p("opt_f", Some("Optional[float]"), Some("0")),
-                p("opt_s", Some("str | None"), Some(r"'\n'")),
-                p("untyped", None, Some("5")),
-                p("compound", Some("str"), Some(r#""a" + "b""#)),
-                p("bad_inf", Some("float"), Some("inf")),
-                p("bare_dot", Some("float"), Some(".5")),
-            ],
-            returns: Some("float".into()),
-            ..Hotspot::default()
-        };
-        let lib = lib_rs(&hs, &port());
-        assert!(
-            lib.contains(
-                "#[pyo3(signature = (xs, factor = 1.0, bias = -2.0, pos_i = 1, pos_f = 2.0, pos_fd = 1.5, big_f = 100000000000000000000.0, neg_z = 0.0, neg_zf = -0.0, tol = 1e-6, flag = false, opt_b = Some(true), bad_b = None, sep = \"\\n\", quote = \"don't\", tab = \"\\t\", slash = \"\\\\\", cap = Some(10), opt_none = None, opt_const = None, opt_f = Some(0.0), opt_s = Some(\"\\n\"), untyped = None, compound = None, bad_inf = None, bare_dot = None))]"
-            ),
-            "{lib}"
-        );
-        assert!(
-            lib.contains(
-                "fn scale(xs: Vec<f64>, factor: f64, bias: f64, pos_i: i64, pos_f: f64, pos_fd: f64, big_f: f64, neg_z: f64, neg_zf: f64, tol: f64, flag: bool, opt_b: Option<bool>, bad_b: Option<bool>, sep: &str, quote: &str, tab: &str, slash: &str, cap: Option<i64>, opt_none: Option<i64>, opt_const: Option<i64>, opt_f: Option<f64>, opt_s: Option<&str>, untyped: Option<&Bound<'_, PyAny>>, compound: Option<&str>, bad_inf: Option<f64>, bare_dot: Option<f64>)"
-            ),
-            "{lib}"
-        );
-
-        // TASK.md notes must list the exact same parameters that fell back to None
-        // and must NOT complain about typed defaults (or explicit `= None`) emitted directly.
-        let dir = std::env::temp_dir().join(format!("fa-py-defaults-task-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let md = task_md(&hs, &[], &port(), &dir, 0);
-        let _ = fs::remove_dir_all(&dir);
-        assert!(md.contains("`bad_b` defaults to `1`"), "{md}");
-        assert!(md.contains("`opt_const` defaults to `CONST`"), "{md}");
-        assert!(md.contains("`untyped` defaults to `5`"), "{md}");
-        assert!(md.contains("`compound` defaults to `\"a\" + \"b\"`"), "{md}");
-        assert!(md.contains("`bad_inf` defaults to `inf`"), "{md}");
-        assert!(md.contains("`bare_dot` defaults to `.5`"), "{md}");
-        assert!(!md.contains("`factor` defaults to"), "{md}");
-        assert!(!md.contains("`pos_i` defaults to"), "{md}");
-        assert!(!md.contains("`big_f` defaults to"), "{md}");
-        assert!(!md.contains("`sep` defaults to"), "{md}");
-        assert!(!md.contains("`cap` defaults to"), "{md}");
-        assert!(!md.contains("`opt_none` defaults to"), "{md}");
-
-        // Direct string literal parser checks (empty, octal, hex, unicode, rejection of bad escapes/compounds/surrogates).
-        assert_eq!(parse_py_str_literal(r#""""#).as_deref(), Some(""));
-        assert_eq!(parse_py_str_literal("''").as_deref(), Some(""));
-        assert_eq!(parse_py_str_literal("\""), None);
-        assert_eq!(parse_py_str_literal(r"'\n\t\r\\'\''").as_deref(), None);
-        assert_eq!(parse_py_str_literal(r"'\n\t\r\\\''").as_deref(), Some("\n\t\r\\'"));
-        assert_eq!(parse_py_str_literal(r"'\x41\u00e9\U0001f600\0'").as_deref(), Some("Aé😀\0"));
-        assert_eq!(parse_py_str_literal(r#""a" + "b""#), None);
-        assert_eq!(parse_py_str_literal(r"b'abc'"), None);
-        assert_eq!(parse_py_str_literal(r"'\q'"), None);
-        assert_eq!(parse_py_str_literal(r"'\ud800'"), None);
-        assert_eq!(parse_py_str_literal(r"'\x+a'"), None);
-        assert_eq!(parse_py_str_literal(r"'\u-001'"), None);
-        assert_eq!(rust_default("-.5", "f64"), None);
-    }
-
-    #[test]
-    fn tuple_returns_stay_tuples() {
-        for (returns, want) in [
-            ("tuple[int, ...]", "(py: Python<'_>) -> PyResult<Py<pyo3::types::PyTuple>>"),
-            ("typing.Tuple[str, ...]", "-> PyResult<Py<pyo3::types::PyTuple>>"),
-            ("tuple[int, ...] | None", "-> PyResult<Option<Py<pyo3::types::PyTuple>>>"),
-            ("list[tuple[int, ...]]", "-> PyResult<Vec<Py<pyo3::types::PyTuple>>>"),
-            ("tuple[int, float]", "-> PyResult<(i64, f64)>"),
-            ("list[tuple[int, int]]", "-> PyResult<Vec<(i64, i64)>>"),
-        ] {
-            let lib = lib_rs(&Hotspot { returns: Some(returns.into()), ..Hotspot::default() }, &port());
-            assert!(lib.contains(want), "{lib}");
         }
     }
 
@@ -2105,93 +913,6 @@ sys.exit(1 if fails else 0)
     }
 
     #[test]
-    fn dataclass_parameters_get_structs() {
-        use crate::hotspot::Param;
-        let field = |name: &str, annotation: &str| Param {
-            name: name.into(),
-            annotation: Some(annotation.into()),
-            ..Param::default()
-        };
-        let mut hs = Hotspot {
-            name: "closest".into(),
-            params: vec![
-                Param { name: "points".into(), annotation: Some("list[Point]".into()), ..Param::default() },
-                Param { name: "box".into(), annotation: Some("Box".into()), ..Param::default() },
-            ],
-            returns: Some("Stats".into()),
-            ..Hotspot::default()
-        };
-        hs.records.insert("Point".into(), vec![field("x", "float"), field("type", "str")]);
-        hs.records.insert("Box".into(), vec![field("lo", "float"), field("hi", "float")]);
-        hs.records.insert("Stats".into(), vec![field("n", "int")]);
-        hs.records.insert("Shape".into(), vec![field("p", "Polygon")]);
-        let lib = lib_rs(&hs, &port());
-        assert!(lib.contains("fn closest(points: Vec<Point>, r#box: PyBox) -> PyResult<Py<PyAny>>"), "{lib}");
-        assert!(lib.contains("struct PyBox {\n    lo: f64,\n    hi: f64,\n}"), "{lib}");
-        assert!(lib.contains("#[pyo3(attribute(\"type\"))]\n    r#type: String,"), "{lib}");
-        assert!(!lib.contains("struct Stats"), "only parameter types get a struct: {lib}");
-
-        let v: Value = serde_json::from_str(r#"{"$obj": ["geo", "Point", [["x", 1.5], ["type", "a"]]]}"#).unwrap();
-        assert_eq!(py_value(&v), r#"Point(x=1.5, type="a")"#);
-
-        // Non-rawable Rust keywords (crate, self, super, Self) must not emit invalid r#crate / r#self.
-        let mut kw_hs = Hotspot {
-            name: "crate".into(),
-            params: vec![
-                Param { name: "super".into(), annotation: Some("str".into()), ..Param::default() },
-                Param { name: "rec".into(), annotation: Some("Rec".into()), ..Param::default() },
-            ],
-            returns: Some("int".into()),
-            ..Hotspot::default()
-        };
-        kw_hs.records.insert("Rec".into(), vec![field("crate", "int"), field("self", "str")]);
-        let kw_lib = lib_rs(&kw_hs, &port());
-        assert!(kw_lib.contains("#[pyfunction(name = \"crate\")]"), "{kw_lib}");
-        assert!(kw_lib.contains("fn crate_(super_: &str, rec: Rec) -> PyResult<i64>"), "{kw_lib}");
-        assert!(kw_lib.contains("#[pyo3(attribute(\"crate\"))]\n    crate_: i64,"), "{kw_lib}");
-        assert!(kw_lib.contains("#[pyo3(attribute(\"self\"))]\n    self_: String,"), "{kw_lib}");
-        assert!(!kw_lib.contains("r#crate") && !kw_lib.contains("r#self") && !kw_lib.contains("r#super"), "{kw_lib}");
-    }
-
-    #[test]
-    fn returned_parameter_dataclass_falls_back_to_pyany() {
-        use crate::hotspot::Param;
-        let field = |name: &str, annotation: &str| Param {
-            name: name.into(),
-            annotation: Some(annotation.into()),
-            ..Param::default()
-        };
-        let make_hs = |name: &str, param_ty: &str, ret_ty: &str| {
-            let mut hs = Hotspot {
-                name: name.into(),
-                params: vec![Param { name: "p".into(), annotation: Some(param_ty.into()), ..Param::default() }],
-                returns: Some(ret_ty.into()),
-                ..Hotspot::default()
-            };
-            hs.records.insert("Point".into(), vec![field("x", "float"), field("y", "float")]);
-            hs
-        };
-
-        for (name, param_ty, ret_ty, want_param) in [
-            ("shift", "Point", "Point", "p: Point"),
-            ("shift_all", "list[Point]", "list[Point]", "p: Vec<Point>"),
-            ("maybe_shift", "Point", "Point | None", "p: Point"),
-            ("with_idx", "Point", "tuple[Point, int]", "p: Point"),
-            ("by_key", "Point", "dict[str, Point]", "p: Point"),
-        ] {
-            let lib = lib_rs(&make_hs(name, param_ty, ret_ty), &port());
-            assert!(
-                lib.contains(&format!("fn {name}({want_param}) -> PyResult<Py<PyAny>>")),
-                "{name} ({ret_ty}) must return Py<PyAny>, not a FromPyObject-only struct:\n{lib}"
-            );
-        }
-
-        // Control: primitive return type still maps to a concrete Rust type when parameter is a dataclass.
-        let lib = lib_rs(&make_hs("norm", "Point", "float"), &port());
-        assert!(lib.contains("fn norm(p: Point) -> PyResult<f64>"), "{lib}");
-    }
-
-    #[test]
     fn records_round_trip_in_the_runner() {
         let Some(python) = ["python3", "python"]
             .into_iter()
@@ -2231,36 +952,6 @@ sys.exit(1 if fails else 0)
         let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    #[test]
-    fn numpy_arrays_map_and_render() {
-        assert_eq!(rust_type("npt.NDArray[np.float64]", false).as_deref(), Some("numpy::PyReadonlyArrayDyn<'_, f64>"));
-        assert_eq!(rust_type("NDArray[numpy.int32]", true).as_deref(), Some("Py<numpy::PyArrayDyn<i32>>"));
-        assert_eq!(rust_type("list[npt.NDArray[np.uint8]]", false).as_deref(), Some("Vec<Py<numpy::PyArrayDyn<u8>>>"));
-        assert_eq!(rust_type("npt.NDArray[np.complex128]", false), None);
-        assert_eq!(rust_type("np.ndarray", false), None, "no dtype, no typed array");
-        // [1.5, -2.0] as little-endian float64, [-1, 300] as int16
-        let v: Value = serde_json::from_str(
-            r#"[{"$ndarray": ["<f8", [2], "AAAAAAAA+D8AAAAAAAAAwA=="]}, {"$ndarray": ["<i2", [2], "//8sAQ=="]},
-                {"$ndarray": ["<f8", [2, 3], ""]}, {"$npscalar": ["<f8", 0.5]}]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            py_value(&v),
-            "[array([1.5, -2.0], dtype=float64), array([-1, 300], dtype=int16), array(shape=(2, 3), dtype=float64), np.float64(0.5)]"
-        );
-        let hs = Hotspot {
-            name: "f".into(),
-            params: vec![crate::hotspot::Param {
-                name: "xs".into(),
-                annotation: Some("npt.NDArray[np.float64]".into()),
-                ..Default::default()
-            }],
-            ..Hotspot::default()
-        };
-        assert!(cargo_toml(&port(), lib_rs(&hs, &port()).contains("numpy::")).contains("numpy = \"0.30\""));
-        assert!(!cargo_toml(&port(), false).contains("numpy"));
     }
 
     #[test]
@@ -2494,7 +1185,7 @@ sys.exit(1 if fails else 0)
                      describe, Recorder = ns['describe'], ns['Recorder']\n\
                      f = os.path.join(d, 'deco.py')\n\
                      lines = {n.name: n.lineno for n in ast.walk(ast.parse(open(f).read())) if isinstance(n, ast.FunctionDef)}\n\
-                     why = ': the port would replace the decorator too'\n\
+                     why = ''\n\
                      for name, deco in (('cached', 'lru_cache(maxsize=None)'), ('cached2', 'functools.cache'), ('logged', 'timed')):\n\
                      \x20   info = describe(f, lines[name], name, None, d)\n\
                      \x20   assert info['blockers'] == ['decorated with @' + deco + why] and info['portability'] == 0.0, (name, info['blockers'])\n\
@@ -2570,7 +1261,7 @@ sys.exit(1 if fails else 0)
     }
 
     #[test]
-    fn utf8_bom_python_file_scans_enables_and_restores_byte_for_byte() {
+    fn utf8_bom_python_file_is_profiled() {
         let Some(python) = ["python3", "python"]
             .into_iter()
             .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
@@ -2590,26 +1281,11 @@ sys.exit(1 if fails else 0)
             b"\xef\xbb\xbffrom work import crunch\r\nif __name__ == '__main__':\r\n    print(sum(crunch(500) for _ in range(50)))\r\n",
         )
         .unwrap();
-        let scanned = crate::pipeline::scan(&dir, vec![python.into(), "app.py".into()], None).unwrap();
+        let scanned = crate::testing::scan(&dir, vec![python.into(), "app.py".into()], None).unwrap();
         let h = scanned.hotspots.iter().find(|h| h.name == "crunch").expect("BOM python file should appear in scan");
         assert!(h.portable(), "crunch should be portable, got {:?}", h.blockers);
-        crate::pipeline::port(&dir, Some("work.crunch"), 10).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
-        let port = &ctx.state.ports["work.crunch"];
-        assert!(!port.sources.is_empty(), "verbatim source should be captured for BOM file");
-        assert!(!ctx.stale(port), "fresh BOM port must not be reported stale");
-        crate::pipeline::enable(&dir, Some("work.crunch"), true).unwrap();
-        let enabled_bytes = fs::read(dir.join("work.py")).unwrap();
-        assert!(enabled_bytes.starts_with(b"\xef\xbb\xbf"), "enable must preserve UTF-8 BOM");
-        assert!(!Ctx::open(&dir).unwrap().stale(port), "enabled BOM port must not be reported stale");
-        crate::pipeline::disable(&dir, Some("work.crunch")).unwrap();
-        let restored_bytes = fs::read(dir.join("work.py")).unwrap();
-        assert_eq!(restored_bytes, work_bytes, "disable must restore BOM file byte for byte");
-        let edited = String::from_utf8_lossy(work_bytes).replace("t = 0", "t = 1");
-        fs::write(dir.join("work.py"), edited.as_bytes()).unwrap();
-        let stale_after_edit = Ctx::open(&dir).unwrap().stale(port);
+        assert_eq!(fs::read(dir.join("work.py")).unwrap(), work_bytes, "a scan leaves the source alone");
         let _ = fs::remove_dir_all(&dir);
-        assert!(stale_after_edit, "editing first-line BOM function must trigger stale detection");
     }
 
     struct WorkerEnv {
@@ -2642,7 +1318,7 @@ sys.exit(1 if fails else 0)
         }
 
         fn run(&self, mode: &str, job: Value, extra: &[&str]) {
-            let job_path = self.dir.join(format!("job-{mode}.json"));
+            let job_path = self.dir.join("job-profile.json");
             let children = self.dir.join("children");
             fs::write(&job_path, job.to_string()).unwrap();
             let _ = fs::remove_dir_all(&children);
@@ -2780,134 +1456,5 @@ sys.exit(1 if fails else 0)
             &[started.to_str().unwrap(), marker.to_str().unwrap()],
         );
         assert!(!marker.exists(), "queued task must not execute after terminate");
-    }
-
-    #[test]
-    fn package_reexports_are_recorded() {
-        let Some(python) = ["python3", "python"]
-            .into_iter()
-            .find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
-        else {
-            eprintln!("no python on PATH, skipping");
-            return;
-        };
-        let tmp = std::env::temp_dir();
-        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
-        let base = tmp.join(format!("fa-py-reexport-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-
-        // 1. Package __init__.py re-exports function directly and under an alias; nested subpackage re-exports too.
-        let d1 = base.join("pkg-func");
-        fs::create_dir_all(d1.join("mypkg/sub")).unwrap();
-        fs::write(d1.join("mypkg/__init__.py"), "from .sub import crunch, crunch as compute\n").unwrap();
-        fs::write(d1.join("mypkg/sub/__init__.py"), "from .core import crunch\n").unwrap();
-        fs::write(
-            d1.join("mypkg/sub/core.py"),
-            "def crunch(n: int) -> int:\n    return sum((i * i) % 97 for i in range(n))\n",
-        )
-        .unwrap();
-        fs::write(
-            d1.join("app.py"),
-            "import mypkg\nfrom mypkg import crunch\n\
-             if __name__ == '__main__':\n\
-             \x20   print(sum(crunch(100) + mypkg.compute(100) for _ in range(15)))\n",
-        )
-        .unwrap();
-        let scanned = crate::pipeline::scan(&d1, vec![python.into(), "app.py".into()], None).unwrap();
-        let h = scanned
-            .hotspots
-            .iter()
-            .find(|h| h.id == "mypkg.sub.core.crunch")
-            .unwrap_or_else(|| panic!("missing mypkg.sub.core.crunch; got {:?}", scanned.hotspots));
-        assert!(h.portable(), "crunch should be portable, got {:?}", h.blockers);
-        let ported = crate::pipeline::port(&d1, Some("mypkg.sub.core.crunch"), 100).unwrap();
-        assert_eq!(ported.calls_seen, 30, "both direct and aliased re-exports must be recorded");
-        assert_eq!(ported.recorded, 30);
-
-        // 2. Package __init__.py re-exports a @staticmethod and @classmethod as top-level callables.
-        // 2. Re-exported @staticmethod, @classmethod, subclass @classmethod, plus unloaded LazyLoader
-        //    and hostile ModuleType subclasses in sys.modules must not crash or trigger lazy imports.
-        let d2 = base.join("pkg-methods");
-        fs::create_dir_all(d2.join("textpkg")).unwrap();
-        fs::write(
-            d2.join("textpkg/__init__.py"),
-            "import importlib.util, sys, types\n\
-             from .ops import Ops, SubOps\n\
-             score_s = Ops.score_s\n\
-             score_c = Ops.score_c\n\
-             sub_c = SubOps.score_c\n\n\
-             # Unloaded lazy module whose execution would fail if touched during Recorder.install.\n\
-             _lazy_spec = importlib.util.spec_from_loader(\n\
-             \x20   'textpkg._never_load',\n\
-             \x20   importlib.util.LazyLoader(\n\
-             \x20       type('_Loader', (), {\n\
-             \x20           'create_module': staticmethod(lambda spec: None),\n\
-             \x20           'exec_module': staticmethod(lambda mod: (_ for _ in ()).throw(RuntimeError('lazy loaded'))),\n\
-             \x20       })()\n\
-             \x20   ),\n\
-             )\n\
-             _lazy_mod = importlib.util.module_from_spec(_lazy_spec)\n\
-             _lazy_spec.loader.exec_module(_lazy_mod)\n\
-             sys.modules['textpkg._never_load'] = _lazy_mod\n\n\
-             # ModuleType subclass with raising __dict__ property and another with raising __setattr__.\n\
-             class _BadDict(types.ModuleType):\n\
-             \x20   @property\n\
-             \x20   def __dict__(self):\n\
-             \x20       raise RuntimeError('dict boom')\n\
-             sys.modules['textpkg._bad_dict'] = _BadDict('textpkg._bad_dict')\n\n\
-             class _FrozenMod(types.ModuleType):\n\
-             \x20   def __setattr__(self, k, v):\n\
-             \x20       raise RuntimeError('frozen')\n\
-             _frozen = _FrozenMod('textpkg._frozen')\n\
-             types.ModuleType.__dict__['__dict__'].__get__(_frozen, types.ModuleType)['alias'] = Ops.score_s\n\
-             sys.modules['textpkg._frozen'] = _frozen\n",
-        )
-        .unwrap();
-        fs::write(
-            d2.join("textpkg/ops.py"),
-            "class Ops:\n\
-             \x20   @staticmethod\n\
-             \x20   def score_s(n: int) -> int:\n\
-             \x20       return sum((i * 3) % 97 for i in range(n))\n\n\
-             \x20   @classmethod\n\
-             \x20   def score_c(cls, n: int) -> int:\n\
-             \x20       return sum((i * 5) % 97 for i in range(n))\n\n\
-             class SubOps(Ops):\n\
-             \x20   pass\n",
-        )
-        .unwrap();
-        fs::write(
-            d2.join("app.py"),
-            "from textpkg import score_s, score_c, sub_c\n\
-             if __name__ == '__main__':\n\
-             \x20   print(sum(score_s(100) + score_c(100) + sub_c(100) for _ in range(10)))\n",
-        )
-        .unwrap();
-        crate::pipeline::scan(&d2, vec![python.into(), "app.py".into()], None).unwrap();
-        let p_s = crate::pipeline::port(&d2, Some("textpkg.ops.Ops.score_s"), 50).unwrap();
-        assert_eq!(p_s.calls_seen, 10, "re-exported staticmethod must be recorded");
-        let p_c = crate::pipeline::port(&d2, Some("textpkg.ops.Ops.score_c"), 50).unwrap();
-        assert_eq!(p_c.calls_seen, 20, "re-exported classmethod and subclass classmethod must both be recorded");
-
-        // 3. Multiprocessing spawned workers using a package re-export are also recorded.
-        let d3 = base.join("pkg-mp");
-        fs::create_dir_all(d3.join("w")).unwrap();
-        fs::write(d3.join("w/__init__.py"), "from .core import sq\n").unwrap();
-        fs::write(d3.join("w/core.py"), "def sq(x: int) -> int:\n    return x * x\n").unwrap();
-        fs::write(
-            d3.join("app.py"),
-            "from concurrent.futures import ProcessPoolExecutor\n\
-             from multiprocessing import get_context\n\
-             from w import sq\n\
-             if __name__ == '__main__':\n\
-             \x20   with ProcessPoolExecutor(2, mp_context=get_context('spawn')) as pool:\n\
-             \x20       print(sum(pool.map(sq, range(12))))\n",
-        )
-        .unwrap();
-        crate::pipeline::scan(&d3, vec![python.into(), "app.py".into()], None).unwrap();
-        let p_mp = crate::pipeline::port(&d3, Some("w.core.sq"), 50).unwrap();
-        assert_eq!(p_mp.calls_seen, 12, "re-exported function in spawned workers must be recorded");
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

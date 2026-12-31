@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a workload may run when `fast.toml` does not say.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -858,6 +858,49 @@ fn git_in(tree: &Path) -> anyhow::Result<impl Fn(&[&str]) -> Command + use<>> {
     })
 }
 
+/// Left in the git folder of a copy once its index is refreshed, and removed together with the copy.
+const REFRESHED: &str = "fast-anything-refreshed";
+
+/// Lets git trust the file times of a fresh copy, once per copy.
+///
+/// Git compares times in whole seconds on most systems, so it reads every file written in the same
+/// second as the index again, each time it is asked what changed. In a copy that is all of them. An
+/// index written in a later second ends that, and git checks the bytes once more before writing it.
+///
+/// This only saves time, so a tree it cannot do this for is left to git as it was.
+fn refresh_index(tree: &Path, git: &impl Fn(&[&str]) -> Command) -> anyhow::Result<()> {
+    let Some(folder) = git_folder(tree) else { return Ok(()) };
+    let marker = folder.join(REFRESHED);
+    if marker.exists() {
+        return Ok(());
+    }
+    let Ok(written) = folder.join("index").metadata().and_then(|index| index.modified()) else {
+        return Ok(());
+    };
+    let second = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    // In the same second, or with a time in the future, a new index would be no better.
+    if second(written) >= second(SystemTime::now()) {
+        return Ok(());
+    }
+    // A failure (a lock left behind by the program, say) is tried again before the next run.
+    if git(&["update-index", "-q", "--refresh"]).run()?.success() {
+        // Without the mark the index is only refreshed again.
+        let _ = std::fs::write(marker, "");
+    }
+    Ok(())
+}
+
+/// The git folder of the checkout `tree` is in, found without starting git: a `.git` folder, or the
+/// one a `.git` file names, as in a linked worktree.
+fn git_folder(tree: &Path) -> Option<PathBuf> {
+    let (root, dot) = tree.ancestors().map(|dir| (dir, dir.join(".git"))).find(|(_, dot)| dot.exists())?;
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let named = std::fs::read_to_string(&dot).ok()?;
+    Some(root.join(named.strip_prefix("gitdir: ")?.trim_end()))
+}
+
 /// Puts back every tracked file of `tree` (and below it) that differs from the tree's HEAD, in the
 /// working folder and the index: the deleted ones, the staged ones, and the ones whose bytes were
 /// rewritten with other line endings. When requested, returns the inventory
@@ -897,6 +940,7 @@ fn restore_tracked(
     }
     forget_clean(tree);
     let git = git_in(tree)?;
+    refresh_index(tree, &git)?;
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let worktree = git(&["diff-files", "--name-only", "-z", "--no-renames", "--relative"]).spawn()?;
     let index = git(&["diff-index", "--cached", "--name-only", "-z", "--no-renames", "--relative", "HEAD"]).spawn()?;

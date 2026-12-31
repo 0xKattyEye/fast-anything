@@ -1,12 +1,11 @@
-//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22).
-//! Profiled with Java Flight Recorder, read with javac's own parser, and bridged to the port with
-//! the Foreign Function & Memory API: nothing to install beyond a JDK 22+.
+//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22) or through
+//! their build. Profiled with Java Flight Recorder and read with javac's own parser: nothing to
+//! install beyond a JDK 22+.
 
-use crate::backend::{self, Profile, Recording};
-use crate::hotspot::{Hotspot, Param, credit, hottest};
-use crate::native::{self, Flavor, Patches};
+use crate::backend::Profile;
+use crate::hotspot::{Hotspot, credit, hottest};
+use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
-use crate::state::{Ctx, Port, Verify};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -18,9 +17,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DESCRIBE: &str = include_str!("java/Describe.java");
-pub(crate) const JSON: &str = include_str!("java/Json.java");
-pub(crate) const REC: &str = include_str!("java/Rec.java");
-pub(crate) const BRIDGE: &str = include_str!("java/Bridge.java");
 /// java options that take the next argument as their value.
 const VALUE_OPTS: &[&str] =
     &["-cp", "-classpath", "--class-path", "-p", "--module-path", "--add-modules", "--source", "--limit-modules"];
@@ -206,15 +202,8 @@ pub(crate) struct Method {
     pub path: PathBuf,
     pub line: u32,
     pub end_line: u32,
-    pub params: Vec<Param>,
-    pub returns: String,
     pub blockers: Vec<String>,
-    pub warnings: Vec<String>,
     pub calls: Vec<String>,
-    pub source: String,
-    /// The id's module when it isn't the JVM class (Kotlin: demo, not demo.FuzzyKt).
-    #[serde(default)]
-    pub module: Option<String>,
 }
 
 fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<Method>> {
@@ -242,30 +231,14 @@ fn hotspot(ctx: &Ctx, m: &Method, total: f64, wall: f64, own: u64, incl: u64) ->
         end_line: m.end_line,
         name: m.name.clone(),
         qualname: m.name.clone(),
-        module: Some(m.module.clone().unwrap_or_else(|| m.class.replace('$', "."))),
         kind: "function".into(),
         tottime: own as f64 / total * wall,
         cumtime: incl as f64 / total * wall,
-        portability: if m.blockers.is_empty() { 0.9 } else { 0.0 },
         blockers: m.blockers.clone(),
-        warnings: m.warnings.clone(),
-        params: m.params.clone(),
-        returns: Some(m.returns.clone()),
-        source: m.source.clone(),
         calls: m.calls.clone(),
         owner: Some(m.owner.clone()),
         ..Hotspot::default()
     }
-}
-
-/// What bench times: Gradle runs without its daemon, which would otherwise outlive the run and
-/// hold its output pipe open.
-pub fn bench_command(ctx: &Ctx, program: &str) -> Result<(String, Vec<String>)> {
-    let mut args = ctx.state.command[1..].to_vec();
-    if runner(program) == Some(Runner::Gradle) && !args.iter().any(|a| a == "--no-daemon") {
-        args.insert(0, "--no-daemon".into());
-    }
-    Ok((program.to_string(), args))
 }
 
 /// The app's command, ready to run: for Gradle without a lingering daemon.
@@ -450,221 +423,10 @@ pub(crate) fn profile_with(
             row
         })
         .collect();
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run), called: None })
+    Ok(Profile { wall, functions, notes: Vec::new(), called: None })
 }
 
 // ------------------------------------------------------------------ editing the source
-
-fn find_body(name: &str, hint: u32) -> impl Fn(&str) -> Option<usize> {
-    let call = format!("{name}(");
-    let spaced = format!("{name} (");
-    move |text: &str| {
-        native::body_line(text, hint, |l| {
-            l.contains("static") && (l.contains(&call) || l.contains(&spaced)) && !l.trim_start().starts_with("//")
-        })
-    }
-}
-
-fn package_line(text: &str) -> String {
-    text.lines().find(|l| l.trim_start().starts_with("package ")).map(|l| l.trim().to_string()).unwrap_or_default()
-}
-
-fn args_array(hs: &Hotspot) -> String {
-    format!("new Object[]{{{}}}", hs.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))
-}
-
-fn ret(hs: &Hotspot) -> String {
-    hs.returns.clone().unwrap_or_else(|| "Object".into())
-}
-
-fn record_prologue(hs: &Hotspot) -> String {
-    let casts: Vec<String> = hs
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, p)| format!("({}) __faA[{i}]", p.annotation.as_deref().unwrap_or("Object")))
-        .collect();
-    format!(
-        "if (!FastAnythingRec.inside) {{\n    @SuppressWarnings(\"unchecked\") {ret} __faR = ({ret}) FastAnythingRec.record({args}, __faA -> {name}({casts}));\n    return __faR;\n}}",
-        ret = ret(hs),
-        args = args_array(hs),
-        name = hs.name,
-        casts = casts.join(", "),
-    )
-}
-
-pub fn record(ctx: &Ctx, program: &str, args: &[String], hs: &Hotspot, out: &Path, limit: usize) -> Result<Recording> {
-    let file = ctx.root.join(&hs.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", hs.file))?;
-    let rec = REC.replace("/*PACKAGE*/", &package_line(&text)).replace("/*ID*/", &hs.id).replace("/*JSON*/", JSON);
-    let patched = native::insert_in_body(
-        &text,
-        "//",
-        &format!("recording {}", hs.id),
-        &record_prologue(hs),
-        find_body(&hs.name, hs.line),
-    )?;
-    let meta = out.with_extension("meta.json");
-    let mut patches = Patches::new(ctx)?;
-    patches.write(&native::sibling(&file, "FastAnythingRec.java")?, &rec)?;
-    patches.write(&file, &patched)?;
-    let run = output(
-        app_command(program, args)
-            .current_dir(&ctx.root)
-            .env("FAST_ANYTHING_RECORD_OUT", out)
-            .env("FAST_ANYTHING_RECORD_META", &meta)
-            .env("FAST_ANYTHING_RECORD_LIMIT", limit.to_string())
-            .env(DISABLE_ENV, "1")
-            .stdin(Stdio::null()),
-        program,
-    );
-    patches.restore()?;
-    let run = run?;
-    ensure!(run.status.success(), "the app failed while recording ({}):\n{}", run.status, tail(&combined(&run), 30));
-    serde_json::from_str(&fs::read_to_string(&meta).context("the recorder wrote nothing")?)
-        .context("reading the recording summary")
-}
-
-// ------------------------------------------------------------------ the crate
-
-/// Rust type for a Java type.
-pub fn rust_type(t: &str) -> Option<String> {
-    let t = t.replace(' ', "").replace("java.util.", "").replace("java.lang.", "");
-    Some(match t.as_str() {
-        "int" | "Integer" => "i32".into(),
-        "long" | "Long" => "i64".into(),
-        "double" | "Double" => "f64".into(),
-        "float" | "Float" => "f32".into(),
-        "short" | "Short" => "i16".into(),
-        "byte" | "Byte" => "i8".into(),
-        "boolean" | "Boolean" => "bool".into(),
-        "String" => "String".into(),
-        _ if t.ends_with("[]") => format!("Vec<{}>", rust_type(&t[..t.len() - 2])?),
-        _ => {
-            let (raw, inner) = t.strip_suffix('>')?.split_once('<')?;
-            match raw {
-                "List" | "ArrayList" | "Collection" | "LinkedList" => format!("Vec<{}>", rust_type(inner)?),
-                "Map" | "HashMap" | "LinkedHashMap" | "TreeMap" => {
-                    format!("std::collections::HashMap<String, {}>", rust_type(inner.strip_prefix("String,")?)?)
-                }
-                _ => return None,
-            }
-        }
-    })
-}
-
-pub const FLAVOR: Flavor = Flavor {
-    lang: backend::Lang::Java,
-    fence: "java",
-    rust_type,
-    default_json: |_| None,
-    rules: &[
-        "Java `int` is `i32` and wraps on overflow: use `wrapping_*` where the original can overflow. `long` is `i64`.",
-        "Java Strings are UTF-16: `length()` and `charAt()` count UTF-16 units. If the code indexes strings, work on `encode_utf16()` (or take a fast path when `is_ascii()`).",
-        "`/` and `%` on integers truncate toward zero, as in Rust. `Math.round` rounds half up: `(x + 0.5).floor()`.",
-        "Arrays and Lists arrive as JSON arrays, Maps as objects with String keys.",
-    ],
-    floats: Some(native::FLOATS),
-};
-
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    native::scaffold(ctx, hs, helpers, port, &FLAVOR)
-}
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    native::verify(ctx, port, false)
-}
-
-// ------------------------------------------------------------------ the bridge
-
-fn bridge_class(port: &Port) -> String {
-    format!("FastAnything_{}", util::slug(&port.id))
-}
-
-fn hotspot_of<'a>(ctx: &'a Ctx, port: &Port) -> Result<&'a Hotspot> {
-    ctx.state
-        .hotspots
-        .iter()
-        .find(|h| h.id == port.id)
-        .with_context(|| format!("{} isn't in the last scan: scan again", port.id))
-}
-
-/// The Java release a Maven or Gradle build compiles for, when it says.
-pub(crate) fn declared_release(root: &Path) -> Option<u32> {
-    let num = |s: &str| -> Option<u32> {
-        let digits: String =
-            s.trim_start_matches(|c: char| !c.is_ascii_digit()).chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().map(|n: u32| if n == 1 { 8 } else { n })
-    };
-    let mut found = Vec::new();
-    for name in ["pom.xml", "build.gradle", "build.gradle.kts"] {
-        let Ok(text) = fs::read_to_string(root.join(name)) else { continue };
-        for key in [
-            "<maven.compiler.release>",
-            "<release>",
-            "<maven.compiler.source>",
-            "<source>",
-            "JavaLanguageVersion.of(",
-            "VERSION_",
-            "release =",
-            "release.set(",
-            "jvmToolchain(",
-        ] {
-            for (i, _) in text.match_indices(key) {
-                // a window of 12 characters, not bytes: the text after it may be non-ASCII
-                let rest = &text[i + key.len()..];
-                let end = rest.char_indices().nth(12).map_or(rest.len(), |(k, _)| k);
-                if let Some(n) = num(&rest[..end]) {
-                    found.push(n);
-                }
-            }
-        }
-    }
-    found.into_iter().min()
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    if let Some(release) = declared_release(&ctx.root).filter(|r| *r < 22) {
-        bail!(
-            "the build compiles for Java {release}; the Rust bridge uses the FFM API from Java 22. Raise the release to 22+ (or run the app as  java App.java)"
-        );
-    }
-    let hs = hotspot_of(ctx, port)?;
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let class = bridge_class(port);
-    let (_, lib) = port.lang.artifact(&port.ext);
-    let lib = util::forward_slashes(&ctx.lib_dir().join(lib));
-    let imports: Vec<&str> =
-        text.lines().map(str::trim).filter(|l| l.starts_with("import ") && !l.starts_with("import static ")).collect();
-    let bridge = BRIDGE
-        .replace("/*PACKAGE*/", &package_line(&text))
-        .replace("/*IMPORTS*/", &imports.join("\n"))
-        .replace("/*CLASS*/", &class)
-        .replace("/*RET*/", &ret(hs))
-        .replace("/*LIB*/", &serde_json::to_string(&lib)?)
-        .replace("/*ID*/", &port.id)
-        .replace("/*JSON*/", JSON);
-    let prologue = format!(
-        "if ({class}.ON) {{\n    @SuppressWarnings(\"unchecked\") {ret} __faR = ({ret}) {class}.call({args});\n    return __faR;\n}}",
-        ret = ret(hs),
-        args = args_array(hs),
-    );
-    let patched = native::insert_in_body(&text, "//", &port.id, &prologue, find_body(&port.func, hs.line))?;
-    fs::write(native::sibling(&file, &format!("{class}.java"))?, bridge)?;
-    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    fs::write(&file, native::strip_in_body(&text, "//", &port.id)).with_context(|| format!("writing {}", port.file))?;
-    let bridge = native::sibling(&file, &format!("{}.java", bridge_class(port)))?;
-    if bridge.exists() {
-        fs::remove_file(bridge)?;
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -690,150 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn the_recorder_adds_edge_cases() {
-        use serde_json::json;
-        let has = |cmd: &str| Command::new(cmd).arg("-version").output().is_ok_and(|o| o.status.success());
-        if !has("java") {
-            eprintln!("no java on PATH, skipping");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("fa-java-edges-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let rec = REC.replace("/*PACKAGE*/", "").replace("/*ID*/", "Check.width").replace("/*JSON*/", JSON);
-        fs::write(dir.join("FastAnythingRec.java"), rec).unwrap();
-        // width throws on an emoji: inputs it throws on aren't fair tests and must be left out
-        let check = r#"
-            public class Check {
-                static int width(String s, int[] xs) {
-                    if (s.indexOf(0x1F44D) >= 0) throw new IllegalArgumentException("emoji");
-                    return s.codePointCount(0, s.length()) + xs.length;
-                }
-                public static void main(String[] a) {
-                    String s = "word ".repeat(40);
-                    for (int k = 0; k < 3; k++) {
-                        int[] xs = new int[20 + k];
-                        FastAnythingRec.record(new Object[] {s, xs}, args -> width((String) args[0], (int[]) args[1]));
-                    }
-                }
-            }
-        "#;
-        fs::write(dir.join("Check.java"), check).unwrap();
-        let out = dir.join("rec.jsonl");
-        let run = Command::new("java")
-            .arg("Check.java")
-            .current_dir(&dir)
-            .env("FAST_ANYTHING_RECORD_OUT", &out)
-            .env("FAST_ANYTHING_RECORD_META", dir.join("meta.json"))
-            .output()
-            .unwrap();
-        let text = fs::read_to_string(&out).unwrap_or_default();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-        let edges: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .filter(|c| c["derived"] == "edge")
-            .collect();
-        let has_arg = |want: &Value, i: usize| edges.iter().any(|c| &c["args"][i] == want);
-        assert!(has_arg(&json!(""), 0) && has_arg(&json!([]), 1), "empty inputs: {text}");
-        // non-ASCII text, added to the short version of the recorded input (64 characters, 8 items)
-        let short: String = "word ".repeat(40).chars().take(64).collect();
-        assert!(has_arg(&json!(format!("{short}\u{65e5}\u{672c}")), 0), "{text}");
-        assert!(!text.contains('\u{1f44d}'), "an input the original throws on");
-        assert!(edges.iter().any(|c| c["args"][1].as_array().is_some_and(|a| a.len() == 8 * 16)), "bigger arrays");
-        assert!(edges.iter().any(|c| c["args"][1][0] == json!(-1)), "special numbers in arrays");
-        assert!(edges.iter().all(|c| c["result"].is_i64()), "every edge has the original's answer");
-        assert!(edges.len() <= 100);
-    }
-
-    #[test]
-    fn nan_and_infinity_travel_tagged() {
-        use serde_json::json;
-        if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("no java on PATH, skipping");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("fa-java-floats-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let rec = REC.replace("/*PACKAGE*/", "").replace("/*ID*/", "Check.scale").replace("/*JSON*/", JSON);
-        fs::write(dir.join("FastAnythingRec.java"), rec).unwrap();
-        // the recorder, then the JSON the bridge uses, both ways (the port isn't built here)
-        let check = r#"
-            public class Check {
-                static double[] scale(double[] xs, double k) {
-                    double[] out = new double[xs.length];
-                    for (int i = 0; i < xs.length; i++) out[i] = xs[i] * k;
-                    return out;
-                }
-                public static void main(String[] a) {
-                    FastAnythingRec.record(new Object[] {new double[] {1.5, Double.POSITIVE_INFINITY}, Double.NEGATIVE_INFINITY},
-                        args -> scale((double[]) args[0], (double) args[1]));
-                    FastAnythingRec.record(new Object[] {new double[] {0.0}, 2.0}, args -> scale((double[]) args[0], (double) args[1]));
-                    Object back = FastAnythingRec.Json.parse(
-                        "{\"a\":[1.5,{\"$float\":\"NaN\"},{\"$float\":\"Infinity\"},{\"$float\":\"-Infinity\"}],\"b\":{\"$float\":\"x\"},\"c\":{}}");
-                    System.out.println(FastAnythingRec.Json.enc(back));
-                    Object xs = FastAnythingRec.Json.convert(((java.util.Map<?, ?>) back).get("a"), double[].class);
-                    System.out.println(java.util.Arrays.toString((double[]) xs));
-                    System.out.println(FastAnythingRec.Json.enc(new Object[] {Float.NaN, -0.0, Float.NEGATIVE_INFINITY}));
-                }
-            }
-        "#;
-        fs::write(dir.join("Check.java"), check).unwrap();
-        let out = dir.join("rec.jsonl");
-        let run = Command::new("java")
-            .arg("Check.java")
-            .current_dir(&dir)
-            .env("FAST_ANYTHING_RECORD_OUT", &out)
-            .env("FAST_ANYTHING_RECORD_META", dir.join("meta.json"))
-            .output()
-            .unwrap();
-        let text = fs::read_to_string(&out).unwrap_or_default();
-        let _ = fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        assert!(run.status.success(), "{stdout}{}", String::from_utf8_lossy(&run.stderr));
-        let calls: Vec<Value> = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
-        assert_eq!(
-            calls.iter().find(|c| c.get("derived").is_none()),
-            Some(&json!({"args": [[1.5, {"$float": "Infinity"}], {"$float": "-Infinity"}],
-                         "result": [{"$float": "-Infinity"}, {"$float": "-Infinity"}]})),
-            "{text}"
-        );
-        // and NaN and infinity are edge cases now that they can be passed
-        let edge = |want: &str| calls.iter().any(|c| c["derived"] == "edge" && c["args"][1] == json!({"$float": want}));
-        assert!(edge("NaN") && edge("Infinity") && edge("-Infinity"), "{text}");
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(
-            lines,
-            [
-                r#"{"a":[1.5,{"$float":"NaN"},{"$float":"Infinity"},{"$float":"-Infinity"}],"b":{"$float":"x"},"c":{}}"#,
-                "[1.5, NaN, Infinity, -Infinity]",
-                r#"[{"$float":"NaN"},-0.0,{"$float":"-Infinity"}]"#,
-            ]
-        );
-    }
-
-    #[test]
-    fn varargs_are_portable_as_arrays() {
-        if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("no java on PATH, skipping");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("fa-java-varargs-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let app = "public class App {\n    static int total(int scale, int... xs) {\n        int s = 0;\n        for (int x : xs) s += x * scale;\n        return s;\n    }\n\n    static int count(String... words) {\n        return words.length;\n    }\n\n    public static void main(String[] args) {\n        System.out.println(total(2, 1, 2, 3) + count(\"a\", \"b\"));\n    }\n}\n";
-        fs::write(dir.join("App.java"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
-        let found = describe(&ctx, "java", &[dir.join("App.java")]);
-        let _ = fs::remove_dir_all(&dir);
-        let found = found.unwrap();
-        for (name, types) in [("total", vec!["int", "int[]"]), ("count", vec!["String[]"])] {
-            let m = found.iter().find(|m| m.name == name).unwrap();
-            assert!(m.blockers.is_empty(), "{name}: {:?}", m.blockers);
-            assert_eq!(m.params.iter().map(|p| p.annotation.as_deref().unwrap()).collect::<Vec<_>>(), types);
-        }
-    }
-
-    #[test]
     fn only_increments_and_decrements_write_a_static_field() {
         if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
             eprintln!("no java on PATH, skipping");
@@ -843,7 +461,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let app = "public class App {\n    static final int MASK = 0xFF;\n    static final boolean DEBUG = false;\n    static final double EPS = 1e-9;\n    static int counter;\n\n    static int mix(int x) {\n        int s = 0;\n        for (int i = 0; i < x; i++) {\n            if (!DEBUG) s += (x ^ i) & ~MASK;\n            s += (int) -EPS + (+MASK);\n        }\n        return s;\n    }\n\n    static int bump(int x) {\n        counter++;\n        return x + counter;\n    }\n\n    static int drop(int x) {\n        return x - --counter;\n    }\n\n    public static void main(String[] args) {\n        System.out.println(mix(3) + bump(1) + drop(1));\n    }\n}\n";
         fs::write(dir.join("App.java"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let found = describe(&ctx, "java", &[dir.join("App.java")]);
         let _ = fs::remove_dir_all(&dir);
         let found = found.unwrap();
@@ -898,7 +516,7 @@ mod tests {
         // total sits 13 frames above the loop that burns the time: jfr print's own default keeps 5
         let app = "public class App {\n    static long leaf(int n) {\n        long s = 0;\n        for (int i = 0; i < n; i++) s += (long) i * i % 7;\n        return s;\n    }\n\n    static long down(int d, int n) {\n        return d == 0 ? leaf(n) : down(d - 1, n);\n    }\n\n    static long total(int n) {\n        return down(12, n);\n    }\n\n    public static void main(String[] args) {\n        long end = System.nanoTime() + 2_000_000_000L, sink = 0;\n        while (System.nanoTime() < end) sink += total(1_000_000);\n        System.out.println(sink);\n    }\n}\n";
         fs::write(dir.join("App.java"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let p = profile(&ctx, "java", &["App.java".into()], None);
         let _ = fs::remove_dir_all(&dir);
         let p = p.unwrap();
@@ -921,7 +539,7 @@ mod tests {
         // a server's shape: work, forever
         let app = "public class App {\n    static long work(int n) {\n        long s = 0;\n        for (int i = 0; i < n; i++) s += (long) i * i % 7;\n        return s;\n    }\n\n    public static void main(String[] args) throws Exception {\n        long sink = 0;\n        while (true) {\n            sink += work(20_000_000);\n            Thread.sleep(1);\n        }\n    }\n}\n";
         fs::write(dir.join("App.java"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let started = Instant::now();
         // the window starts with the JVM, and `java App.java` compiles the source inside it: that
         // takes longer on Windows and on macOS runners, and on a busy Linux runner a 3 s window ended before
@@ -933,55 +551,5 @@ mod tests {
         let p = p.unwrap();
         assert!(p.functions.iter().any(|f| f.name == "work" && f.cumtime > 0.0), "{:?}", p.functions);
         assert!(took < window + 20.0, "{took}");
-    }
-
-    #[test]
-    fn java_types_map_to_rust() {
-        assert_eq!(rust_type("int[][]").as_deref(), Some("Vec<Vec<i32>>"));
-        assert_eq!(rust_type("List<String>").as_deref(), Some("Vec<String>"));
-        assert_eq!(
-            rust_type("Map<String, List<Double>>").as_deref(),
-            Some("std::collections::HashMap<String, Vec<f64>>")
-        );
-        assert_eq!(rust_type("Point"), None);
-        assert_eq!(
-            entry(&["-Xmx1g".into(), "-cp".into(), "x".into(), "App.java".into(), "a".into()]).unwrap(),
-            "App.java"
-        );
-        assert!(entry(&["-jar".into(), "app.jar".into()]).is_err());
-        assert!(is_java("C:\\jdk\\bin\\java.exe") && !is_java("javac"));
-        assert_eq!(runner("mvn"), Some(Runner::Maven));
-        assert_eq!(runner("./gradlew"), Some(Runner::Gradle));
-        assert_eq!(runner("gradlew.bat"), Some(Runner::Gradle));
-        let dir = std::env::temp_dir().join("fa-release-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("pom.xml"),
-            "<properties><maven.compiler.release>17</maven.compiler.release></properties>",
-        )
-        .unwrap();
-        assert_eq!(declared_release(&dir), Some(17));
-        std::fs::write(dir.join("pom.xml"), "<project/>").unwrap();
-        std::fs::write(dir.join("build.gradle.kts"), "tasks.withType<JavaCompile> { options.release = 25 }").unwrap();
-        assert_eq!(declared_release(&dir), Some(25));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_build_file_with_non_ascii_text_still_declares_its_release() {
-        let dir = std::env::temp_dir().join(format!("fa-release-utf8-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        // the 12 bytes after the key end inside the second character of the comment
-        fs::write(dir.join("build.gradle.kts"), "kotlin { jvmToolchain(17) // \u{4f7f}\u{7528}JDK17 }").unwrap();
-        let release = declared_release(&dir);
-        fs::write(
-            dir.join("build.gradle.kts"),
-            "kotlin { jvmToolchain(\u{4f7f}\u{7528}\u{4f7f}\u{7528}\u{4f7f}\u{7528}) }",
-        )
-        .unwrap();
-        let none = declared_release(&dir);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(release, Some(17));
-        assert_eq!(none, None);
     }
 }

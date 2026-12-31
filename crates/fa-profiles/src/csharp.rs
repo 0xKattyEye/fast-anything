@@ -1,14 +1,14 @@
 //! C# / .NET backend: apps run as  dotnet run  (an SDK-style project). fast-anything builds the
 //! project once and runs the built app itself, profiled with the runtime's own EventPipe sampler
-//! (no tools to install), reads the sources with Roslyn, and calls the port through the C bridge
-//! with NativeLibrary. A small helper (src/csharp/Program.cs) is built once per machine.
+//! (no tools to install), and reads the sources with Roslyn. A small helper
+//! (src/csharp/Program.cs) is built once per machine.
 
-use crate::backend::{self, Profile, Recording};
+use crate::backend::Profile;
 use crate::called::Called;
-use crate::hotspot::{Hotspot, Param, credit};
-use crate::native::{self, Flavor, Patches};
+use crate::hotspot::Param;
+use crate::hotspot::{Hotspot, credit};
+use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
-use crate::state::{Ctx, Port, Verify};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -21,9 +21,6 @@ use std::time::{Duration, Instant};
 
 const TOOLS_PROJECT: &str = include_str!("csharp/Tools.csproj");
 const TOOLS_PROGRAM: &str = include_str!("csharp/Program.cs");
-const REC: &str = include_str!("csharp/Rec.cs");
-const BRIDGE: &str = include_str!("csharp/Bridge.cs");
-const JSON: &str = include_str!("csharp/Json.cs");
 
 pub fn is_csharp(program: &str) -> bool {
     util::program_stem(program) == "dotnet"
@@ -164,12 +161,6 @@ fn app_command(dotnet: &str, dll: &Path, args: &[String]) -> Command {
     cmd
 }
 
-pub fn bench_command(ctx: &Ctx, dotnet: &str) -> Result<(String, Vec<String>)> {
-    let run = DotnetRun::parse(&ctx.state.command[1..])?;
-    let dll = build(ctx, dotnet, &run)?;
-    Ok(app_argv(dotnet, &dll, &run.args))
-}
-
 // ------------------------------------------------------------------ the helper (Roslyn + TraceEvent)
 
 fn cache_dir() -> PathBuf {
@@ -193,7 +184,6 @@ fn tools(dotnet: &str) -> Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("Tools.csproj"), TOOLS_PROJECT)?;
     fs::write(dir.join("Program.cs"), TOOLS_PROGRAM)?;
-    crate::ui::line("  building the C# helper (once per machine)…");
     let out = output(
         Command::new(dotnet)
             .args(["build", "-c", "Release", "-nologo", "-v", "q", "-o", "out"])
@@ -252,11 +242,8 @@ struct Method {
     line: u32,
     end_line: u32,
     params: Vec<Param>,
-    returns: String,
     blockers: Vec<String>,
-    warnings: Vec<String>,
     calls: Vec<String>,
-    source: String,
 }
 
 #[derive(Deserialize)]
@@ -543,7 +530,6 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     fs::create_dir_all(&trace_dir)?;
     let mut cmd = app_command(dotnet, &dll, &run.args);
     if let Some(d) = duration {
-        crate::ui::line(format!("  stopping it after {d}s"));
         // the helper's startup hook ends the app from inside, so its trace is complete
         let hook = tools(dotnet)?;
         // theirs is already a list, so it's split first: joined whole it would hold the separator (#212)
@@ -656,7 +642,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         let top: Vec<String> =
             libs.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", *n as f64 / total as f64 * 100.0)).collect();
         notes.push(format!(
-            "{:.0}% of the app's time is spent inside libraries ({}), called from code that can't move to Rust",
+            "{:.0}% of the app's time is spent inside libraries ({}): look at how your code calls them",
             in_libs as f64 / total as f64 * 100.0,
             top.join(", ")
         ));
@@ -687,16 +673,10 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
                 end_line: m.end_line,
                 name: m.name.clone(),
                 qualname: m.name.clone(),
-                module: Some(m.class.replace('+', ".")),
                 kind: "function".into(),
                 tottime: o as f64 / total as f64 * wall,
                 cumtime: n as f64 / total as f64 * wall,
-                portability: if m.blockers.is_empty() { 0.9 } else { 0.0 },
                 blockers: m.blockers.clone(),
-                warnings: m.warnings.clone(),
-                params: m.params.clone(),
-                returns: Some(m.returns.clone()),
-                source: m.source.clone(),
                 calls: m.calls.clone(),
                 owner: Some(m.owner.clone()),
                 ..Hotspot::default()
@@ -714,303 +694,14 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         // What everything is made of, texts and lists of the language itself, says nothing by its name.
         |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
     ));
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&out), called })
+    Ok(Profile { wall, functions, notes, called })
 }
 
 // ------------------------------------------------------------------ editing the source
 
-/// A type as typeof() and casts accept it: no ? on reference types (string?, int[]?, List<T>?).
-fn plain_type(t: &str) -> String {
-    const VALUES: &[&str] = &[
-        "int", "long", "double", "float", "bool", "short", "byte", "sbyte", "uint", "ulong", "ushort", "char",
-        "decimal", "Int32", "Int64", "Double", "Single", "Boolean", "Int16", "Byte", "SByte", "UInt32", "UInt64",
-        "UInt16", "Char",
-    ];
-    let mut out = String::new();
-    for c in t.chars() {
-        if c == '?' {
-            let word: String = out
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let last = word.rsplit('.').next().unwrap_or("");
-            if VALUES.contains(&last) {
-                out.push(c);
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn ret(hs: &Hotspot) -> String {
-    plain_type(hs.returns.as_deref().unwrap_or("object"))
-}
-
-fn args_array(hs: &Hotspot) -> String {
-    format!("new object[] {{ {} }}", hs.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))
-}
-
-fn find_body(name: &str, hint: u32) -> impl Fn(&str) -> Option<usize> {
-    let call = format!("{name}(");
-    let spaced = format!("{name} (");
-    move |text: &str| {
-        native::body_line(text, hint, |l| {
-            l.contains("static") && (l.contains(&call) || l.contains(&spaced)) && !l.trim_start().starts_with("//")
-        })
-    }
-}
-
-fn record_prologue(hs: &Hotspot) -> String {
-    let ty = |p: &Param| plain_type(p.annotation.as_deref().unwrap_or("object"));
-    let types: Vec<String> = hs.params.iter().map(|p| format!("typeof({})", ty(p))).collect();
-    let casts: Vec<String> = hs.params.iter().enumerate().map(|(i, p)| format!("({}) __faA[{i}]", ty(p))).collect();
-    format!(
-        "#nullable disable\nif (!global::FastAnythingRec.Inside)\n{{\n    return ({ret}) global::FastAnythingRec.Record({args}, new global::System.Type[] {{ {types} }}, __faA => {name}({casts}));\n}}\n#nullable restore",
-        ret = ret(hs),
-        args = args_array(hs),
-        types = types.join(", "),
-        name = hs.name,
-        casts = casts.join(", "),
-    )
-}
-
-pub fn record(ctx: &Ctx, dotnet: &str, args: &[String], hs: &Hotspot, out: &Path, limit: usize) -> Result<Recording> {
-    let run = DotnetRun::parse(args)?;
-    let file = ctx.root.join(&hs.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", hs.file))?;
-    let rec = REC.replace("/*ID*/", &hs.id).replace("/*JSON*/", JSON);
-    let patched = native::insert_in_body(
-        &text,
-        "//",
-        &format!("recording {}", hs.id),
-        &record_prologue(hs),
-        find_body(&hs.name, hs.line),
-    )?;
-    let meta = out.with_extension("meta.json");
-    let mut patches = Patches::new(ctx)?;
-    patches.write(&native::sibling(&file, "FastAnythingRec.cs")?, &rec)?;
-    patches.write(&file, &patched)?;
-    let result = build(ctx, dotnet, &run).and_then(|dll| {
-        output(
-            app_command(dotnet, &dll, &run.args)
-                .current_dir(&ctx.root)
-                .env("FAST_ANYTHING_RECORD_OUT", out)
-                .env("FAST_ANYTHING_RECORD_META", &meta)
-                .env("FAST_ANYTHING_RECORD_LIMIT", limit.to_string())
-                .env(DISABLE_ENV, "1")
-                .stdin(Stdio::null()),
-            dotnet,
-        )
-    });
-    patches.restore()?;
-    let ran = result?;
-    ensure!(ran.status.success(), "the app failed while recording ({}):\n{}", ran.status, tail(&combined(&ran), 30));
-    serde_json::from_str(&fs::read_to_string(&meta).context("the recorder wrote nothing")?)
-        .context("reading the recording summary")
-}
-
-// ------------------------------------------------------------------ the crate
-
-/// Rust type for a C# type.
-pub fn rust_type(t: &str) -> Option<String> {
-    let t = t.replace(' ', "").replace("System.Collections.Generic.", "").replace("System.", "");
-    if let Some(inner) = t.strip_suffix('?') {
-        return rust_type(inner).map(|r| format!("Option<{r}>"));
-    }
-    Some(match t.as_str() {
-        "int" | "Int32" => "i32".into(),
-        "long" | "Int64" => "i64".into(),
-        "short" | "Int16" => "i16".into(),
-        "sbyte" | "SByte" => "i8".into(),
-        "uint" | "UInt32" => "u32".into(),
-        "ulong" | "UInt64" => "u64".into(),
-        "ushort" | "UInt16" => "u16".into(),
-        "byte" | "Byte" => "u8".into(),
-        "double" | "Double" => "f64".into(),
-        "float" | "Single" => "f32".into(),
-        "bool" | "Boolean" => "bool".into(),
-        "char" | "Char" => "char".into(),
-        "string" | "String" => "String".into(),
-        _ if t.ends_with("[]") => format!("Vec<{}>", rust_type(&t[..t.len() - 2])?),
-        _ => {
-            let (raw, inner) = t.strip_suffix('>')?.split_once('<')?;
-            match raw {
-                "List" | "IList" | "IReadOnlyList" | "ICollection" | "IReadOnlyCollection" | "IEnumerable" => {
-                    format!("Vec<{}>", rust_type(inner)?)
-                }
-                "Dictionary" | "IDictionary" | "IReadOnlyDictionary" | "SortedDictionary" => {
-                    let value = inner.strip_prefix("string,").or_else(|| inner.strip_prefix("String,"))?;
-                    format!("std::collections::HashMap<String, {}>", rust_type(value)?)
-                }
-                _ => return None,
-            }
-        }
-    })
-}
-
-pub const FLAVOR: Flavor = Flavor {
-    lang: backend::Lang::CSharp,
-    fence: "csharp",
-    rust_type,
-    default_json: |_| None,
-    rules: &[
-        "C# `int` is `i32` and wraps on overflow (unchecked by default): use `wrapping_*` where the original can overflow. `long` is `i64`, `byte` is `u8`.",
-        "C# strings are UTF-16: `Length` and `s[i]` count UTF-16 units. If the code indexes strings, work on `encode_utf16()` (or take a fast path when `is_ascii()`). A `char` arrives as a one-character string.",
-        "`Math.Round` rounds half to even by default: use `round_ties_even()`. `/` and `%` on integers truncate toward zero, as in Rust.",
-        "`ToLowerInvariant` maps one UTF-16 unit at a time; Rust's `to_lowercase` can differ on a few characters (İ, final sigma). `Split((char[]?)null)` splits on Unicode whitespace, like `split_whitespace`.",
-        "Arrays and lists arrive as JSON arrays, dictionaries as objects with string keys.",
-    ],
-    floats: Some(native::FLOATS),
-};
-
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    native::scaffold(ctx, hs, helpers, port, &FLAVOR)
-}
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    native::verify(ctx, port, false)
-}
-
-// ------------------------------------------------------------------ the bridge
-
-fn bridge_class(port: &Port) -> String {
-    format!("FastAnything_{}", util::slug(&port.id))
-}
-
-fn hotspot_of<'a>(ctx: &'a Ctx, port: &Port) -> Result<&'a Hotspot> {
-    ctx.state
-        .hotspots
-        .iter()
-        .find(|h| h.id == port.id)
-        .with_context(|| format!("{} isn't in the last scan: scan again", port.id))
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let hs = hotspot_of(ctx, port)?;
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let class = bridge_class(port);
-    let (_, lib) = port.lang.artifact(&port.ext);
-    let lib = util::forward_slashes(&ctx.lib_dir().join(lib));
-    let bridge = BRIDGE
-        .replace("/*CLASS*/", &class)
-        .replace("/*LIB*/", &serde_json::to_string(&lib)?)
-        .replace("/*ID*/", &port.id)
-        .replace("/*JSON*/", JSON);
-    let prologue = format!(
-        "#nullable disable\nif (global::{class}.On)\n{{\n    return ({ret}) global::{class}.Call({args}, typeof({ret}));\n}}\n#nullable restore",
-        ret = ret(hs),
-        args = args_array(hs),
-    );
-    let patched = native::insert_in_body(&text, "//", &port.id, &prologue, find_body(&port.func, hs.line))?;
-    fs::write(native::sibling(&file, &format!("{class}.cs"))?, bridge)?;
-    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    fs::write(&file, native::strip_in_body(&text, "//", &port.id)).with_context(|| format!("writing {}", port.file))?;
-    let bridge = native::sibling(&file, &format!("{}.cs", bridge_class(port)))?;
-    if bridge.exists() {
-        fs::remove_file(bridge)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn json_carries_nan_and_infinity() {
-        let Some(version) = Command::new("dotnet").arg("--version").output().ok().filter(|o| o.status.success()) else {
-            eprintln!("no dotnet on PATH, skipping");
-            return;
-        };
-        let major = String::from_utf8_lossy(&version.stdout).split('.').next().unwrap_or("8").trim().to_string();
-        let dir = std::env::temp_dir().join(format!("fa-cs-json-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("Check.csproj"),
-            format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net{major}.0</TargetFramework><Nullable>enable</Nullable></PropertyGroup></Project>"),
-        )
-        .unwrap();
-        let usings = "using System;\nusing System.Collections;\nusing System.Collections.Generic;\nusing System.Globalization;\nusing System.Text;\nusing System.Text.Json;\nusing System.Text.Json.Nodes;\nusing System.Text.Json.Serialization;\n";
-        fs::write(dir.join("Json.cs"), format!("{usings}static class Holder\n{{\n{JSON}\n}}\n")).unwrap();
-        let check = r#"using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.Text.Json;
-using System.Text.Json.Nodes;
-var inv = CultureInfo.InvariantCulture;
-Console.WriteLine(Holder.Json.Enc(new object?[] { double.NaN, -0.5, float.PositiveInfinity, new[] { 1.0, double.NegativeInfinity } }));
-var d = (double[])Holder.Json.Dec(JsonNode.Parse("""[1.5,{"$float":"NaN"},{"$float":"-Infinity"}]"""), typeof(double[]))!;
-Console.WriteLine($"{d[0].ToString(inv)} {double.IsNaN(d[1])} {double.IsNegativeInfinity(d[2])}");
-Console.WriteLine(float.IsPositiveInfinity((float)Holder.Json.Dec(JsonNode.Parse("""{"$float":"Infinity"}"""), typeof(float))!));
-var m = JsonSerializer.Deserialize<Dictionary<string, double?>>("""{"a":{"$float":"NaN"},"b":null}""", Holder.Json.Options)!;
-Console.WriteLine($"{double.IsNaN(m["a"]!.Value)} {m["b"] is null}");
-Console.WriteLine(JsonSerializer.Serialize(new[] { double.PositiveInfinity, 2.5 }, Holder.Json.Options));
-try { Holder.Json.Dec(JsonNode.Parse("""{"$float":"nan"}"""), typeof(double)); Console.WriteLine("no error"); }
-catch (JsonException) { Console.WriteLine("error"); }
-"#;
-        fs::write(dir.join("Program.cs"), check).unwrap();
-        let run = Command::new("dotnet").args(["run", "--nologo"]).current_dir(&dir).output().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            run.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&run.stdout),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
-            "[{\"$float\":\"NaN\"},-0.5,{\"$float\":\"Infinity\"},[1.0,{\"$float\":\"-Infinity\"}]]\n\
-             1.5 True True\nTrue\nTrue True\n[{\"$float\":\"Infinity\"},2.5]\nerror\n"
-        );
-    }
-
-    #[test]
-    fn csharp_bits() {
-        assert_eq!(rust_type("int[][]").as_deref(), Some("Vec<Vec<i32>>"));
-        assert_eq!(rust_type("List<string>").as_deref(), Some("Vec<String>"));
-        assert_eq!(rust_type("string?").as_deref(), Some("Option<String>"));
-        assert_eq!(
-            rust_type("Dictionary<string, List<double>>").as_deref(),
-            Some("std::collections::HashMap<String, Vec<f64>>")
-        );
-        assert_eq!(rust_type("Point"), None);
-        assert_eq!(plain_type("string?"), "string");
-        assert_eq!(plain_type("int?"), "int?");
-        assert_eq!(plain_type("List<string?>?"), "List<string>");
-        assert_eq!(plain_type("System.Int32?[]?"), "System.Int32?[]");
-        assert_eq!(split_frame("Ns.Outer+Inner.Run(int32,class System.String)"), Some(("Ns.Outer+Inner", "Run")));
-        assert_eq!(split_frame("Ns.App+<RunAsync>d__3.MoveNext()"), Some(("Ns.App", "RunAsync")));
-        assert_eq!(split_frame("Ns.App+<>c.<Main>b__0_0(int32)"), Some(("Ns.App", "Main")));
-        assert_eq!(split_frame("Ns.App+<>c__DisplayClass2_0.<Load>b__1()"), Some(("Ns.App", "Load")));
-        assert_eq!(split_frame("Ns.App.<Main>g__Step|0_0()"), Some(("Ns.App", "Main")));
-        assert_eq!(split_frame("Ns.App+<>c.<<Main>$>b__0_0()").map(|f| f.0), Some("Ns.App"));
-        let frames = |v: &[&str]| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
-        assert!(idle(&frames(&["Interop+Kernel32.Foo()", "System.Threading.Monitor.Wait(class System.Object,int32)"])));
-        assert!(!idle(&frames(&["Ns.App.Run()", "Ns.App.Main()"])));
-        assert_eq!(library("SixLabors.ImageSharp.Formats.Webp.WebpEncoder.Encode(class X)"), "SixLabors.ImageSharp");
-        assert_eq!(library("System.String.Concat(string,string)"), "System");
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let r = DotnetRun::parse(&s(&["run", "-c", "Release", "--project", "app", "--", "x", "-y"])).unwrap();
-        assert_eq!(r.project.as_deref(), Some("app"));
-        assert_eq!(r.build, s(&["-c", "Release"]));
-        assert_eq!(r.args, s(&["x", "-y"]));
-        assert!(DotnetRun::parse(&s(&["run", "app.cs"])).is_err());
-        assert!(DotnetRun::parse(&s(&["app.dll"])).is_err());
-        assert!(DotnetRun::parse(&s(&["test"])).unwrap_err().to_string().contains("testhost"));
-        assert!(is_csharp("C:\\Program Files\\dotnet\\dotnet.exe") && !is_csharp("dotnet-trace"));
-    }
 
     fn method(name: &str, params: &[&str], blockers: usize) -> Method {
         serde_json::from_value(serde_json::json!({

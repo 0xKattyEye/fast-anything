@@ -718,9 +718,9 @@ def describe(path, line, name, entry, base):
         drop_first = bool(first)
         cls = first[0].arg if first else None
         if cls is None or any(isinstance(n, ast.Name) and n.id == cls for n in ast.walk(node)):
-            blockers.append("classmethod that uses %s (one that doesn't can move)" % (cls or "its class"))
+            blockers.append("classmethod that uses %s" % (cls or "its class"))
     elif kind == "method":
-        blockers.append("method (module-level functions, @staticmethods and @classmethods only for now)")
+        blockers.append("instance method")
     elif kind == "nested":
         blockers.append("nested function")
     if isinstance(node, ast.AsyncFunctionDef):
@@ -728,10 +728,10 @@ def describe(path, line, name, entry, base):
     for d in node.decorator_list:
         if kind == "method" and isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod"):
             continue
-        # lru_cache, functools.wraps wrappers, @njit ...: the port would replace the decorator's work too,
+        # lru_cache, functools.wraps wrappers, @njit ...: what runs is the decorator's work too,
         # and the recording sees the wrapper's calls, not the function's
         text = ast.unparse(d)
-        blockers.append("decorated with @%s: the port would replace the decorator too" % (
+        blockers.append("decorated with @%s" % (
             text if len(text) <= 40 else text[:39] + "…"))
 
     args = node.args

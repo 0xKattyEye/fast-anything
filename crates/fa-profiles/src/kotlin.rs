@@ -1,21 +1,13 @@
 //! Kotlin backend (Kotlin/JVM): Gradle projects with sources in src/main/kotlin, run as
-//! gradle run. The JVM side is the Java backend's: Flight Recorder profiles the
-//! run and the same generated Java classes record calls and call the port through the FFM API;
-//! they go in src/main/java, where the build compiles them. Kotlin's own part is reading the
-//! sources (top-level functions, object and companion members, extension functions) and the
-//! Kotlin prologues that hand a call to those classes.
+//! gradle run. The JVM side is the Java backend's. Kotlin's own part is reading the sources
+//! (top-level functions, object and companion members, extension functions).
 
-use crate::backend::{self, Lang, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
+use crate::backend::{Lang, Profile};
 use crate::java::{self, Method, Runner};
-use crate::native::{self, Flavor, Patches};
-use crate::python::DISABLE_ENV;
-use crate::state::{Ctx, Port, Verify};
-use crate::util::{self, combined, output, tail};
-use anyhow::{Context, Result, bail, ensure};
+use crate::measurement::Ctx;
+use anyhow::{Result, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// A Gradle build with Kotlin sources is a Kotlin app.
 pub fn refine(lang: Lang, program: &str, root: &Path) -> Lang {
@@ -225,27 +217,6 @@ fn words(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '@')).filter(|w| !w.is_empty()).collect()
 }
 
-/// Split on commas outside brackets.
-fn split_top(s: &str) -> Vec<String> {
-    let (mut depth, mut cur, mut out) = (0i32, String::new(), vec![]);
-    for c in s.chars() {
-        match c {
-            '<' | '(' | '[' | '{' => depth += 1,
-            '>' | ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(c);
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 #[derive(Clone)]
 enum Scope {
     Top,
@@ -314,13 +285,9 @@ fn describe_file(path: &Path) -> Vec<Method> {
 
     struct Found {
         jvm: String,
-        module: String,
         owner: String,
-        start: usize,
         decl: usize,
         name: String,
-        receiver: Option<String>,
-        params: String,
         returns: Option<String>,
         body: Option<(usize, usize)>,
         expression: bool,
@@ -385,15 +352,15 @@ fn describe_file(path: &Path) -> Vec<Method> {
             }
             b';' => boundary = i + 1,
             b'f' if word_at(c, i, "fun") => {
-                // A method of a class needs an object: it is named in the profile, not ported.
+                // A method of a class needs an object: it is named in the profile and blocked.
                 let collect = match stack.last() {
-                    Some(Scope::Top) => Some((qualify(&file_class), package.clone(), file_class.clone(), false)),
+                    Some(Scope::Top) => Some((qualify(&file_class), file_class.clone(), false)),
                     Some(Scope::Type { jvm, name, object }) => {
-                        Some((jvm.clone(), qualify(name), name.rsplit('.').next().unwrap_or(name).to_string(), !object))
+                        Some((jvm.clone(), name.rsplit('.').next().unwrap_or(name).to_string(), !object))
                     }
                     _ => None,
                 };
-                if let Some((jvm, module, owner, instance)) = collect {
+                if let Some((jvm, owner, instance)) = collect {
                     // the declaration: its line (modifiers) and the annotation lines right above it
                     let line_start = |pos: usize| code[..pos].rfind('\n').map_or(0, |p| p + 1);
                     let mut prefix_start = line_start(i).max(boundary);
@@ -425,14 +392,12 @@ fn describe_file(path: &Path) -> Vec<Method> {
                         continue;
                     };
                     let target = code[j..open].trim();
-                    let (receiver, name) = match target.rfind('.') {
-                        Some(dot)
-                            if !target[..dot].contains('<')
-                                || target[..dot].matches('<').count() == target[..dot].matches('>').count() =>
-                        {
-                            (Some(target[..dot].to_string()), target[dot + 1..].to_string())
+                    // `fun String.shout`: an extension is named without its receiver
+                    let name = match target.rfind('.') {
+                        Some(dot) if target[..dot].matches('<').count() == target[..dot].matches('>').count() => {
+                            &target[dot + 1..]
                         }
-                        _ => (None, target.to_string()),
+                        _ => target,
                     };
                     let Some(close) = matching(c, open) else { break };
                     let mut k = close + 1;
@@ -464,13 +429,9 @@ fn describe_file(path: &Path) -> Vec<Method> {
                     };
                     found.push(Found {
                         jvm,
-                        module,
                         owner,
-                        start: prefix_start,
                         decl: i,
                         name: name.trim().to_string(),
-                        receiver,
-                        params: src[open + 1..close].to_string(),
                         returns,
                         body,
                         expression,
@@ -495,21 +456,18 @@ fn describe_file(path: &Path) -> Vec<Method> {
         .into_iter()
         .map(|f| {
             let mut blockers = Vec::new();
-            let mut warnings = Vec::new();
             let modifiers = words(&f.prefix);
             if modifiers.contains(&"suspend") {
                 blockers.push("suspend function".to_string());
             }
             if modifiers.contains(&"inline") {
-                blockers.push(
-                    "inline function (the recording and the switch to Rust call it from inside itself)".to_string(),
-                );
+                blockers.push("inline function".to_string());
             }
             if f.generic {
                 blockers.push("generic".to_string());
             }
             if f.instance {
-                blockers.push("method of a class (it needs an object to run on)".to_string());
+                blockers.push("instance method".to_string());
             }
             if f.body.is_none() {
                 blockers.push("no body".to_string());
@@ -518,29 +476,6 @@ fn describe_file(path: &Path) -> Vec<Method> {
                 None if f.expression => blockers.push("expression body without a declared return type".to_string()),
                 None | Some("Unit") => blockers.push("returns nothing (Unit)".to_string()),
                 _ => {}
-            }
-            let mut params = Vec::new();
-            if let Some(r) = &f.receiver {
-                params.push(Param {
-                    name: "receiver".into(),
-                    annotation: Some(r.clone()),
-                    default: None,
-                    ..Param::default()
-                });
-            }
-            for p in split_top(&f.params) {
-                let p = p.trim();
-                let vararg = words(p).contains(&"vararg");
-                let p = p.trim_start_matches(|ch: char| ch != ':' && !ch.is_alphanumeric() && ch != '_');
-                let (decl, default) = match p.split_once('=') {
-                    Some((d, v)) => (d.trim(), Some(v.trim().to_string())),
-                    None => (p, None),
-                };
-                let (name, ty) = decl.split_once(':').unwrap_or((decl, ""));
-                let name = words(name).last().copied().unwrap_or_default().to_string();
-                // inside the function a vararg is an array (IntArray, Array<String>...), passed with *
-                let ty = if vararg { format!("vararg {}", vararg_array(ty.trim())) } else { ty.trim().to_string() };
-                params.push(Param { name, annotation: Some(ty), default, ..Param::default() });
             }
             let body = f.body.map(|(b, e)| &code[b..=e]).unwrap_or_default();
             let io: Vec<&str> = IO.iter().filter(|w| body.contains(*w)).map(|w| w.trim_end_matches('(')).collect();
@@ -565,12 +500,6 @@ fn describe_file(path: &Path) -> Vec<Method> {
                 })
                 .cloned()
                 .collect();
-            if !calls.is_empty() {
-                warnings.push(format!(
-                    "calls {}, they get ported together with it",
-                    calls[..calls.len().min(3)].join(", ")
-                ));
-            }
             let end = f.body.map_or_else(|| src[f.decl..].find('\n').map_or(src.len(), |p| f.decl + p), |(_, e)| e + 1);
             Method {
                 class: f.jvm,
@@ -579,13 +508,8 @@ fn describe_file(path: &Path) -> Vec<Method> {
                 path: path.to_path_buf(),
                 line: line_of(f.decl),
                 end_line: line_of(end.saturating_sub(1)),
-                params,
-                returns: f.returns.unwrap_or_else(|| "Unit".into()),
                 blockers,
-                warnings,
                 calls,
-                source: src[f.start..end].to_string(),
-                module: Some(f.module),
             }
         })
         .filter(|m| !m.name.is_empty())
@@ -604,401 +528,9 @@ pub fn profile(ctx: &Ctx, program: &str, args: &[String], duration: Option<f64>)
 
 // ------------------------------------------------------------------ editing the source
 
-/// The line where the function's body opens.
-fn find_body(name: &str, hint: u32) -> impl Fn(&str) -> Option<usize> {
-    let (spaced, dotted, gap) = (format!(" {name}("), format!(".{name}("), format!(" {name} ("));
-    move |text: &str| {
-        native::body_line(text, hint, |l| {
-            let code = l.split("//").next().unwrap_or_default();
-            code.contains("fun ") && (code.contains(&spaced) || code.contains(&dotted) || code.contains(&gap))
-        })
-    }
-}
-
-/// Where the `=` of the function's expression body is (`fun f(x: Int): Int = x * 2`), or None
-/// when it has a block body.
-fn expression_eq(text: &str, name: &str, hint: u32) -> Option<usize> {
-    let code = code_only(text);
-    let c = code.as_bytes();
-    let header = find_body_header(name, hint, &code)?;
-    let line = &code[header..];
-    let at = line.find(&format!(" {name}(")).or_else(|| line.find(&format!(".{name}(")))?;
-    let open = header + at + 1 + name.len();
-    let close = matching(c, open)?;
-    let mut k = close + 1;
-    while k < c.len() && c[k].is_ascii_whitespace() && c[k] != b'\n' {
-        k += 1;
-    }
-    if c.get(k) == Some(&b':') {
-        let mut depth = 0;
-        while k < c.len() {
-            match c[k] {
-                b'<' | b'(' => depth += 1,
-                b'>' | b')' => depth -= 1,
-                b'{' | b'=' | b'\n' if depth == 0 => break,
-                _ => {}
-            }
-            k += 1;
-        }
-    }
-    while k < c.len() && c[k].is_ascii_whitespace() {
-        k += 1;
-    }
-    (c.get(k) == Some(&b'=') && c.get(k + 1) != Some(&b'=')).then_some(k)
-}
-
-/// The byte where the declaration line of `name` nearest `hint` starts.
-fn find_body_header(name: &str, hint: u32, code: &str) -> Option<usize> {
-    let (spaced, dotted) = (format!(" {name}("), format!(".{name}("));
-    let mut at = 0;
-    let mut best: Option<(i64, usize)> = None;
-    for (i, l) in code.split_inclusive('\n').enumerate() {
-        if l.contains("fun ") && (l.contains(&spaced) || l.contains(&dotted)) {
-            let dist = (i as i64 + 1 - hint as i64).abs();
-            if best.is_none_or(|(d, _)| dist < d) {
-                best = Some((dist, at));
-            }
-        }
-        at += l.len();
-    }
-    best.map(|(_, at)| at)
-}
-
-/// Put `code` (an `if (...) value` that stands in for the body) right after the `=` of an
-/// expression body, or else `block` at the top of the block body. The original expression
-/// becomes the `else` branch: Kotlin's `else` takes the whole expression that follows.
-fn patch_body(text: &str, id: &str, name: &str, hint: u32, block: &str, inline: &str) -> Result<String> {
-    let text = strip_inline(text, id);
-    match expression_eq(&text, name, hint) {
-        Some(eq) => {
-            let (begin, end) = backend::markers("//", id);
-            Ok(format!("{} /* {begin} */ {inline} else /* {end} */{}", &text[..=eq], &text[eq + 1..]))
-        }
-        None => native::insert_in_body(&text, "//", id, block, find_body(name, hint)),
-    }
-}
-
-/// Take out what patch_body put in, either form; the rest comes back byte for byte.
-fn unpatch(text: &str, id: &str) -> String {
-    // the inline form first: its markers would also match strip_in_body's whole-line search
-    native::strip_in_body(&strip_inline(text, id), "//", id)
-}
-
-/// Take out what patch_body put after an expression body's `=`; the rest comes back byte for byte.
-fn strip_inline(text: &str, id: &str) -> String {
-    let (begin, end) = backend::markers("//", id);
-    let (begin, end) = (format!(" /* {begin} */"), format!(" /* {end} */"));
-    let Some(b) = text.find(&begin) else { return text.to_string() };
-    let Some(e) = text[b..].find(&end).map(|e| b + e + end.len()) else { return text.to_string() };
-    format!("{}{}", &text[..b], &text[e..])
-}
-
-fn package_of(text: &str) -> String {
-    text.lines()
-        .find_map(|l| l.trim().strip_prefix("package ").map(|p| p.trim().trim_end_matches(';').to_string()))
-        .unwrap_or_default()
-}
-
-/// src/main/java/<package> of the module the Kotlin file is in: where the build compiles the Java
-/// classes fast-anything adds (Java files among the Kotlin sources would be seen by kotlinc but not
-/// compiled).
-fn java_dir(file: &Path, package: &str) -> Result<PathBuf> {
-    let mut module = file.parent();
-    while let Some(dir) = module {
-        if dir.ends_with("src/main/kotlin") {
-            let mut out = dir.parent().context("no src/main")?.join("java");
-            for part in package.split('.').filter(|p| !p.is_empty()) {
-                out.push(part);
-            }
-            return Ok(out);
-        }
-        module = dir.parent();
-    }
-    bail!("{} isn't under src/main/kotlin", file.display())
-}
-
-/// Create a folder; returns the ones that didn't exist, outermost first.
-fn create_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut missing = Vec::new();
-    let mut d = Some(dir);
-    while let Some(p) = d.filter(|p| !p.exists()) {
-        missing.push(p.to_path_buf());
-        d = p.parent();
-    }
-    fs::create_dir_all(dir)?;
-    missing.reverse();
-    Ok(missing)
-}
-
-/// Remove empty folders from `dir` up to src/main/java itself.
-fn prune(dir: &Path) {
-    let mut d = Some(dir);
-    while let Some(p) = d {
-        if fs::remove_dir(p).is_err() || p.ends_with("src/main/java") {
-            break;
-        }
-        d = p.parent();
-    }
-}
-
-fn args_array(hs: &Hotspot) -> String {
-    let names: Vec<&str> =
-        hs.params.iter().map(|p| if p.name == "receiver" { "this" } else { p.name.as_str() }).collect();
-    format!("arrayOf<Any?>({})", names.join(", "))
-}
-
-/// The function called again with the arguments from an Object[]: name(a[0] as T, ...), or for an
-/// extension (a[0] as R).name(...).
-fn call_with(hs: &Hotspot) -> String {
-    let cast = |i: usize, p: &Param| match p.annotation.as_deref().and_then(|t| t.strip_prefix("vararg ")) {
-        Some(array) => format!("*(__faA[{i}] as {array})"),
-        None => format!("__faA[{i}] as {}", p.annotation.as_deref().unwrap_or("Any?")),
-    };
-    match hs.params.first().filter(|p| p.name == "receiver") {
-        Some(r) => {
-            let rest: Vec<String> = hs.params.iter().enumerate().skip(1).map(|(i, p)| cast(i, p)).collect();
-            format!("({}).{}({})", cast(0, r), hs.name, rest.join(", "))
-        }
-        None => {
-            let all: Vec<String> = hs.params.iter().enumerate().map(|(i, p)| cast(i, p)).collect();
-            format!("{}({})", hs.name, all.join(", "))
-        }
-    }
-}
-
-fn ret(hs: &Hotspot) -> String {
-    hs.returns.clone().unwrap_or_else(|| "Any?".into())
-}
-
-fn record_prologue(hs: &Hotspot) -> String {
-    format!(
-        "if (!FastAnythingRec.inside) {{\n    @Suppress(\"UNCHECKED_CAST\")\n    val __faR = FastAnythingRec.record({args}) {{ __faA -> {call} }} as {ret}\n    return __faR\n}}",
-        args = args_array(hs),
-        call = call_with(hs),
-        ret = ret(hs),
-    )
-}
-
-pub fn record(ctx: &Ctx, program: &str, args: &[String], hs: &Hotspot, out: &Path, limit: usize) -> Result<Recording> {
-    let file = ctx.root.join(&hs.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", hs.file))?;
-    let package = package_of(&text);
-    let dir = java_dir(&file, &package)?;
-    let package_line = if package.is_empty() { String::new() } else { format!("package {package};") };
-    let rec = java::REC.replace("/*PACKAGE*/", &package_line).replace("/*ID*/", &hs.id).replace("/*JSON*/", java::JSON);
-    let patched = patch_body(
-        &text,
-        &format!("recording {}", hs.id),
-        &hs.name,
-        hs.line,
-        &record_prologue(hs),
-        &format!(
-            "if (!FastAnythingRec.inside) (FastAnythingRec.record({}) {{ __faA -> {} }} as {})",
-            args_array(hs),
-            call_with(hs),
-            ret(hs)
-        ),
-    )?;
-    let meta = out.with_extension("meta.json");
-    let created = create_dirs(&dir)?;
-    let mut patches = Patches::new(ctx)?;
-    patches.write(&dir.join("FastAnythingRec.java"), &rec)?;
-    patches.write(&file, &patched)?;
-    let run = output(
-        java::app_command(program, args)
-            .current_dir(&ctx.root)
-            .env("FAST_ANYTHING_RECORD_OUT", out)
-            .env("FAST_ANYTHING_RECORD_META", &meta)
-            .env("FAST_ANYTHING_RECORD_LIMIT", limit.to_string())
-            .env(DISABLE_ENV, "1")
-            .stdin(Stdio::null()),
-        program,
-    );
-    patches.restore()?;
-    for d in created.iter().rev() {
-        let _ = fs::remove_dir(d);
-    }
-    let run = run?;
-    ensure!(run.status.success(), "the app failed while recording ({}):\n{}", run.status, tail(&combined(&run), 30));
-    serde_json::from_str(&fs::read_to_string(&meta).context("the recorder wrote nothing")?)
-        .context("reading the recording summary")
-}
-
-// ------------------------------------------------------------------ the crate
-
-/// Rust type for a Kotlin type.
-/// The array a vararg parameter of this element type is inside the function.
-fn vararg_array(item: &str) -> String {
-    match item {
-        "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Boolean" | "Char" => format!("{item}Array"),
-        _ => format!("Array<{item}>"),
-    }
-}
-
-pub fn rust_type(t: &str) -> Option<String> {
-    let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let t = t.strip_prefix("vararg").unwrap_or(&t);
-    let t = t.trim_start_matches("kotlin.collections.").trim_start_matches("kotlin.");
-    if let Some(inner) = t.strip_suffix('?') {
-        return rust_type(inner).map(|r| format!("Option<{r}>"));
-    }
-    Some(match t {
-        "Int" => "i32".into(),
-        "Long" => "i64".into(),
-        "Short" => "i16".into(),
-        "Byte" => "i8".into(),
-        "Double" => "f64".into(),
-        "Float" => "f32".into(),
-        "Boolean" => "bool".into(),
-        "String" => "String".into(),
-        "IntArray" => "Vec<i32>".into(),
-        "LongArray" => "Vec<i64>".into(),
-        "ShortArray" => "Vec<i16>".into(),
-        "ByteArray" => "Vec<i8>".into(),
-        "DoubleArray" => "Vec<f64>".into(),
-        "FloatArray" => "Vec<f32>".into(),
-        "BooleanArray" => "Vec<bool>".into(),
-        _ => {
-            let (raw, inner) = t.strip_suffix('>')?.split_once('<')?;
-            match raw {
-                "List" | "MutableList" | "ArrayList" | "Collection" | "Iterable" | "Array" => {
-                    format!("Vec<{}>", rust_type(inner)?)
-                }
-                "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" => {
-                    format!("std::collections::HashMap<String, {}>", rust_type(inner.strip_prefix("String,")?)?)
-                }
-                _ => return None,
-            }
-        }
-    })
-}
-
-/// A Kotlin type in Java syntax, for the bridge to convert the port's result back to.
-fn java_type(t: &str, boxed: bool) -> String {
-    let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let t = t.strip_prefix("vararg").unwrap_or(&t);
-    let t = t.trim_start_matches("kotlin.collections.").trim_start_matches("kotlin.");
-    if let Some(inner) = t.strip_suffix('?') {
-        return java_type(inner, true);
-    }
-    let primitive = |p: &str, b: &str| if boxed { b.to_string() } else { p.to_string() };
-    match t {
-        "Int" => primitive("int", "Integer"),
-        "Long" => primitive("long", "Long"),
-        "Short" => primitive("short", "Short"),
-        "Byte" => primitive("byte", "Byte"),
-        "Double" => primitive("double", "Double"),
-        "Float" => primitive("float", "Float"),
-        "Boolean" => primitive("boolean", "Boolean"),
-        "String" => "String".into(),
-        "IntArray" => "int[]".into(),
-        "LongArray" => "long[]".into(),
-        "ShortArray" => "short[]".into(),
-        "ByteArray" => "byte[]".into(),
-        "DoubleArray" => "double[]".into(),
-        "FloatArray" => "float[]".into(),
-        "BooleanArray" => "boolean[]".into(),
-        _ => match t.strip_suffix('>').and_then(|x| x.split_once('<')) {
-            Some(("List" | "MutableList" | "ArrayList" | "Collection" | "Iterable", inner)) => {
-                format!("java.util.List<{}>", java_type(inner, true))
-            }
-            Some(("Array", inner)) => format!("{}[]", java_type(inner, true)),
-            Some(("Map" | "MutableMap" | "HashMap" | "LinkedHashMap", inner)) => match split_top(inner).as_slice() {
-                [k, v] => format!("java.util.Map<{}, {}>", java_type(k, true), java_type(v, true)),
-                _ => "Object".into(),
-            },
-            _ => "Object".into(),
-        },
-    }
-}
-
-pub const FLAVOR: Flavor = Flavor {
-    lang: Lang::Kotlin,
-    fence: "kotlin",
-    rust_type,
-    default_json: |_| None,
-    rules: &[
-        "Kotlin `Int` is `i32` and wraps on overflow (as on the JVM): use `wrapping_*` where the original can overflow. `Long` is `i64`.",
-        "Kotlin Strings are UTF-16: `length`, indexes and `Char` count UTF-16 units. If the code indexes strings, work on `encode_utf16()` (or take a fast path when `is_ascii()`).",
-        "`lowercase()` / `uppercase()` don't depend on the locale; integer `/` and `%` truncate toward zero, as in Rust.",
-        "Lists and arrays arrive as JSON arrays, Maps as objects with String keys, null as null (`Option<T>` for `T?`). For an extension function, the receiver is the first argument.",
-    ],
-    floats: Some(native::FLOATS), // the recorder and bridge are Java's
-};
-
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    native::scaffold(ctx, hs, helpers, port, &FLAVOR)
-}
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    native::verify(ctx, port, false)
-}
-
-// ------------------------------------------------------------------ the bridge
-
-fn bridge_class(port: &Port) -> String {
-    format!("FastAnything_{}", util::slug(&port.id))
-}
-
-fn hotspot_of<'a>(ctx: &'a Ctx, port: &Port) -> Result<&'a Hotspot> {
-    ctx.state
-        .hotspots
-        .iter()
-        .find(|h| h.id == port.id)
-        .with_context(|| format!("{} isn't in the last scan: scan again", port.id))
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    if let Some(release) = java::declared_release(&ctx.root).filter(|r| *r < 22) {
-        bail!(
-            "the build compiles for Java {release}; the Rust bridge uses the FFM API from Java 22. Raise the JVM toolchain to 22+"
-        );
-    }
-    let hs = hotspot_of(ctx, port)?;
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let package = package_of(&text);
-    let dir = java_dir(&file, &package)?;
-    let class = bridge_class(port);
-    let (_, lib) = port.lang.artifact(&port.ext);
-    let lib = util::forward_slashes(&ctx.lib_dir().join(lib));
-    let package_line = if package.is_empty() { String::new() } else { format!("package {package};") };
-    let bridge = java::BRIDGE
-        .replace("/*PACKAGE*/", &package_line)
-        .replace("/*IMPORTS*/", "")
-        .replace("/*CLASS*/", &class)
-        .replace("/*RET*/", &java_type(&ret(hs), false))
-        .replace("/*LIB*/", &serde_json::to_string(&lib)?)
-        .replace("/*ID*/", &port.id)
-        .replace("/*JSON*/", java::JSON);
-    let prologue = format!(
-        "if ({class}.ON) {{\n    @Suppress(\"UNCHECKED_CAST\")\n    val __faR = {class}.call({args}) as {ret}\n    return __faR\n}}",
-        args = args_array(hs),
-        ret = ret(hs),
-    );
-    let inline = format!("if ({class}.ON) ({class}.call({}) as {})", args_array(hs), ret(hs));
-    let patched = patch_body(&text, &port.id, &port.func, hs.line, &prologue, &inline)?;
-    create_dirs(&dir)?;
-    fs::write(dir.join(format!("{class}.java")), bridge)?;
-    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    let text = unpatch(&text, &port.id);
-    fs::write(&file, &text).with_context(|| format!("writing {}", port.file))?;
-    let dir = java_dir(&file, &package_of(&text))?;
-    let bridge = dir.join(format!("{}.java", bridge_class(port)));
-    if bridge.exists() {
-        fs::remove_file(bridge)?;
-        prune(&dir);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn describe_text(name: &str, text: &str) -> Vec<Method> {
@@ -1031,22 +563,16 @@ mod tests {
         };
         let names: Vec<&str> = ms.iter().map(|m| m.name.as_str()).collect();
         assert!(!names.contains(&"commented") && !names.contains(&"inString"), "{names:?}");
-        // A method of a class is named, so a profile can point at it, and held back from a port.
+        // A method of a class is named, so a profile can point at it, and marked as using its object.
         assert_eq!(by("get").class, "demo.Box");
-        assert!(by("get").blockers.iter().any(|b| b.starts_with("method of a class")));
+        assert!(by("get").blockers.iter().any(|b| b.starts_with("instance method")));
         assert!(by("make").blockers.is_empty(), "{:?}", by("make").blockers);
         let lev = by("levenshtein");
-        assert_eq!((lev.class.as_str(), lev.module.as_deref(), lev.line), ("demo.FuzzyKt", Some("demo"), 6));
-        assert_eq!(
-            lev.params.iter().map(|p| (p.name.as_str(), p.annotation.as_deref().unwrap())).collect::<Vec<_>>(),
-            [("a", "String"), ("b", "String")]
-        );
+        assert_eq!((lev.class.as_str(), lev.line), ("demo.FuzzyKt", 6));
         assert!(lev.blockers.is_empty() && lev.calls == ["helper"], "{:?} {:?}", lev.blockers, lev.calls);
         assert!(by("helper").blockers.iter().any(|b| b.starts_with("expression body")));
-        let shout = by("shout");
-        assert_eq!(shout.params[0].annotation.as_deref(), Some("String"));
-        assert_eq!(shout.params[1].default.as_deref(), Some("2"));
-        assert_eq!((by("mean").class.as_str(), by("mean").module.as_deref()), ("demo.Stats", Some("demo.Stats")));
+        assert_eq!(by("shout").class, "demo.FuzzyKt", "an extension is named without its receiver");
+        assert_eq!(by("mean").class, "demo.Stats");
         assert_eq!(by("make").class, "demo.Box$Companion");
         assert!(by("later").blockers.contains(&"suspend function".to_string()));
         assert!(
@@ -1073,9 +599,9 @@ mod tests {
             [("isVowel", 3, 3), ("greet", 5, 5), ("orElse", 7, 7), ("lit", 9, 9), ("raw", 11, 11), ("main", 13, 13)]
         );
         for m in ms.iter().filter(|m| m.name != "main") {
-            // none of them reaches into main: no I/O blocker, no call to it, and its own source
+            // none of them reaches into main: no I/O blocker, and no call to it
             assert!(m.blockers.iter().all(|b| !b.contains("I/O")), "{}: {:?}", m.name, m.blockers);
-            assert!(m.calls.is_empty() && !m.source.contains("main"), "{}: {:?} {}", m.name, m.calls, m.source);
+            assert!(m.calls.is_empty(), "{}: {:?}", m.name, m.calls);
         }
     }
 
@@ -1101,92 +627,5 @@ mod tests {
         assert_eq!((by("total").line, by("total").end_line), (7, 9));
         assert!(by("noisy").blockers.iter().any(|b| b.contains("I/O")), "{:?}", by("noisy").blockers);
         assert!(by("after").blockers.is_empty());
-
-        // the bridge goes in front of the expression, and comes out again byte for byte
-        for (name, line) in [("twice", 3), ("total", 7), ("after", 13)] {
-            let patched = patch_body(text, "demo.x", name, line, "return 1", "if (ON) (1)").unwrap();
-            let (begin, _) = backend::markers("//", "demo.x");
-            assert!(patched.contains(&begin), "{patched}");
-            assert_eq!(unpatch(&patched, "demo.x"), text);
-            // and the function's source is still found where it was recorded
-            let ms = describe_text("again.kt", text);
-            let m = ms.iter().find(|m| m.name == name).unwrap();
-            let source: String = text
-                .lines()
-                .skip(m.line as usize - 1)
-                .take((m.end_line - m.line + 1) as usize)
-                .map(|l| format!("{l}\n"))
-                .collect();
-            assert!(crate::state::found(&patched, &source), "{patched}");
-        }
-        let patched = patch_body(text, "demo.x", "twice", 3, "return 1", "if (ON) (1)").unwrap();
-        assert!(
-            patched.contains("List<Int> = /* // >>> fast-anything: demo.x >>> */ if (ON) (1) else /* // <<< fast-anything: demo.x <<< */\n    xs.map"),
-            "{patched}"
-        );
-        // patching again replaces the first one
-        assert_eq!(patch_body(&patched, "demo.x", "twice", 3, "return 1", "if (ON) (1)").unwrap(), patched);
-    }
-
-    #[test]
-    fn kotlin_types() {
-        assert_eq!(rust_type("List<String>").as_deref(), Some("Vec<String>"));
-        assert_eq!(rust_type("Map<String, List<Int>>").as_deref(), Some("std::collections::HashMap<String, Vec<i32>>"));
-        assert_eq!(rust_type("IntArray?").as_deref(), Some("Option<Vec<i32>>"));
-        assert_eq!(rust_type("Point"), None);
-        assert_eq!(java_type("List<List<Int>>", false), "java.util.List<java.util.List<Integer>>");
-        assert_eq!(java_type("Int", false), "int");
-        assert_eq!(java_type("Double?", false), "Double");
-        assert_eq!(java_type("Map<String, Long>", false), "java.util.Map<String, Long>");
-        assert_eq!(java_type("Array<String>", false), "String[]");
-    }
-
-    #[test]
-    fn varargs_are_ported_as_arrays() {
-        let ms = describe_text(
-            "calc.kt",
-            "package demo\n\nfun total(scale: Int, vararg xs: Int): Long {\n    return xs.sumOf { it.toLong() * scale }\n}\n\n\
-             fun join(vararg words: String): String {\n    return words.joinToString(\" \")\n}\n",
-        );
-        let total = ms.iter().find(|m| m.name == "total").unwrap();
-        assert!(total.blockers.is_empty(), "{:?}", total.blockers);
-        assert_eq!(total.params[1].annotation.as_deref(), Some("vararg IntArray"));
-        let join = ms.iter().find(|m| m.name == "join").unwrap();
-        assert_eq!(join.params[0].annotation.as_deref(), Some("vararg Array<String>"));
-        assert_eq!(rust_type("vararg IntArray").as_deref(), Some("Vec<i32>"));
-        assert_eq!(java_type("vararg Array<String>", false), "String[]");
-        let hs = Hotspot {
-            name: "total".into(),
-            params: total.params.clone(),
-            returns: Some("Long".into()),
-            ..Hotspot::default()
-        };
-        assert_eq!(call_with(&hs), "total(__faA[0] as Int, *(__faA[1] as IntArray))");
-    }
-
-    #[test]
-    fn prologues_call_the_function_again() {
-        let hs = |params: Vec<Param>, ret: &str| Hotspot {
-            name: "f".into(),
-            params,
-            returns: Some(ret.into()),
-            ..Hotspot::default()
-        };
-        let p = |n: &str, t: &str| Param { name: n.into(), annotation: Some(t.into()), ..Param::default() };
-        let plain = hs(vec![p("a", "List<String>"), p("n", "Int")], "Int");
-        assert_eq!(args_array(&plain), "arrayOf<Any?>(a, n)");
-        assert_eq!(call_with(&plain), "f(__faA[0] as List<String>, __faA[1] as Int)");
-        let ext = hs(vec![p("receiver", "String"), p("n", "Int")], "String");
-        assert_eq!(args_array(&ext), "arrayOf<Any?>(this, n)");
-        assert_eq!(call_with(&ext), "(__faA[0] as String).f(__faA[1] as Int)");
-        assert!(record_prologue(&plain).contains("as Int\n    return __faR"));
-        assert!(
-            in_kotlin_sources(Path::new("app/src/main/kotlin/demo/A.kt"))
-                && !in_kotlin_sources(Path::new("src/test/kotlin/A.kt"))
-        );
-        assert_eq!(
-            java_dir(Path::new("/p/app/src/main/kotlin/demo/A.kt"), "demo.x").unwrap(),
-            Path::new("/p/app/src/main/java/demo/x")
-        );
     }
 }

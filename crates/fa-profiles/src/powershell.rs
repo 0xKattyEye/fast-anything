@@ -1,13 +1,13 @@
 //! PowerShell backend: apps run as  pwsh app.ps1  (PowerShell 7+) or  powershell -File app.ps1
-//! (Windows PowerShell 5.1). Read with PowerShell's own parser; profiled and recorded through a line
-//! put after each function for one run, which swaps in a wrapper with the same parameters; bridged
-//! with a small C# class that Add-Type compiles once (see powershell/Bridge.cs).
+//! (Windows PowerShell 5.1). Read with PowerShell's own parser; profiled through a line put after
+//! each function for one run, which swaps in a wrapper with the same parameters (see
+//! powershell/Bridge.cs).
 
-use crate::backend::{self, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
-use crate::native::{self, Flavor, Patches};
+use crate::backend::Profile;
+use crate::hotspot::Hotspot;
+use crate::measurement::Ctx;
+use crate::native::Patches;
 use crate::python::DISABLE_ENV;
-use crate::state::{Ctx, Port, Verify};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -119,22 +119,15 @@ struct Func {
     name: String,
     line: u32,
     end_line: u32,
-    params: Vec<Param>,
     blockers: Vec<String>,
-    warnings: Vec<String>,
     calls: Vec<String>,
     /// A line after it can swap in a wrapper (a plain function with a name of its own).
     wrappable: bool,
-    source: String,
 }
 
 impl Func {
     fn wrappable(&self) -> bool {
         self.wrappable && self.name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    }
-
-    fn why_not(&self) -> &str {
-        self.blockers.first().map_or("its name has characters a wrapper can't carry", |b| b.as_str())
     }
 }
 
@@ -195,15 +188,9 @@ fn rel(ctx: &Ctx, p: &Path) -> String {
     util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
 }
 
-fn module_of(file: &str) -> String {
-    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    stem.replace('/', ".")
-}
-
 fn hotspot(ctx: &Ctx, f: &Func, calls: u64, own: f64, cum: f64) -> Hotspot {
     let file = rel(ctx, &f.path);
     Hotspot {
-        module: Some(module_of(&file)),
         file,
         line: f.line,
         end_line: f.end_line,
@@ -213,12 +200,7 @@ fn hotspot(ctx: &Ctx, f: &Func, calls: u64, own: f64, cum: f64) -> Hotspot {
         ncalls: calls,
         tottime: own,
         cumtime: cum,
-        portability: if f.blockers.is_empty() { 0.9 } else { 0.0 },
         blockers: f.blockers.clone(),
-        warnings: f.warnings.clone(),
-        params: f.params.clone(),
-        returns: None,
-        source: f.source.clone(),
         calls: f.calls.clone(),
         ..Hotspot::default()
     }
@@ -357,183 +339,12 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&run), called: None })
-}
-
-/// The function as the file has it now (lines move when another port is switched on).
-fn find(ctx: &Ctx, exe: &str, file: &Path, name: &str, line: u32) -> Result<Func> {
-    describe(ctx, exe, &[file.to_path_buf()])?
-        .into_iter()
-        .filter(|f| f.name.eq_ignore_ascii_case(name))
-        .min_by_key(|f| (i64::from(f.line) - i64::from(line)).abs())
-        .with_context(|| format!("{name} isn't in {} any more: scan again", file.display()))
-}
-
-pub fn record(ctx: &Ctx, exe: &str, args: &[String], hs: &Hotspot, out: &Path, limit: usize) -> Result<Recording> {
-    let file = ctx.root.join(&hs.file);
-    let f = find(ctx, exe, &file, &hs.name, hs.line)?;
-    ensure!(f.wrappable(), "{} can't be recorded: {}", hs.name, f.why_not());
-    let text = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-    ensure!(!utf16(&text), "{} is UTF-16: save it as UTF-8", hs.file);
-    let meta = out.with_extension("meta.json");
-    let _ = fs::remove_file(&meta);
-    let limit_text = PathBuf::from(limit.to_string());
-    let mut patches = Patches::new(ctx)?;
-    patches.write_bytes(&file, &insert_after(&text, vec![(f.end_line, wrap_line(&f.name, 0))]))?;
-    let run = run_app(
-        ctx,
-        exe,
-        args,
-        "record",
-        &[
-            ("FAST_ANYTHING_RECORD_OUT", out),
-            ("FAST_ANYTHING_RECORD_META", &meta),
-            ("FAST_ANYTHING_RECORD_LIMIT", &limit_text),
-        ],
-        None,
-    );
-    patches.restore()?;
-    let (run, _) = run?;
-    ensure!(run.status.success(), "the app failed while recording ({}):\n{}", run.status, tail(&combined(&run), 30));
-    serde_json::from_str(&fs::read_to_string(&meta).context("the recorder wrote nothing")?)
-        .context("reading the recording summary")
-}
-
-// ------------------------------------------------------------------ the crate
-
-/// Rust type for a PowerShell type constraint.
-pub fn rust_type(t: &str) -> Option<String> {
-    let t = t.trim().to_ascii_lowercase();
-    let t = t.strip_prefix("system.").unwrap_or(&t);
-    if let Some(item) = t.strip_suffix("[]") {
-        return Some(format!("Vec<{}>", rust_type(item)?));
-    }
-    Some(match t {
-        "int" | "int32" | "long" | "int64" | "int16" | "short" | "byte" | "sbyte" | "uint16" | "ushort" | "uint32"
-        | "uint" => "i64".into(),
-        "double" | "float" | "single" => "f64".into(),
-        "string" | "char" => "String".into(),
-        "bool" | "boolean" | "switch" | "switchparameter" => "bool".into(),
-        _ => return None,
-    })
-}
-
-/// A PowerShell default value as JSON, if it's a simple literal.
-pub fn default_json(value: &str) -> Option<String> {
-    let v = value.trim();
-    let lower = v.to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "$null" => "null".into(),
-        "$true" => "true".into(),
-        "$false" => "false".into(),
-        "@()" => "[]".into(),
-        "@{}" => "{}".into(),
-        _ if v.parse::<i64>().is_ok() || v.parse::<f64>().is_ok_and(f64::is_finite) => v.into(),
-        _ if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') && !v[1..v.len() - 1].contains('\'') => {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && !v[1..v.len() - 1].contains(['"', '$', '`']) => {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ => return None,
-    })
-}
-
-pub const FLAVOR: Flavor = Flavor {
-    lang: backend::Lang::PowerShell,
-    fence: "powershell",
-    rust_type,
-    default_json,
-    rules: &[
-        "What a PowerShell function gives its caller is everything it wrote to the pipeline: nothing is `null`, one value is that value, several are an array. Return `crate::ps::Output(vec)` to get exactly that from a `Vec`; an array written whole (`, $array`) is one value.",
-        "PowerShell strings are UTF-16: `.Length`, `$s[$i]` and `.Substring` count code units (`encode_utf16()`), not bytes or characters. `-eq`, `-lt`, `-like`, `-match` and `-replace` ignore case, `-ceq` and the other `-c` forms don't.",
-        "Whole numbers are 32-bit `int` and turn into `long`, then `double`, when they overflow; `/` gives a double unless the division is exact, `[int]` rounds half to even. Arrays index from 0, `$a[-1]` is the last item, and an index out of range gives `null` instead of failing.",
-        "Hashtables arrive as JSON objects (keys in no particular order) and a returned object becomes a hashtable. `[switch]` parameters arrive as booleans.",
-        "Untyped parameters arrive as `serde_json::Value`: pick concrete types from the recorded calls.",
-    ],
-    floats: Some(native::FLOATS),
-};
-
-/// The ps module ports use: generated next to the shared glue.
-const PS_GLUE: &str = r#"
-// ------------------------------------------------------------------ PowerShell
-
-/// Types for PowerShell values.
-#[allow(dead_code)]
-pub mod ps {
-    use serde::ser::{Serialize, Serializer};
-
-    /// What a function wrote to the pipeline, as its caller sees it: nothing is null, one value is
-    /// that value, several are an array.
-    #[derive(Debug, Clone, PartialEq, Default)]
-    pub struct Output<T>(pub Vec<T>);
-
-    impl<T: Serialize> Serialize for Output<T> {
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            match self.0.as_slice() {
-                [] => s.serialize_unit(),
-                [one] => one.serialize(s),
-                many => s.collect_seq(many),
-            }
-        }
-    }
-}
-"#;
-
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    let task = native::scaffold(ctx, hs, helpers, port, &FLAVOR)?;
-    let lib = ctx.crate_dir(port).join("src/lib.rs");
-    let glue = fs::read_to_string(&lib).with_context(|| format!("reading {}", lib.display()))?;
-    fs::write(&lib, glue + PS_GLUE)?;
-    Ok(task)
-}
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    native::verify(ctx, port, false)
-}
-
-// ------------------------------------------------------------------ the shim
-
-/// The block that goes right after the function: from then on its name means the port. The loader
-/// hands the function back unchanged when the port isn't there (another machine, no .fast/lib).
-pub fn shim(port: &Port, loader_rel: &str, lib: &str) -> String {
-    let f = &port.func;
-    [
-        "# Uses the verified Rust port. $env:FAST_ANYTHING_DISABLE = 1 runs the PowerShell above instead.".to_string(),
-        format!("# Undo with:  fast disable {}", port.id),
-        format!(
-            "if (-not $env:FAST_ANYTHING_DISABLE) {{ try {{ ${{function:{f}}} = & (Join-Path $PSScriptRoot '{loader_rel}') ${{function:{f}}} '{lib}' }} catch {{ }} }}"
-        ),
-    ]
-    .join("\n")
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let exe = ctx.runtime()?;
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file)
-        .with_context(|| format!("reading {} (it has to be UTF-8 to switch a port on)", port.file))?;
-    let f = find(ctx, exe, &file, &port.func, port.line)?;
-    ensure!(f.wrappable(), "{} can't be switched on: {}", port.func, f.why_not());
-    let lib_dir = write_support(ctx)?;
-    let from = file.parent().context("file has no folder")?;
-    let (_, lib) = port.lang.artifact(&port.ext);
-    let loader = util::forward_slashes(&util::relative(from, &lib_dir.join("fast_anything.ps1")));
-    ensure!(!loader.contains('\''), "the path to .fast/lib has a ' in it");
-    let block = shim(port, &loader, &lib);
-    let end_line = f.end_line;
-    let patched = backend::insert_marked(&text, "#", &port.id, &block, |t| after_line(t.as_bytes(), end_line));
-    fs::write(&file, patched).with_context(|| format!("writing {}", port.file))
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let file = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", port.file))?;
-    fs::write(&file, backend::strip_marked(&text, "#", &port.id)).with_context(|| format!("writing {}", port.file))
+    Ok(Profile { wall, functions, notes, called: None })
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn args(s: &str) -> Vec<String> {
@@ -599,61 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn types_and_defaults() {
-        assert_eq!(rust_type("int").as_deref(), Some("i64"));
-        assert_eq!(rust_type("String[]").as_deref(), Some("Vec<String>"));
-        assert_eq!(rust_type("System.Double").as_deref(), Some("f64"));
-        assert_eq!(rust_type("switch").as_deref(), Some("bool"));
-        assert_eq!(rust_type("hashtable"), None);
-        assert_eq!(default_json("$null").as_deref(), Some("null"));
-        assert_eq!(default_json("$True").as_deref(), Some("true"));
-        assert_eq!(default_json("2").as_deref(), Some("2"));
-        assert_eq!(default_json("'a b'").as_deref(), Some("\"a b\""));
-        assert_eq!(default_json("\"plain\"").as_deref(), Some("\"plain\""));
-        assert_eq!(default_json("\"$x\""), None, "an expandable string isn't a literal");
-        assert_eq!(default_json("@()").as_deref(), Some("[]"));
-        assert_eq!(default_json("(Get-Date)"), None);
-        assert_eq!(module_of("lib/text.utils.ps1"), "lib.text.utils");
-    }
-
-    fn port() -> Port {
-        Port {
-            id: "fuzzy.Find-Duplicates".into(),
-            file: "fuzzy.ps1".into(),
-            module: "fuzzy".into(),
-            func: "Find-Duplicates".into(),
-            ext: "fa_fuzzy_find_duplicates".into(),
-            crate_dir: ".fast/ports/fuzzy.Find-Duplicates".into(),
-            recorded: 1,
-            calls_seen: 1,
-            verify: None,
-            enabled: false,
-            lang: backend::Lang::PowerShell,
-            owner: None,
-            line: 1,
-            sources: vec![],
-        }
-    }
-
-    #[test]
-    fn the_block_goes_right_after_the_function_and_comes_out_byte_for_byte() {
-        let block = shim(&port(), ".fast/lib/fast_anything.ps1", "libfa.so");
-        assert!(
-            block.contains("${function:Find-Duplicates} = & (Join-Path $PSScriptRoot '.fast/lib/fast_anything.ps1')")
-        );
-        assert!(block.contains("FAST_ANYTHING_DISABLE") && block.contains("'libfa.so'"), "{block}");
-        for original in ["function Find-Duplicates {\r\n}\r\nFind-Duplicates\r\n", "function Find-Duplicates {\n}\n"] {
-            let on =
-                backend::insert_marked(original, "#", "fuzzy.Find-Duplicates", &block, |t| after_line(t.as_bytes(), 2));
-            if original.contains("\r\n") {
-                assert!(on.find("# >>>").unwrap() < on.rfind("Find-Duplicates\r\n").unwrap(), "before the call: {on}");
-                assert!(!on.replace("\r\n", "").contains('\n'), "CRLF throughout");
-            }
-            assert_eq!(backend::strip_marked(&on, "#", "fuzzy.Find-Duplicates"), original);
-        }
-    }
-
-    #[test]
     fn reads_functions_with_powershells_own_parser() {
         let Some(exe) = shell() else {
             eprintln!("no PowerShell on PATH, skipping");
@@ -671,7 +427,7 @@ function Call-Them($x) { (Add-Pure $x) + (Add-Pure 1) }\n\
 function Run-Git { git status }\n\
 function Share-Line { 1 }; Share-Line\n";
         fs::write(dir.join("app.ps1"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let funcs = describe(&ctx, exe, &[dir.join("app.ps1")]);
         let _ = fs::remove_dir_all(&dir);
         let funcs = funcs.unwrap();
@@ -679,9 +435,7 @@ function Share-Line { 1 }; Share-Line\n";
         let pure = get("Add-Pure");
         assert!(pure.blockers.is_empty(), "{:?}", pure.blockers);
         assert_eq!((pure.line, pure.end_line), (2, 5));
-        assert_eq!(pure.params[0].annotation.as_deref(), Some("int"));
-        assert_eq!(pure.params[1].default.as_deref(), Some("2"));
-        assert!(pure.source.starts_with("function Add-Pure") && pure.wrappable());
+        assert!(pure.wrappable());
         let blocker = |name: &str| get(name).blockers.join("; ");
         assert!(blocker("Use-Outer").contains("uses global variables: $factor"), "{}", blocker("Use-Outer"));
         assert!(blocker("Write-It").contains("does I/O: Write-Host, Get-Content"), "{}", blocker("Write-It"));
@@ -694,9 +448,9 @@ function Share-Line { 1 }; Share-Line\n";
         assert!(caller.blockers.is_empty() && caller.calls == ["Add-Pure"], "{:?}", caller.calls);
     }
 
-    /// A whole run through the launcher: the profile, then recorded calls with their edge cases.
+    /// A whole run through the launcher.
     #[test]
-    fn profiles_and_records_an_app() {
+    fn profiles_an_app() {
         let Some(exe) = shell() else {
             eprintln!("no PowerShell on PATH, skipping");
             return;
@@ -711,50 +465,16 @@ $n = 0\nfor ($r = 0; $r -lt $Rounds * 6; $r++) { $n += @(Get-Primes ($r * 3)).Co
 $w = Join-Words -words 'a', 'b' -upper\n$w += Join-Words 'c'\n\
 try { Join-Words @() } catch { $w += '!' }\n\"$n $w\"\n";
         fs::write(dir.join("app.ps1"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let command = args("-NoProfile app.ps1 -Rounds 2");
-        let run = || -> Result<(Profile, Recording, String, Recording, String)> {
-            let p = profile(&ctx, exe, &command, None)?;
-            let primes = p.functions.iter().find(|f| f.name == "Get-Primes").context("Get-Primes wasn't ranked")?;
-            let out = dir.join("primes.jsonl");
-            let rec = record(&ctx, exe, &command, primes, &out, 500)?;
-            let primes_text = fs::read_to_string(&out)?;
-            let join = p.functions.iter().find(|f| f.name == "Join-Words").context("Join-Words wasn't ranked")?;
-            let out = dir.join("join.jsonl");
-            let rec2 = record(&ctx, exe, &command, join, &out, 500)?;
-            Ok((p, rec, primes_text, rec2, fs::read_to_string(&out)?))
-        };
-        let result = run();
+        let result = profile(&ctx, exe, &command, None);
         let after = fs::read_to_string(dir.join("app.ps1")).unwrap();
         let _ = fs::remove_dir_all(&dir);
-        let (p, rec, primes, rec2, join) = result.unwrap();
-        assert_eq!(after, app, "the script is back as it was");
-        assert!(p.output.contains("74 A-Bc!"), "the app ran with its own arguments: {}", p.output);
-        let primes_fn = p.functions.iter().find(|f| f.name == "Get-Primes").unwrap();
+        let p = result.unwrap();
+        assert_eq!(after, app, "the script is as it was");
+        let primes_fn = p.functions.iter().find(|f| f.name == "Get-Primes").expect("Get-Primes is ranked");
         assert_eq!(primes_fn.ncalls, 12);
         assert!(primes_fn.cumtime > 0.0 && p.wall >= primes_fn.cumtime, "{} {}", p.wall, primes_fn.cumtime);
-        assert_eq!(primes_fn.module.as_deref(), Some("app"));
-
-        // nothing written is null, one value is that value, several are an array
-        assert_eq!((rec.calls, rec.kept, rec.skipped), (12, 12, 0));
-        let cases: Vec<Value> = primes.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let result_of =
-            |n: i64| cases.iter().find(|c| c["args"] == serde_json::json!([n])).map(|c| c["result"].clone());
-        assert_eq!(result_of(0), Some(Value::Null));
-        assert_eq!(result_of(3), Some(serde_json::json!([2, 3])));
-        assert_eq!(result_of(1), Some(Value::Null), "an edge case the original answered");
-        assert!(cases.iter().any(|c| c["derived"] == "edge"), "{primes}");
-
-        // every parameter is passed, defaults and switches included; a failing call is kept as one
-        assert_eq!(rec2.calls, 3);
-        let cases: Vec<Value> = join.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(cases[0], serde_json::json!({"args": [["a", "b"], true, "-"], "result": "A-B"}));
-        assert_eq!(cases[1], serde_json::json!({"args": [["c"], false, "-"], "result": "c"}));
-        assert_eq!(cases[2]["args"], serde_json::json!([[], false, "-"]));
-        assert!(cases[2]["raises"].is_string(), "{}", cases[2]);
-        assert!(
-            cases.iter().any(|c| c["derived"] == "edge" && c["args"][0][0].as_str().is_some_and(|s| !s.is_ascii()))
-        );
     }
 
     #[test]
@@ -768,7 +488,7 @@ try { Join-Words @() } catch { $w += '!' }\n\"$n $w\"\n";
         let app = "function Step-Work([int]$n) {\n    $s = 0\n    for ($i = 0; $i -lt $n; $i++) { $s += $i * $i % 7 }\n    $s\n}\n\
 for ($k = 0; $k -lt 3; $k++) { Step-Work 20000 | Out-Null }\nStart-Sleep -Seconds 3600\n";
         fs::write(dir.join("app.ps1"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let p = profile(&ctx, exe, &args("-NoProfile app.ps1"), Some(3.0));
         let after = fs::read_to_string(dir.join("app.ps1")).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -793,7 +513,7 @@ for ($k = 0; $k -lt 3; $k++) { Step-Work 20000 | Out-Null }\nStart-Sleep -Second
 function Crunch([int]$n) {\n    while ($true) { Spin $n | Out-Null }\n}\n\
 function Serve-Forever {\n    Crunch 20000\n}\nServe-Forever\n";
         fs::write(dir.join("app.ps1"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let p = profile(&ctx, exe, &args("-NoProfile app.ps1"), Some(2.0));
         let _ = fs::remove_dir_all(&dir);
         let p = p.unwrap();
@@ -827,7 +547,7 @@ function Serve-Forever {\n    Crunch 20000\n}\nServe-Forever\n";
             ("exit-zero", format!("{head}{fail}exit 0\n")),
             ("exit-three", format!("{head}{fail}exit 3\n")),
         ];
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let runs: Vec<_> = apps
             .iter()
             .map(|(name, text)| {
@@ -840,7 +560,6 @@ function Serve-Forever {\n    Crunch 20000\n}\nServe-Forever\n";
             let p = run.as_ref().unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(p.functions.iter().any(|f| f.name == "Add-One" && f.ncalls == 20), "{name}: {:?}", times(p));
         }
-        assert!(runs[0].1.as_ref().unwrap().output.contains("done 20"), "{}", runs[0].1.as_ref().unwrap().output);
         let (name, run) = &runs[3];
         let error = format!("{:#}", run.as_ref().err().unwrap_or_else(|| panic!("{name} should have failed")));
         assert!(error.contains("exit code: 3") || error.contains("exit status: 3"), "{name}: {error}");
@@ -899,7 +618,7 @@ foreach ($name in 'Read-Optional','Read-Extra','Read-Remaining') {
             return;
         }
         let dir = temp("binding");
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let lib = write_support(&ctx).unwrap();
         let script = dir.join("check.ps1");
         fs::write(&script, check).unwrap();
@@ -931,7 +650,7 @@ foreach ($name in 'Read-Optional','Read-Extra','Read-Remaining') {
             return;
         };
         let dir = temp("bridge");
-        let ctx = Ctx::open(&dir).unwrap();
+        let ctx = Ctx::new(&dir).unwrap();
         let lib = write_support(&ctx).unwrap();
         let check = r#"
 $ErrorActionPreference = 'Stop'

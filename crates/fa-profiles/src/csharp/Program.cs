@@ -184,7 +184,7 @@ static class Describe
         var mods = m.Modifiers.Select(x => x.Text).ToHashSet();
         var blockers = new List<string>();
         var warnings = new List<string>();
-        if (!mods.Contains("static")) blockers.Add("instance method (static methods only for now)");
+        if (!mods.Contains("static")) blockers.Add("instance method");
         if (name == "Main") blockers.Add("the entry point");
         if (m.TypeParameterList != null) blockers.Add("generic method");
         if (m.Ancestors().OfType<TypeDeclarationSyntax>().Any(t => t.TypeParameterList != null)) blockers.Add("in a generic class");

@@ -1,13 +1,13 @@
 //! Builds a SwiftPM product or an Xcode scheme, then instruments Swift source for a single run.
 
-use crate::backend::{self, Lang, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
-use crate::native::{self, Flavor, Patches};
-use crate::state::{Ctx, Port, Verify};
+use crate::backend::Profile;
+use crate::hotspot::Hotspot;
+use crate::hotspot::Param;
+use crate::measurement::Ctx;
+use crate::native::Patches;
 use crate::util::{self, combined, output, tail};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,6 +288,7 @@ fn nodes(root: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 #[derive(Clone)]
 struct Function {
     info: Hotspot,
+    params: Vec<Param>,
     start: usize,
     end: usize,
     instrument: bool,
@@ -343,7 +344,7 @@ fn read_functions(source: &str, file: &str) -> Result<Vec<Function>> {
         }
         let ret = node.child_by_field_name("return_type").map(|n| text_at(n, source).trim()).unwrap_or("Void");
         if rust_type(ret).is_none() {
-            blockers.push(format!("return type {ret} cannot cross the Swift bridge"));
+            blockers.push(format!("returns a {ret}"));
         }
         let params: Vec<_> = node
             .named_children(&mut cursor)
@@ -360,24 +361,20 @@ fn read_functions(source: &str, file: &str) -> Result<Vec<Function>> {
                 || p.name.starts_with('\x60')
                 || p.annotation.as_deref().and_then(rust_type).is_none()
         }) {
-            blockers.push("has an unsupported Swift parameter type or name".into());
+            blockers.push("has a parameter that is not a plain value".into());
         }
         let line = node.start_position().row as u32 + 1;
-        let module = file.strip_suffix(".swift").unwrap_or(file).replace('/', ".");
         let qualname = owner.as_ref().map_or_else(|| name.into(), |o| format!("{o}.{name}"));
         functions.push(Function {
+            params,
             info: Hotspot {
                 file: file.into(),
-                module: Some(module),
                 line,
                 end_line: node.end_position().row as u32 + 1,
                 name: name.into(),
                 qualname,
                 kind: "function".into(),
                 owner,
-                params,
-                returns: Some(ret.into()),
-                source: text_at(node, source).into(),
                 blockers,
                 ..Hotspot::default()
             },
@@ -392,16 +389,13 @@ fn read_functions(source: &str, file: &str) -> Result<Vec<Function>> {
             let body =
                 tree.root_node().descendant_for_byte_range(f.start - 1, f.end + 1).context("missing Swift body")?;
             effects(f, body, source, &known);
-            if f.info.portable() {
-                f.info.portability = 0.9;
-            }
         }
     }
     Ok(functions)
 }
 
 fn effects(f: &mut Function, body: Node<'_>, source: &str, known: &BTreeSet<String>) {
-    let mut locals: BTreeSet<&str> = f.info.params.iter().map(|p| p.name.as_str()).collect();
+    let mut locals: BTreeSet<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
     for node in nodes(body) {
         let pattern = match node.kind() {
             "property_declaration" => node.child_by_field_name("name"),
@@ -581,7 +575,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
     ensure!(!found.is_empty(), "no Swift functions with supported profiling signatures found");
     let bin = build.binary(ctx, exe);
     patches.restore()?;
-    let (ran, wall) = run(&bin?, build.args(), ctx, &trace, 0, duration)?;
+    let (_, wall) = run(&bin?, build.args(), ctx, &trace, 0, duration)?;
     let mut functions = Vec::new();
     for path in traces.iter().filter(|p| p.is_file()) {
         let result: Trace = serde_json::from_slice(&fs::read(path)?)?;
@@ -598,165 +592,13 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
         "the Swift app produced no profile; check the selected product and exercise its functions"
     );
     let notes = vec!["Swift timings include instrumentation overhead. Use --calibrate for a baseline.".into()];
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran), called: None })
-}
-
-fn matching(text: &str, hs: &Hotspot) -> Result<Function> {
-    let function = read_functions(text, &hs.file)?
-        .into_iter()
-        .filter(|f| {
-            f.info.qualname == hs.qualname
-                && f.info
-                    .params
-                    .iter()
-                    .map(|p| (&p.name, &p.annotation))
-                    .eq(hs.params.iter().map(|p| (&p.name, &p.annotation)))
-        })
-        .min_by_key(|f| f.info.line.abs_diff(hs.line))
-        .context("Swift function changed since the scan")?;
-    ensure!(
-        function.info.portable(),
-        "Swift function no longer qualifies for porting: {}",
-        function.info.blockers.join(", ")
-    );
-    Ok(function)
-}
-
-fn names(hs: &Hotspot) -> String {
-    hs.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
-}
-
-pub fn record(ctx: &Ctx, exe: &str, args: &[String], hs: &Hotspot, out: &Path, limit: usize) -> Result<Recording> {
-    let build = Build::parse(exe, args, &ctx.root)?;
-    let file = ctx.root.join(&hs.file);
-    let text = fs::read_to_string(&file)?;
-    let f = matching(&text, hs)?;
-    let trace_dir = ctx.fast.join("swift-trace");
-    fs::create_dir_all(&trace_dir)?;
-    let trace_file = trace_dir.join("record.json");
-    let _ = fs::remove_file(&trace_file);
-    let mut patches = Patches::new(ctx)?;
-    let changes = vec![(f.start, format!(" return __FARecord.record([{}], {{ ", names(hs))), (f.end, "\n})\n".into())];
-    patches.write(&file, &instrument(&text, changes, &runtime("__FARecord", "record.json")))?;
-    let bin = build.binary(ctx, exe);
-    patches.restore()?;
-    run(&bin?, build.args(), ctx, &trace_dir, limit, None)?;
-    let result: Trace =
-        serde_json::from_slice(&fs::read(&trace_file).context("the Swift function did not record any calls")?)?;
-    let kept = result.cases.len();
-    fs::write(out, result.cases.iter().map(|line| format!("{line}\n")).collect::<String>())?;
-    fs::write(
-        out.with_extension("meta.json"),
-        serde_json::to_vec(&json!({
-            "original_ns": result.nanos as f64 / result.calls.max(1) as f64
-        }))?,
-    )?;
-    let unsupported =
-        if result.skipped > 0 { vec!["values that Foundation could not encode as JSON".into()] } else { vec![] };
-    Ok(Recording { calls: result.calls, kept, skipped: result.skipped as usize, unsupported, mutates: false })
-}
-
-const FLAVOR: Flavor = Flavor {
-    lang: Lang::Swift,
-    fence: "swift",
-    rust_type,
-    default_json: |_| None,
-    floats: None,
-    rules: &[
-        "Preserve Swift integer widths and overflow semantics. The &+ and &* operators wrap.",
-        "Swift String iteration uses grapheme clusters; preserve those semantics if the original iterates characters.",
-        "Preserve order and precision. The bridge records finite numeric values, booleans, strings and arrays.",
-    ],
-};
-
-pub fn scaffold(ctx: &Ctx, hs: &Hotspot, helpers: &[Hotspot], port: &Port) -> Result<String> {
-    native::scaffold(ctx, hs, helpers, port, &FLAVOR)
-}
-
-pub fn verify(ctx: &Ctx, port: &Port) -> Result<Verify> {
-    native::verify(ctx, port, false)
-}
-
-/// Markers include the two newlines we add, preserving even files without a final newline.
-fn marked(id: &str, text: &str) -> String {
-    backend::splice_marked(id, text, "\n")
-}
-
-fn unmark(text: &str, id: &str) -> Result<String> {
-    let (begin, end) = backend::markers("//", id);
-    let begin = format!("\n{begin}\n");
-    let end = format!("\n{end}\n");
-    match (text.find(&begin), text.find(&end)) {
-        (Some(a), Some(b)) if a < b => Ok(text[..a].to_owned() + &text[b + end.len()..]),
-        (None, None) => Ok(text.to_owned()),
-        _ => bail!("Swift bridge markers for {id} are incomplete"),
-    }
-}
-
-fn swift_literal(s: &str) -> String {
-    format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "\\r").replace('\n', "\\n").replace('\t', "\\t")
-    )
-}
-
-/// What `enable` adds to a file: the lines that start the function with a call to its port, and the
-/// bridge they use (`lib` is a Swift string literal). The bridge is a static of an enum, which Swift
-/// loads when it is first used. A file-level `let` at the end of the file would do for a library file,
-/// but in `main.swift` it is only set when the script reaches that line: the calls above it would
-/// see no port and run the original.
-fn bridge_text(key: &str, lib: &str, ret: &str, args: &str) -> (String, String) {
-    let holder = format!("{key}_Port");
-    let start =
-        format!("    if let value = {holder}.bridge?.run([{args}], as: {ret}.self) {{ return value }}\n    return {{");
-    let support = format!(
-        "{}\nprivate enum {holder} {{\n    static let bridge = {key}.Bridge({lib})\n}}",
-        runtime(key, "unused.json")
-    );
-    (start, support)
-}
-
-pub fn enable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let hs = ctx.state.hotspots.iter().find(|h| h.id == port.id).context("function is missing from this scan")?;
-    let path = ctx.root.join(&port.file);
-    let text = fs::read_to_string(&path)?;
-    let (begin, _) = backend::markers("//", &port.id);
-    if text.contains(&begin) {
-        return Ok(());
-    }
-    let f = matching(&text, hs)?;
-    let (_, lib) = Lang::Swift.artifact(&port.ext);
-    let lib = swift_literal(&util::forward_slashes(&ctx.lib_dir().join(lib)));
-    let key = format!("__FA_{}", port.ext);
-    let ret = hs.returns.as_deref().context("missing Swift return type")?;
-    let (start, support) = bridge_text(&key, &lib, ret, &names(hs));
-    let mut patched = text;
-    patched.insert_str(f.end, &marked(&format!("{} end", port.id), "    }()"));
-    patched.insert_str(f.start, &marked(&port.id, &start));
-    patched.push_str(&marked(&format!("{} bridge", port.id), &support));
-    fs::write(&path, patched)?;
-    Ok(())
-}
-
-pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
-    let path = ctx.root.join(&port.file);
-    let mut text = fs::read_to_string(&path)?;
-    for id in [&port.id, &format!("{} end", port.id), &format!("{} bridge", port.id)] {
-        text = unmark(&text, id)?;
-    }
-    fs::write(path, text)?;
-    Ok(())
-}
-
-pub fn bench_command(ctx: &Ctx, exe: &str) -> Result<(String, Vec<String>)> {
-    let build = Build::parse(exe, &ctx.state.command[1..], &ctx.root)?;
-    let binary = build.binary(ctx, exe)?;
-    Ok((binary.to_string_lossy().into_owned(), build.args().to_vec()))
+    Ok(Profile { wall, functions, notes, called: None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn finds_value_functions_and_blocks_state() {
@@ -777,8 +619,6 @@ mod tests {
         let funcs = read_functions(source, "Work.swift").unwrap();
         let find = |name| funcs.iter().find(|f| f.info.name == name).unwrap();
         let plus = find("plus");
-        assert_eq!(names(&plus.info), "x, y");
-        assert_eq!(plus.info.returns.as_deref(), Some("Int"));
         assert!(plus.info.portable(), "{:?}", plus.info.blockers);
         assert!(!find("readOutside").info.portable());
         assert!(!find("report").info.portable());
@@ -797,28 +637,6 @@ mod tests {
         .unwrap();
         assert_eq!(xcode_binary(&settings).unwrap(), Path::new("/tmp/build/App.app/Contents/MacOS/App"));
         assert!(xcode_binary(&settings[1..]).is_err());
-    }
-
-    /// The port loads on first use, so the calls a script makes above the end of `main.swift` see it too.
-    #[test]
-    fn the_port_bridge_is_a_lazy_static_not_a_file_level_let() {
-        let (start, support) = bridge_text("__FA_fa_square", "\"/lib/fa_square.dll\"", "Int", "x, y");
-        assert!(
-            start.starts_with("    if let value = __FA_fa_square_Port.bridge?.run([x, y], as: Int.self)"),
-            "{start}"
-        );
-        assert!(start.ends_with("{ return value }\n    return {"), "{start}");
-        assert!(
-            support.ends_with(
-                "private enum __FA_fa_square_Port {\n    static let bridge = __FA_fa_square.Bridge(\"/lib/fa_square.dll\")\n}"
-            ),
-            "{support}"
-        );
-        assert!(support.contains("private enum __FA_fa_square {"), "the runtime is there too");
-        assert!(
-            !support.contains("\nprivate let "),
-            "a top-level let is only set when main.swift reaches it: {support}"
-        );
     }
 
     /// swiftc, when the toolchain is installed.
@@ -890,18 +708,5 @@ mod tests {
         assert_eq!(outer.1 + inner.2, outer.2, "outer's own time is what inner didn't take: {outer:?} {inner:?}");
         assert!(outer.1 < outer.2, "{outer:?}");
         assert_eq!(sum.1, sum.2, "each recursive call's own time adds up to the outermost call's total: {sum:?}");
-    }
-
-    #[test]
-    fn swift_source_edits_reverse_byte_for_byte() {
-        let original = "func square(_ x: Int) -> Int {\r\n    x * x\r\n}";
-        let f = read_functions(original, "Work.swift").unwrap().remove(0);
-        let mut modified = original.to_string();
-        modified.insert_str(f.end, &marked("square end", " }()"));
-        modified.insert_str(f.start, &marked("square", " return {"));
-        modified.push_str(&marked("square bridge", "private let example = 1"));
-        let one = unmark(&modified, "square").unwrap();
-        let two = unmark(&one, "square end").unwrap();
-        assert_eq!(unmark(&two, "square bridge").unwrap(), original);
     }
 }

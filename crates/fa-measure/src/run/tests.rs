@@ -1426,6 +1426,70 @@ fn reset_and_state_commands_run_where_the_workload_runs() {
 }
 
 #[test]
+fn the_index_of_a_copy_is_refreshed_once_and_an_edit_of_the_same_size_is_still_put_back() {
+    let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
+    let project = sandbox.bare_project(Config::default());
+    let tree = sandbox.work.join("copy");
+    copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+    let git = git_in(&tree).unwrap();
+    let index = git(&["rev-parse", "--git-path", "index"]).run().unwrap().stdout;
+    let index = tree.join(index.trim_end());
+    let written = || index.metadata().unwrap().modified().unwrap();
+    let copied = written();
+
+    // In the second of the copy, a new index would be no better than the first.
+    std::thread::sleep(Duration::from_millis(1100));
+    restore_tracked(&tree, None, None, &NoProgress).unwrap();
+    let refreshed = written();
+    assert!(refreshed > copied);
+    restore_tracked(&tree, None, None, &NoProgress).unwrap();
+    assert_eq!(written(), refreshed);
+
+    std::fs::write(tree.join("data.txt"), "edit").unwrap();
+    restore_tracked(&tree, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(&tree, "data.txt"), "orig");
+}
+
+#[test]
+fn the_refresh_is_tried_again_after_a_failure_and_done_again_for_a_new_copy() {
+    let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
+    let project = sandbox.bare_project(Config::default());
+    let tree = sandbox.work.join("copy");
+    for _ in 0..2 {
+        copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+        let folder = git_folder(&tree).unwrap();
+        let marker = folder.join(REFRESHED);
+        assert!(!marker.exists(), "a new copy at the same path starts unmarked");
+        std::thread::sleep(Duration::from_millis(1100));
+        let git = git_in(&tree).unwrap();
+        // The lock makes git fail where it has a new index to write.
+        std::fs::write(folder.join("index.lock"), "").unwrap();
+        refresh_index(&tree, &git).unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_file(folder.join("index.lock")).unwrap();
+        refresh_index(&tree, &git).unwrap();
+        assert!(marker.exists());
+        fa_sys::fs::remove_dir_all(&tree).unwrap();
+    }
+}
+
+#[test]
+fn other_line_endings_are_put_back_after_the_index_is_refreshed() {
+    let sandbox =
+        Sandbox::new(&[("fast.toml", "[project]\n"), (".gitattributes", "* text=auto\n"), ("data.txt", "a\nb\n")]);
+    let project = sandbox.bare_project(Config::default());
+    let tree = sandbox.work.join("copy");
+    copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let checked_out = read_in(&tree, "data.txt");
+    let other = if checked_out.contains('\r') { "a\nb\n" } else { "a\r\nb\r\n" };
+    std::fs::write(tree.join("data.txt"), other).unwrap();
+    restore_tracked(&tree, None, None, &NoProgress).unwrap();
+    assert!(git_folder(&tree).unwrap().join(REFRESHED).exists());
+    assert_eq!(read_in(&tree, "data.txt"), checked_out);
+}
+
+#[test]
 fn a_project_inside_a_bigger_repository_is_put_back_below_its_own_folder() {
     let python = need_python!();
     let sandbox = Sandbox::new(&[
