@@ -48,6 +48,7 @@ pub fn run(root: &Path, command: &str, options: &Options, progress: Progress) ->
         "explain" => engine.explain(options),
         "check" => engine.check(options),
         "history" => engine.history(),
+        "report" => crate::report::report(&engine, options),
         "init" => engine.init(options),
         name => bail!("{name} is not there yet."),
     };

@@ -57,6 +57,11 @@ pub fn cancel_worker() {
     CANCELLED.store(true, Ordering::Release);
 }
 
+/// Forgets the request once its job has ended, so that the menu can go on to the next one.
+pub fn resume() {
+    CANCELLED.store(false, Ordering::Release);
+}
+
 /// Whether the supervising client has cancelled the active request.
 pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::Acquire)
