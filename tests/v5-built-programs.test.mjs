@@ -26,6 +26,9 @@ test('a symlink in the snapshot directory path does not mark its JavaScript as p
   const selected = { argv: ['node', 'app.mjs'] };
   useBuilt(root, alias, selected);
   assert.equal(selected.prebuilt, undefined);
+  const absolute = { argv: ['node', join(alias, 'app.mjs')] };
+  useBuilt(join(box, 'actual'), root, absolute);
+  assert.equal(absolute.prebuilt, 'app.mjs');
 });
 
 test('a program in target/ brings the cargo command that builds it', (t) => {

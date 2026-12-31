@@ -75,7 +75,7 @@ export function useBuilt(root: string, base: string, selected: Execution, worklo
   const absoluteFile = isAbsolute(program) ? programFile(resolved) : undefined;
   const local =
     projectPath(root, resolved) ??
-    (absoluteFile && projectPath(realpathSync(root), realpathSync(absoluteFile)));
+    (absoluteFile && projectPath(realpathSync.native(root), realpathSync.native(absoluteFile)));
   if (!local) return;
   const own = programFile(join(root, local));
   const path = parts(local).join('/');
@@ -85,7 +85,7 @@ export function useBuilt(root: string, base: string, selected: Execution, worklo
     return;
   }
   const copied = programFile(join(base, local));
-  if (copied && !projectPath(realpathSync(base), realpathSync(copied))) {
+  if (copied && !projectPath(realpathSync.native(base), realpathSync.native(copied))) {
     selected.prebuilt = path;
     return;
   }
