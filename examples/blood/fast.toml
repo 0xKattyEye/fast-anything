@@ -1,5 +1,0 @@
-[checks]
-test = ["blood", "test", "--engine", "vm"]
-
-[proof]
-runs = 7

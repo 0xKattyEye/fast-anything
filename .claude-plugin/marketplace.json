@@ -7,7 +7,7 @@
     {
       "name": "fast-anything",
       "source": "./",
-      "description": "Find measured hotspots, compare in-language fixes with candidate ports, and verify a reviewable patch."
+      "description": "Find slow code with evidence, explain it and check whether your edit worked."
     }
   ]
 }

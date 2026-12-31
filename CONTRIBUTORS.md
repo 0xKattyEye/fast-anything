@@ -2,6 +2,12 @@
 
 Everyone who sent a pull request or reported an issue. Thank you.
 
+## 4.5.1
+
+- [maralski](https://github.com/maralski) investigated Git timestamps and repeated checks of private copies, in [#263](https://github.com/EL4CTEO/fast-anything/issues/263) and [#264](https://github.com/EL4CTEO/fast-anything/pull/264).
+- [FelicioX](https://github.com/FelicioX) reported [#265](https://github.com/EL4CTEO/fast-anything/issues/265) and [Guailoudou](https://github.com/Guailoudou) proposed [#266](https://github.com/EL4CTEO/fast-anything/pull/266): a check now says how many planted errors the repeated calls caught.
+- [ProNoob-Dev](https://github.com/ProNoob-Dev) (Jaikishan Bagul) brought the case of lists matched one by one in [#267](https://github.com/EL4CTEO/fast-anything/pull/267).
+
 ## Contributions carried into 4.5
 
 - [gkgy](https://github.com/gkgy) contributed [report refresh and diagnostics for excluded executables](https://github.com/EL4CTEO/fast-anything/commit/8bc41e11f4060e5b56c4c738701013ef6a901f42).
@@ -46,5 +52,6 @@ Everyone who sent a pull request or reported an issue. Thank you.
 - [pasjonatprogramowania](https://github.com/pasjonatprogramowania) · [2 issues/PRs](https://github.com/EL4CTEO/fast-anything/issues?q=author%3Apasjonatprogramowania)
 - [Plastic-time](https://github.com/Plastic-time) · [20 issues/PRs](https://github.com/EL4CTEO/fast-anything/issues?q=author%3APlastic-time)
 - [podsni](https://github.com/podsni) · [1 issue/PR](https://github.com/EL4CTEO/fast-anything/issues?q=author%3Apodsni)
+- [ProNoob-Dev](https://github.com/ProNoob-Dev) · [1 issue/PR](https://github.com/EL4CTEO/fast-anything/issues?q=author%3AProNoob-Dev)
 - [vaibhavppandey](https://github.com/vaibhavppandey) · [4 issues/PRs](https://github.com/EL4CTEO/fast-anything/issues?q=author%3Avaibhavppandey)
 - [viwe-monai](https://github.com/viwe-monai) · [1 issue/PR](https://github.com/EL4CTEO/fast-anything/issues?q=author%3Aviwe-monai)

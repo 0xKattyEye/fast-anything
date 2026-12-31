@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "checks": [
+    {
+      "id": "dispatch",
+      "kind": "resources",
+      "workload": "dispatch",
+      "runs": 3,
+      "maxTime": "10s",
+      "maxMemory": "512MiB"
+    }
+  ]
+}

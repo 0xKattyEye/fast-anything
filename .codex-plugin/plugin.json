@@ -1,15 +1,15 @@
 {
   "name": "fast-anything",
-  "version": "4.5.0",
-  "description": "Profile real workloads, check for memory leaks, reduce CPU or GPU costs and verify changes in private copies.",
+  "version": "4.5.1",
+  "description": "Find slow code with evidence, explain it and check whether your edit made it faster with the same result.",
   "author": {
     "name": "EL4CTEO"
   },
   "repository": "https://github.com/EL4CTEO/fast-anything",
   "license": "MIT OR Apache-2.0",
   "keywords": [
+    "performance",
     "profiling",
-    "optimization",
     "benchmark",
     "mcp"
   ],
@@ -17,11 +17,11 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Fast Anything",
-    "shortDescription": "Check speed, memory and resource savings",
+    "shortDescription": "Find slow code and check your fix",
     "category": "Coding",
     "developerName": "EL4CTEO",
     "defaultPrompt": [
-      "Find the measured bottleneck and compare strategies."
+      "Find why this command is slow and check the fix."
     ]
   }
 }

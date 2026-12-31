@@ -1,3 +1,0 @@
-[[workload]]
-name = "sum"
-run = ["sh", "app.sh"]

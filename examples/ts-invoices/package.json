@@ -1,9 +1,0 @@
-{
-  "name": "invoice-report",
-  "type": "module",
-  "private": true,
-  "scripts": {
-    "bench": "node report.ts",
-    "test": "node test.ts"
-  }
-}

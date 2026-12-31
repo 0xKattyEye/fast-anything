@@ -1,3 +1,0 @@
-[[workload]]
-name = "squares"
-run = ["pwsh", "-NoProfile", "-File", "main.ps1"]

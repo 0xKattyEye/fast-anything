@@ -1,6 +1,0 @@
-[[workload]]
-name = "flags"
-run = ["./count"]
-
-[checks]
-build = ["clang", "-O2", "main.c", "flags.S", "-o", "count"]

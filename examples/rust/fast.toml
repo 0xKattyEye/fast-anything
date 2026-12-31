@@ -1,9 +1,0 @@
-[project]
-languages = ["rust"]
-[[workload]]
-name = "catalog"
-run = ["./catalog"]
-[checks]
-build = ["rustc","-O","main.rs","-o","catalog"]
-[proof]
-runs = 5
