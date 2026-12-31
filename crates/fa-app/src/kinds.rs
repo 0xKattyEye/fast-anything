@@ -84,7 +84,9 @@ pub fn name(kind: &str) -> String {
         _ => {
             let words = crate::words::plain(kind);
             let mut letters = words.chars();
-            return letters.next().map_or(String::new(), |first| first.to_uppercase().collect::<String>() + letters.as_str());
+            return letters
+                .next()
+                .map_or(String::new(), |first| first.to_uppercase().collect::<String>() + letters.as_str());
         }
     }
     .to_string()
@@ -138,10 +140,9 @@ pub fn advice(kind: &str) -> Option<(&'static str, &'static str)> {
             "Look at what the program waits for: a pause, another program, the network or a lock.",
             "The wait may protect an order or a limit.",
         ),
-        "outside" => (
-            "Give the command more work, so that starting the program weighs less.",
-            "Use the same input every time.",
-        ),
+        "outside" => {
+            ("Give the command more work, so that starting the program weighs less.", "Use the same input every time.")
+        }
         "memory-churn" => (
             "Find the largest temporary collections. Fuse passes or reuse a private buffer.",
             "Compare peak memory and allocations. Check ownership and retained references.",
