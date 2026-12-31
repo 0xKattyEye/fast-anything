@@ -2,11 +2,11 @@
 use fa_sys::resident::Monitor;
 use std::io::{self, BufRead, Read, Write};
 
-pub(super) fn run() -> io::Result<()> {
-    let mut args = std::env::args_os().skip(2);
+/// `args` follow `--resident`. They are passed in: in `fast` two more arguments come before them.
+pub(super) fn run(args: &[String]) -> io::Result<()> {
+    let mut args = args.iter();
     let pid = args
         .next()
-        .and_then(|arg| arg.into_string().ok())
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&pid| pid != 0 && args.next().is_none())
