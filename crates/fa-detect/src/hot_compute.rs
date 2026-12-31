@@ -104,7 +104,9 @@ fn at_line(f: &FunctionStat, symbol: &Symbol, kind: SmellKind, line: u32) -> Opt
         .symbol
         .file
         .ends_with(".py")
-        .then(|| symbol.loops.iter().filter(|l| l.line <= line && line <= l.end_line).min_by_key(|l| l.end_line - l.line))
+        .then(|| {
+            symbol.loops.iter().filter(|l| l.line <= line && line <= l.end_line).min_by_key(|l| l.end_line - l.line)
+        })
         .flatten();
     let (from, to) = around.map_or((line, line), |l| (line, l.end_line));
     (!spread && placed > 0.0 && placed >= 0.5 * f.self_s).then(|| f.lines.range(from..=to).map(|(_, s)| s).sum())

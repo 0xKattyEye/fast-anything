@@ -241,9 +241,10 @@ fn loading_only(input: &DetectInput<'_>) -> Profile {
     }
     let ran = files_that_ran(input.profile);
     let can_wait = |i: &ImportStat| match (i.site_file.as_deref(), i.site_line) {
-        (Some(file), Some(line)) => input.graph.file(file).is_some_and(|f| {
-            f.imports.iter().any(|x| x.top_level && x.deferrable && x.line == line)
-        }),
+        (Some(file), Some(line)) => input
+            .graph
+            .file(file)
+            .is_some_and(|f| f.imports.iter().any(|x| x.top_level && x.deferrable && x.line == line)),
         _ => import_lines(input, &ran, &i.module).iter().any(|(_, _, marked)| *marked),
     };
     // What is taken off each import, which also comes off the totals of those that loaded it.

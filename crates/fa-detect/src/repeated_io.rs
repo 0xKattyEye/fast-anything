@@ -2,8 +2,8 @@
 
 use crate::attrib::below_project;
 use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, place, secs, share, with_line};
-use crate::serialization::family;
 use crate::io::bundles;
+use crate::serialization::family;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::{IoGroup, IoKind};
 use fa_core::traits::{DetectInput, Detector};
@@ -62,8 +62,7 @@ fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
         let id = site.id();
         let Some((file, symbol)) = input.graph.find(&id) else { continue };
         // A file written between the reads has to be read again.
-        let written: u64 =
-            p.io.iter().filter(|w| w.kind == IoKind::FileWrite && w.key == g.key).map(|w| w.count).sum();
+        let written: u64 = p.io.iter().filter(|w| w.kind == IoKind::FileWrite && w.key == g.key).map(|w| w.count).sum();
         if written * REPEAT_FACTOR >= g.count {
             continue;
         }
@@ -75,9 +74,8 @@ fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
         if sh < crate::MIN_SHARE {
             continue;
         }
-        let parser_s: f64 = at.map_or(0.0, |i| {
-            parsing.iter().filter(|((o, ()), _)| *o as usize == i).map(|(_, s)| *s).sum()
-        });
+        let parser_s: f64 =
+            at.map_or(0.0, |i| parsing.iter().filter(|((o, ()), _)| *o as usize == i).map(|(_, s)| *s).sum());
         let name = &symbol.name;
         let what = one_line(&g.key, 80);
         let mut evidence = vec![ev(REREAD, num(g.count)), ev("time opening and reading", secs(g.total_s))];

@@ -1,11 +1,11 @@
 //! `sequential-waits`: independent waits in async code that run one after another.
 
 use crate::ctx::{allowed, ev, finish, make_id, num, pct, place, secs, share, with_line};
+use crate::waiting::{Looped, looped, waited};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::graph::{SmellKind, Symbol};
 use fa_core::profile::{IoGroup, IoKind};
 use fa_core::traits::{DetectInput, Detector};
-use crate::waiting::{Looped, looped, waited};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Time spent waiting below this share of the run is not worth restructuring code for.
@@ -99,7 +99,8 @@ impl Detector for SequentialWaits {
                 })
             };
             let line_of = |g: &IoGroup| up(g).map(|at| at.line).or(g.site_line);
-            let awaited = |g: &IoGroup| g.key != crate::waiting::TIMER && g.site_line.is_some_and(|l| awaited_at(sym, l));
+            let awaited =
+                |g: &IoGroup| g.key != crate::waiting::TIMER && g.site_line.is_some_and(|l| awaited_at(sym, l));
             let mut chosen: Vec<&IoGroup> = groups.iter().copied().filter(|g| looped(g)).collect();
             let keys: BTreeSet<&str> = groups.iter().copied().filter(|g| awaited(g)).map(|g| g.key.as_str()).collect();
             let in_sequence = keys.len() >= MIN_SEQUENCE;
@@ -357,7 +358,8 @@ mod tests {
             resolved: Some("app/sync.py::price".into()),
         });
         if !awaited {
-            load.smells.clear();
+            // `await gather(*[price(i) for i in ids])`: the await on the line is another call's.
+            load = load.awaits("gather", 4);
         }
         w.code(FILE, vec![sym("price", 1, 1), load]);
         w.io(IoKind::Sleep, 40, 1.8, (FILE, "price", 1), None);

@@ -68,15 +68,15 @@ pub(crate) struct Looped<'g> {
 pub(crate) fn looped<'g>(graph: &'g Graph, g: &IoGroup) -> Option<Looped<'g>> {
     let (site, line) = (g.site.as_ref()?, g.site_line?);
     let held = around(graph, &site.file, line);
-    let made = |id: String, symbol: &'g Symbol, line: u32, climbed: bool| {
+    let made = |id: String, symbol: &'g Symbol, line: u32, climbed: bool, awaited: bool| {
         let span = inner_loop(symbol, line)?.clone();
         let (file, _) = graph.find(&id)?;
-        let awaited = symbol.calls.iter().any(|c| c.line == line && c.awaited);
         Some(Looped { id, symbol, file: &file.path, line, span, awaited, climbed })
     };
     let mut level: Vec<String> = Vec::new();
     for (id, symbol) in &held {
-        if let Some(found) = made(id.clone(), symbol, line, false) {
+        let awaited = symbol.calls.iter().any(|c| c.line == line && c.awaited);
+        if let Some(found) = made(id.clone(), symbol, line, false, awaited) {
             return Some(found);
         }
         level.push(id.clone());
@@ -90,7 +90,9 @@ pub(crate) fn looped<'g>(graph: &'g Graph, g: &IoGroup) -> Option<Looped<'g>> {
         for id in &level {
             for (caller, call) in graph.callers(id) {
                 let Some((_, symbol)) = graph.find(&caller) else { continue };
-                if let Some(found) = made(caller.clone(), symbol, call.line, true) {
+                // The call to what waits has to be the awaited one: in `await gather(*[price(i) for i in ids])`
+                // the await on that line is `gather`'s.
+                if let Some(found) = made(caller.clone(), symbol, call.line, true, call.awaited) {
                     return Some(found);
                 }
                 if seen.insert(caller.clone()) {
@@ -140,9 +142,8 @@ fn finding(input: &DetectInput<'_>, said: Said) -> Option<Finding> {
     if plays.is_empty() {
         return None;
     }
-    let target = symbol_ref(input.graph, &said.id)
-        .or_else(|| fa_core::SymbolRef::parse_id(&said.id))
-        .unwrap_or_default();
+    let target =
+        symbol_ref(input.graph, &said.id).or_else(|| fa_core::SymbolRef::parse_id(&said.id)).unwrap_or_default();
     Some(finish(Finding {
         id: make_id(said.detector, &said.id),
         detector: said.detector.into(),
@@ -177,12 +178,12 @@ fn sleeps<'p>(
 }
 
 fn timed(input: &DetectInput<'_>, groups: &[&IoGroup], least: f64) -> Option<(f64, f64, u64)> {
-    let total = waited(input, groups);
     let wall = input.profile.wall();
     // Sleeps of one thread cannot add up to more than the run: these overlapped.
-    if total > OVERLAPPED * wall {
+    if groups.iter().map(|g| g.total_s).sum::<f64>() > OVERLAPPED * wall {
         return None;
     }
+    let total = waited(input, groups);
     let sh = share(input, total);
     (sh >= least).then(|| (total, sh, groups.iter().map(|g| g.count).sum()))
 }
@@ -220,7 +221,8 @@ impl Detector for Polling {
                 continue;
             }
             let name = &at.symbol.name;
-            let mut locations = vec![place(at.file, at.span.line, at.span.end_line, "this loop sleeps until something is true")];
+            let mut locations =
+                vec![place(at.file, at.span.line, at.span.end_line, "this loop sleeps until something is true")];
             locations.extend(sleep_places(input.graph, &groups, "sleeps here between two looks"));
             out.extend(finding(
                 input,
@@ -415,6 +417,13 @@ mod tests {
         let mut w = World::new(0.6);
         w.code(FILE, vec![sym("price", 2, 4).asynchronous()]);
         sleeping(&mut w, "price", 3, 40, 20.0);
+        assert!(kinds(&w).is_empty());
+    }
+
+    #[test]
+    fn timers_that_ran_together_are_not_added_up() {
+        let mut w = timer(1.5);
+        w.profile.io[0].total_s = 18.0;
         assert!(kinds(&w).is_empty());
     }
 

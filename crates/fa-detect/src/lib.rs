@@ -28,9 +28,9 @@ pub mod sequential_waits;
 pub mod serialization;
 pub mod slow_startup;
 pub mod slow_tests;
-pub mod waiting;
 #[cfg(test)]
 mod testkit;
+pub mod waiting;
 
 pub use caveats::caveats;
 pub use plan::plan;

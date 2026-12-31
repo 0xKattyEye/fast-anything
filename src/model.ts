@@ -271,6 +271,8 @@ export type Issue = {
   portable: boolean;
   evidence: { label: string; value: string }[];
   risk: string;
+  /** Whether the cost was timed where it is named, or read from the source. */
+  certainty?: 'measured' | 'inferred';
 };
 export type Scan = {
   verificationCosts?: import('./engine/verification-budget.js').VerificationCosts;
