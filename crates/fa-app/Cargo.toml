@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fa-stats.workspace = true
 fa-sys.workspace = true
 fastrand.workspace = true
 rayon.workspace = true

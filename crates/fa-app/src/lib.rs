@@ -6,6 +6,7 @@ pub mod findings;
 pub mod git;
 pub mod kinds;
 pub mod languages;
+pub mod leaks;
 pub mod lock;
 pub mod paths;
 pub mod private;
