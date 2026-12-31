@@ -251,6 +251,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fa-app"
+version = "4.5.1"
+dependencies = [
+ "anyhow",
+ "fa-sys",
+ "fastrand",
+ "rayon",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fa-core"
 version = "4.5.1"
 dependencies = [
