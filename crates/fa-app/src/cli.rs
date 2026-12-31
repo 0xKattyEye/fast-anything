@@ -180,7 +180,7 @@ fn start(args: &[String]) -> Result<i32> {
             print(&if typed.json { help::data(None)?.to_string() } else { help::text(None)? });
             return Ok(0);
         }
-        true => bail!("The menu is not there yet."),
+        true => return crate::console::open(&folder),
     };
     if typed.config.is_some() && name != "mcp" {
         return Err(Problem::input("Use --config with fast mcp only."));
