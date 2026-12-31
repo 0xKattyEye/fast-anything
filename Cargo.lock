@@ -159,6 +159,7 @@ name = "fa-app"
 version = "4.5.1"
 dependencies = [
  "anyhow",
+ "fa-stats",
  "fa-sys",
  "fastrand",
  "rayon",

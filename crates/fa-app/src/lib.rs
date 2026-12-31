@@ -10,6 +10,7 @@ pub mod lock;
 pub mod paths;
 pub mod private;
 pub mod scan;
+pub mod service;
 pub mod session;
 pub mod sha256;
 pub mod snapshot;
