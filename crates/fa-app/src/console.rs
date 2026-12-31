@@ -54,7 +54,7 @@ fn offered(key: &str, root: &Path, saved: usize) -> bool {
 }
 
 fn items(choices: &[Choice]) -> Vec<Item> {
-    choices.iter().map(|(_, label, hint)| Item::new(*label, *hint)).collect()
+    choices.iter().map(|(key, label, hint)| Item { words: (*key).into(), ..Item::new(*label, *hint) }).collect()
 }
 
 /// Picks one of `choices` and gives its key.
@@ -229,10 +229,10 @@ fn limits() -> Result<Option<Options>> {
     loop {
         let fields: Vec<&options::Field> = LIMITS.iter().filter_map(|key| options::find(key)).collect();
         let done = usize::from(!options.0.is_empty());
-        let mut list: Vec<Item> = fields
-            .iter()
-            .map(|f| Item::new(f.about.split(',').next().unwrap_or(f.about), options.text(f.key).unwrap_or("No limit")))
-            .collect();
+        // `maxCpu` limits what is measured as `cpu`.
+        let name = |field: &options::Field| crate::limits::label(&field.key[3..].to_lowercase());
+        let row = |f: &&options::Field| Item::new(name(f), options.text(f.key).unwrap_or("No limit"));
+        let mut list: Vec<Item> = fields.iter().map(row).collect();
         if done == 1 {
             list.insert(0, Item::new("Continue with these limits", "Checked on every run"));
         }
@@ -243,12 +243,12 @@ fn limits() -> Result<Option<Options>> {
         let field = fields[at - done];
         let now = options.text(field.key).unwrap_or_default().to_string();
         let off = if now.is_empty() { "" } else { " · type off to remove it" };
-        let question = format!("{} Per run{off}", field.about);
+        let question = format!("{}, the most in one run{off}", name(field));
         let wrong = |text: &str| match text {
             "off" => None,
             text => field.parse(text).err().map(|error| error.to_string()),
         };
-        match ask(&question, "", &now, wrong)? {
+        match ask(&question, &format!("Example  {}", example(field)), &now, wrong)? {
             Some(text) if text == "off" => {
                 options.0.remove(field.key);
             }
@@ -256,6 +256,10 @@ fn limits() -> Result<Option<Options>> {
             None => {}
         }
     }
+}
+
+fn example(field: &options::Field) -> &'static str {
+    if field.kind == options::Kind::Time { "500ms or 2s" } else { "512MiB or 1GB" }
 }
 
 fn leaks(root: &Path) -> Result<Option<Options>> {

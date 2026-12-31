@@ -86,11 +86,13 @@ pub enum Step {
 pub struct Item {
     pub label: String,
     pub hint: String,
+    /// Words that find it in a search, besides the ones shown.
+    pub words: String,
 }
 
 impl Item {
     pub fn new(label: impl Into<String>, hint: impl Into<String>) -> Item {
-        Item { label: label.into(), hint: hint.into() }
+        Item { label: label.into(), hint: hint.into(), words: String::new() }
     }
 }
 
@@ -118,7 +120,7 @@ impl List {
         let words: Vec<&str> = text.split_whitespace().collect();
         let matches = |at: &usize| {
             let item = &self.items[*at];
-            let all = format!("{} {}", item.label, item.hint).to_lowercase();
+            let all = format!("{} {} {}", item.label, item.hint, item.words).to_lowercase();
             words.iter().all(|word| all.contains(word))
         };
         let end = if words.is_empty() { self.listed } else { self.items.len() };
