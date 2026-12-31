@@ -1,22 +1,21 @@
 // Publishes the npm packages from release binaries.
-//   node scripts/publish.mjs <version> <dir with bin-<rust target>/fa-worker[.exe] and fa-profiler[.exe]>
+//   node scripts/publish.mjs <version> <dir with bin-<rust target>/fast[.exe]>
 //        (--assemble | --preflight | --dry-run | --stage | --publish) [--host-only] [--tag NAME]
-// One package per platform (@el4cteo/fast-anything-<os>-<cpu>) holds the worker and the profiler.
-// The @el4cteo/fast-anything package holds the CLI and selects one of them as an optional dependency.
+// One package per platform (@el4cteo/fast-anything-<os>-<cpu>) holds the `fast` program.
+// The @el4cteo/fast-anything package holds a small launcher and selects one of them as an optional dependency.
 // --assemble: write the packages to target/npm, accepting inert binaries for packaging tests.
 // --preflight: check release versions and binary platforms, then assemble without publishing.
 // --dry-run: do the preflight and ask npm to inspect each package offline without packing it.
-// --host-only: stage the CLI and the native package for this machine. Requires --assemble or --preflight.
+// --host-only: stage the launcher and the native package for this machine. Requires --assemble or --preflight.
 // --publish: upload directly. The release workflow uses the approval queue instead.
 // --stage: npm stage publish, for tokens that may only stage. Approve each version with 2FA on npmjs.com.
-// Build dist/ first with npm run build:ts. Packages are written to target/npm before anything is sent.
+// Packages are written to target/npm before anything is sent.
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
   copyFileSync,
   cpSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -71,8 +70,6 @@ export const TARGETS = {
 };
 const main = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 if (main.version !== version) throw new Error('package.json says ' + main.version + ', not ' + version);
-if (!existsSync(join(root, 'dist', 'cli.js')))
-  throw new Error('dist/cli.js is missing. Run npm run build:ts.');
 function verifyNative(path, os, cpu) {
   const x64 = cpu === 'x64';
   const file = openSync(path, 'r');
@@ -135,34 +132,30 @@ function checkBuildPaths(path) {
         );
         if (/[\\/](?:Users|home)[\\/][^\0\r\n]+$/i.test(prefix))
           throw new Error(
-            'Private Cargo build path found in ' + basename(path) + '. Rebuild with scripts/worker.mjs.',
+            'Private Cargo build path found in ' + basename(path) + '. Rebuild with scripts/build.mjs.',
           );
       }
     }
   }
 }
 
-const executables = (os) =>
-  ['fa-worker', 'fa-profiler'].map((stem) => stem + (os === 'win32' ? '.exe' : ''));
-const binary = (target, file) => join(dist, 'bin-' + target, file);
+const program = (os) => (os === 'win32' ? 'fast.exe' : 'fast');
+const binary = (target, os) => join(dist, 'bin-' + target, program(os));
 const targets = Object.entries(TARGETS);
 const selected = hostOnly
   ? targets.filter(([, [os, cpu]]) => os === process.platform && cpu === process.arch)
   : targets;
 if (!selected.length) throw new Error(`Unsupported host ${process.platform}-${process.arch}`);
 for (const [target, [os, cpu]] of selected) {
-  for (const file of executables(os)) {
-    const src = binary(target, file);
-    if (!lstatSync(src, { throwIfNoEntry: false })?.isFile())
-      throw new Error('missing regular file ' + src);
-    if (!assemble) {
-      verifyNative(src, os, cpu);
-      checkBuildPaths(src);
-    }
+  const src = binary(target, os);
+  if (!lstatSync(src, { throwIfNoEntry: false })?.isFile()) throw new Error('missing regular file ' + src);
+  if (!assemble) {
+    verifyNative(src, os, cpu);
+    checkBuildPaths(src);
   }
 }
 if (!assemble) {
-  const { checkReleaseVersion } = await import('./qa/release-version.mjs');
+  const { checkReleaseVersion } = await import('./check-release.mjs');
   checkReleaseVersion({ expected: version });
 }
 rmSync(out, { recursive: true, force: true });
@@ -190,15 +183,14 @@ const optionalDependencies = Object.fromEntries(
 for (const [target, [os, cpu]] of selected) {
   const dir = join(out, 'fast-anything-' + os + '-' + cpu);
   mkdirSync(join(dir, 'bin'), { recursive: true });
-  for (const file of executables(os)) {
-    copyFileSync(binary(target, file), join(dir, 'bin', file));
-    chmodSync(join(dir, 'bin', file), 0o755);
-  }
+  const copied = join(dir, 'bin', program(os));
+  copyFileSync(binary(target, os), copied);
+  chmodSync(copied, 0o755);
   for (const f of ['LICENSE-MIT', 'LICENSE-APACHE']) copyFileSync(join(root, f), join(dir, f));
   write(dir, {
     name: nativeName(os, cpu),
     version,
-    description: 'The ' + os + '-' + cpu + ' worker and profiler for Fast Anything.',
+    description: 'The Fast Anything program for ' + os + '-' + cpu + '.',
     repository: main.repository,
     license: main.license,
     os: [os],
@@ -229,7 +221,6 @@ for (const entry of files) {
 }
 const filter = (source) => {
   const path = relative(root, source).split(sep).join('/');
-  if (basename(source) === '.harness-key') return false;
   if (excluded.some((name) => path === name || path.startsWith(name + '/'))) return false;
   if (lstatSync(source).isSymbolicLink()) throw new Error('linked package entry: ' + path);
   return true;
