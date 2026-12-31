@@ -205,7 +205,10 @@ fn pair(
     let result: Value = worker::engine(&request, &|step| progress(&format!("{} · {step}", short(&candidate))))?;
     let reason = result["reason"].as_str().unwrap_or_default();
     let mut compared = match result["status"].as_str() {
-        Some("mismatch") => Compared { block: None, ..blocked(Block::Execution, State::Changed, reason) },
+        Some("mismatch") => {
+            let reason = "The later version prints, writes or returns something else than the earlier one.";
+            Compared { block: None, ..blocked(Block::Execution, State::Changed, reason) }
+        }
         Some("inconclusive") => blocked(Block::Unstable, State::Unclear, reason),
         _ => {
             let timing = Timing::of(&result).context("The engine gave no timings.")?;
@@ -252,7 +255,7 @@ fn row(metric: &str, r: &Reading, limit: Option<f64>) -> Option<Row> {
         "gpu" => 5.0,
         _ => 0.0,
     };
-    let brief = r.before.min(r.after) < least;
+    let brief = r.before.max(r.after) < least;
     let state = if brief { State::Unclear } else { stands(low, high, noise, limit.unwrap_or(0.0)) };
     let (name, most) = (label(metric), limit.map(percent_1).unwrap_or_default());
     let reason = match state {
@@ -321,16 +324,18 @@ fn rows(timing: &Timing, raw: &Value, time: f64, others: &[(String, f64)]) -> Re
     let mut rows = vec![first];
     for metric in ["memory", "cpu", "gpu", "vram"] {
         let limit = others.iter().find(|(name, _)| name == metric).map(|(_, limit)| *limit);
-        match (timing.reading(metric).and_then(|reading| row(metric, &reading, limit)), limit) {
+        let reading = timing.reading(metric);
+        match (reading.as_ref().and_then(|reading| row(metric, reading, limit)), limit) {
             (Some(row), _) => rows.push(row),
-            (None, Some(_)) => rows.push(missing(metric, limit)),
+            (None, Some(_)) => rows.push(missing(metric, limit, reading.is_some())),
             (None, None) => {}
         }
     }
     Ok(rows)
 }
 
-fn missing(metric: &str, limit: Option<f64>) -> Row {
+/// `brief` when it was read and some run was too short for it.
+fn missing(metric: &str, limit: Option<f64>, brief: bool) -> Row {
     let direct = if matches!(metric, "gpu" | "vram") { " Start the GPU program directly, for longer." } else { "" };
     Row {
         metric: metric.into(),
@@ -343,7 +348,11 @@ fn missing(metric: &str, limit: Option<f64>) -> Row {
         low: 0.0,
         high: 0.0,
         noise: 0.0,
-        reason: format!("{} could not be read.{direct}", label(metric)),
+        reason: if brief {
+            format!("{} is too short to measure here. Repeat more work in each run.", label(metric))
+        } else {
+            format!("{} could not be read.{direct}", label(metric))
+        },
     }
 }
 

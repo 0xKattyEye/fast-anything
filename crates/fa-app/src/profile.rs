@@ -39,20 +39,28 @@ fn settle(scan: &mut Scan) {
         &["append", "add", "extend", "pop", "get", "setdefault", "discard", "remove", "insert", "len"];
     for hot in scan.hot.iter_mut().filter(|hot| hot.symbol.file.ends_with(".py")) {
         let (Some(lines), Some(facts)) = (&mut hot.lines, scan.links.get(&hot.symbol.id())) else { continue };
+        let light = |line: u32| {
+            let mut calls = facts.sites.iter().filter(|site| site.line == line).peekable();
+            calls.peek().is_some()
+                && calls.all(|site| LIGHT.contains(&site.name.rsplit('.').next().unwrap_or(&site.name)))
+        };
         for pattern in facts.patterns.iter().filter(|p| p.kind == "linear-search-in-loop") {
-            if lines.iter().any(|(line, _)| *line == pattern.line) {
-                continue;
+            let mut spent = 0.0;
+            // The next lines of the loop body, as long as they do nothing else.
+            for next in (pattern.line + 1..=pattern.line + 3).take_while(|line| light(*line)) {
+                lines.retain(|(line, share)| {
+                    let theirs = *line == next;
+                    spent += if theirs { *share } else { 0.0 };
+                    !theirs
+                });
             }
-            let after = pattern.line + 1..=pattern.line + 2;
-            let Some(row) = lines.iter_mut().filter(|(line, _)| after.contains(line)).min_by_key(|(line, _)| *line)
-            else {
-                continue;
-            };
-            let light = |name: &str| LIGHT.contains(&name.rsplit('.').next().unwrap_or(name));
-            if facts.sites.iter().filter(|site| site.line == row.0).all(|site| light(&site.name)) {
-                row.0 = pattern.line;
+            match lines.iter_mut().find(|(line, _)| *line == pattern.line) {
+                Some(row) => row.1 += spent,
+                None if spent > 0.0 => lines.push((pattern.line, spent)),
+                None => {}
             }
         }
+        lines.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
 }
 

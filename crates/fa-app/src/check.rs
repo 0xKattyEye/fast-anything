@@ -478,6 +478,11 @@ pub fn verdict(result: &Value) -> Verdict {
         _ if timing.is_some() => Some("Close other programs, give the command more work or use more --runs."),
         _ => Some("See the reason, then run check again."),
     };
+    let reason = if reason.contains("output, state or exit status differs") {
+        "It prints, writes or returns something else than before.".into()
+    } else {
+        reason
+    };
     Verdict {
         speed,
         result: same,

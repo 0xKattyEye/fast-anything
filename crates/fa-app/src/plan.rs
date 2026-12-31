@@ -138,7 +138,15 @@ pub fn run(root: &std::path::Path, options: &Options, progress: Progress) -> Res
             });
             ensure!(!fa_sys::proc::cancelled(), "Operation cancelled.");
             match answer {
-                Ok(answer) => (answer.outcome, answer.summary),
+                Ok(answer) => {
+                    // find answers what it saw. Here memory that keeps growing is a failure.
+                    let outcome = match answer.outcome {
+                        Outcome::Found if step.kind == "leaks" => Outcome::Failed,
+                        Outcome::Ok => Outcome::Passed,
+                        other => other,
+                    };
+                    (outcome, answer.summary)
+                }
                 // One check that cannot run does not stop the others.
                 Err(error) => (Outcome::NeedsInput, problems::read(&error, false).message),
             }

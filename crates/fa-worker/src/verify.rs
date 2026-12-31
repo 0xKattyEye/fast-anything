@@ -617,7 +617,8 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
                 "incomplete observation. Python could keep its byte code in some runs and not in others"
             );
             if expected != fingerprint(w, &x)? {
-                if r.op == "guard" && ix != 1 {
+                // The original differs from itself: that says nothing about the edit.
+                if ix != 1 {
                     return Ok(unstable_reference());
                 }
                 return different(r, &format!("{side:?}"));

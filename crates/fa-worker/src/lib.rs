@@ -506,7 +506,7 @@ pub const ENGINE: &str = "--engine";
 /// `--resident` watches the memory of a running process.
 pub fn run(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
-        Some("--resident") => resident::run().map(|()| None).map_err(Into::into),
+        Some("--resident") => resident::run(&args[1..]).map(|()| None).map_err(Into::into),
         Some("--profiler") => profiler().map(Some),
         mode => execute(mode == Some("--supervised")).map(|answer| Some(answer.to_string())),
     };

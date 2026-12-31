@@ -176,7 +176,12 @@ fn direction(before: &[f64], after: &[f64]) -> i8 {
 /// of samples, so the lightest big group that weighs about the same is the single ones.
 fn tick(scan: &Scan) -> Option<f64> {
     let mut weights: Vec<f64> = scan.flame.iter().map(|(_, weight)| *weight).filter(|weight| *weight > 0.0).collect();
+    let spaced = scan.interval.filter(|spaced| *spaced > 0.0);
     if weights.len() < 2 {
+        // Functions weigh many samples each, so they only help where nothing else says it.
+        if spaced.is_some() {
+            return spaced.map(|t| t.clamp(0.001, 0.05));
+        }
         weights = scan.hot.iter().map(|h| h.own).filter(|own| *own > 0.0).collect();
     }
     weights.sort_unstable_by(f64::total_cmp);
@@ -192,11 +197,7 @@ fn tick(scan: &Scan) -> Option<f64> {
     let need = (biggest * 3).div_ceil(10).max(if weights.len() >= 9 { 3 } else { 2 });
     let single = groups.iter().find(|group| group.len() >= need).map(|group| group[group.len() / 2]);
     // A sample never stands for less than the profiler says they were apart.
-    single
-        .into_iter()
-        .chain(scan.interval.filter(|spaced| *spaced > 0.0))
-        .reduce(f64::max)
-        .map(|t| t.clamp(0.001, 0.05))
+    single.into_iter().chain(spaced).reduce(f64::max).map(|t| t.clamp(0.001, 0.05))
 }
 
 /// The seconds and the samples of each function on both sides.
@@ -239,6 +240,9 @@ pub fn compare(old: &[Scan], new: &[Scan]) -> Compared {
     }
     let own = |scan: &Scan| scan.hot.iter().map(|h| h.own.max(0.0)).sum::<f64>();
     let output = |scan: &Scan| ["baseline", "profile"].iter().any(|run| scan.stdout_checks.get(*run) == Some(&false));
+    // The computer alone can move a total a lot, but it moves every function with it. Twice the time in two
+    // different runs is not the computer.
+    let twice = (after / before).ln().abs() > std::f64::consts::LN_2;
     let mut profile = 0;
     if all().any(output) {
         out.notes.push("The output differed between runs of one command, so only the total times are shown.".into());
@@ -256,7 +260,7 @@ pub fn compare(old: &[Scan], new: &[Scan]) -> Compared {
         let rows: Vec<[f64; 2]> = counts.values().map(|(_, samples)| *samples).collect();
         let looked = rows.iter().filter(|[a, b]| a.round() + b.round() >= FEWEST).count();
         let bar = bar(looked);
-        let growth = growth(&rows, bar);
+        let growth = if twice && profile != 0 { 1.0 } else { growth(&rows, bar) };
         // One percent of the run is the least worth a name.
         let floor = 0.01 * before.max(after);
         for (id, ([was, is], samples)) in counts {
@@ -288,9 +292,6 @@ pub fn compare(old: &[Scan], new: &[Scan]) -> Compared {
     let named = || out.functions.iter().filter(|f| f.change != Change::Same);
     let net: f64 = named().map(|f| f.after - f.before).sum();
     let total = direction(&clean[0], &clean[1]);
-    // The computer alone can move a total this much, but it moves every function with it. Twice the time in
-    // two different runs is not the computer.
-    let twice = (after / before).ln().abs() > std::f64::consts::LN_2;
     if total != 0 && profile == total && (twice || net * f64::from(total) > 0.0) {
         out.total = total;
     }
@@ -525,7 +526,7 @@ mod tests {
         let found = compare(&[run(&[("a", 20.0), ("b", 100.0)])], &[run(&[("a", 21.0), ("b", 600.0)])]);
         assert_eq!((named(&found), found.total), (vec![("a.py::b", Change::Slower)], 1));
         let alone = compare(&[run(&[("a", 100.0)])], &[run(&[("a", 600.0)])]);
-        assert_eq!(alone.total, 1);
+        assert_eq!((named(&alone), alone.total), (vec![("a.py::a", Change::Slower)], 1));
     }
 
     #[test]

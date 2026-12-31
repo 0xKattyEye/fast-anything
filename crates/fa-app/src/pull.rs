@@ -456,7 +456,7 @@ fn function(review: &Review, folder: &Path, w: &Workload, progress: Progress) ->
             name: h.symbol.name.clone(),
             line: here.and_then(|finding| finding.place.as_ref()?.line).unwrap_or(first),
             share: h.share,
-            cause: here.map(|finding| finding.title.replace('`', "")),
+            cause: here.map(|finding| finding.label.clone()),
             attempt: here.map(|finding| finding.attempt.clone()),
         }));
     }

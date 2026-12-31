@@ -17,7 +17,10 @@ use crate::project::{self, Execution, Request};
 use crate::scan::{Phases, Scan};
 use crate::session::Session;
 use crate::vault::{Taken, Vault};
-use crate::{Progress, built, code, commands, emitted, ignored, libraries, paths, plan, profile, pull, words, worker};
+use crate::{
+    Progress, built, code, commands, emitted, ignored, libraries, measure, paths, plan, profile, pull, scale, words,
+    worker,
+};
 
 const AFTER_EDIT: &str = "After your edit: is it faster, and still right?";
 
@@ -84,14 +87,23 @@ pub fn selected(root: &Path, options: &Options, init: bool) -> Result<Execution>
 
 impl Engine<'_> {
     fn find(&self, options: &Options) -> Result<Answer> {
+        if options.has("leaks") {
+            return measure::leaks(self, options);
+        }
         for key in ["resident", "inputs", "focus", "timeout"] {
-            if options.has(key) && !options.has("leaks") {
+            if options.has(key) {
                 let typed = options::find(key).map(options::Field::typed).unwrap_or_default();
                 return Err(Problem::input(format!("find takes {typed} only with --leaks.")));
             }
         }
         if options.has("runs") && !options.has("resources") {
             return Err(Problem::input("find takes --runs only with --resources."));
+        }
+        if options.has("sizes") {
+            return scale::find(self, options);
+        }
+        if options.has("scenario") {
+            return measure::scenario(self, options);
         }
         if options.has("workload") && options.has("argv") {
             return Err(Problem::input("Give a workload name or a command after --, not both."));
@@ -101,7 +113,7 @@ impl Engine<'_> {
                 "--whole times no function, so it does not go with --quick, --memory or --profile-command.",
             ));
         }
-        if !options.any(WORKLOAD) && !options.has("scenario") {
+        if !options.any(WORKLOAD) {
             // Without a command, run the obvious one. When there is none, or more than one, say what there is.
             let project = project::inspect(&self.vault.root)?;
             if project.workloads.is_empty() && project.benchmark.is_none() && project.suggestion.is_none() {
@@ -115,7 +127,11 @@ impl Engine<'_> {
         }
         let _writer = Writer::take(self.vault.home()?)?;
         let session = self.scan(options)?;
-        self.found(&session)
+        let mut answer = self.found(&session)?;
+        if options.has("resources") {
+            measure::resources(self, options, &mut answer)?;
+        }
+        Ok(answer)
     }
 
     /// What a saved run found, ready to show.
@@ -300,6 +316,9 @@ impl Engine<'_> {
     }
 
     fn check(&self, options: &Options) -> Result<Answer> {
+        if let Some(answer) = measure::check(self, options)? {
+            return Ok(answer);
+        }
         let _writer = Writer::take(self.vault.home()?)?;
         let mut session = self.vault.load(options.text("session"))?;
         let budget = options.whole("budget");

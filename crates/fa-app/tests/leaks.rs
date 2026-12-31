@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used)]
 //! Memory checks in real Node and Python processes. Skipped where they are not installed.
 
-use std::path::{Path, PathBuf};
 
 use fa_app::leaks::{self, Request, Status};
 use fa_app::paths;
@@ -74,24 +73,28 @@ impl Project {
     }
 }
 
-fn request(worker: &Path) -> Request<'_> {
-    Request { focus: None, inputs: None, scenario: None, timeout: None, resident: false, worker }
+fn request<'a>() -> Request<'a> {
+    Request { focus: None, inputs: None, scenario: None, timeout: None, resident: false }
+}
+
+fn screen(report: &leaks::Report) -> String {
+    fa_app::terminal::draw(&leaks::page(report), fa_app::terminal::look(), 100)
 }
 
 fn functions(file: &str, site: &str) {
     let project = Project::new();
     let check = |name: &str| {
         let focus = format!("{file}::{name}");
-        project.check(Request { focus: Some(&focus), inputs: Some("cases.json"), ..request(Path::new("unused")) })
+        project.check(Request { focus: Some(&focus), inputs: Some("cases.json"), ..request() })
     };
     let grows = check("grows").unwrap();
     assert_eq!((grows.status, grows.calls_per_batch), (Status::Growth, 10));
     assert_eq!(grows.sites.first().map(|s| s.file.as_str()), Some(site));
     assert!(grows.passes.iter().all(|p| p.checkpoints.len() == 11));
-    assert!(leaks::render(&grows).contains("Possible memory leak"));
+    assert!(screen(&grows).contains("Possible memory leak"));
     for name in ["steady", "cached"] {
         let report = check(name).unwrap();
-        assert_eq!(report.status, Status::Stable, "{name}: {}", leaks::render(&report));
+        assert_eq!(report.status, Status::Stable, "{name}: {}", screen(&report));
         assert!(report.reason.contains("128 KiB over 10 batches (about 1.3 KiB per call)"));
     }
     let unstable = check("unstable").unwrap_err().to_string();
@@ -122,30 +125,34 @@ fn a_node_server() {
     }
     let project = Project::new();
     project.service("/keep");
-    let report = project.check(request(Path::new("unused"))).unwrap();
+    let report = project.check(request()).unwrap();
     assert_eq!((report.status, report.runtime), (Status::Growth, leaks::Runtime::Node));
     assert_eq!(report.sites.first().map(|s| s.file.as_str()), Some("server.mjs"));
     let json = serde_json::to_string(&report).unwrap();
     assert!(json.contains("\"callsPerBatch\":10") && json.contains("\"trendBytes\"") && json.contains("\"service\""));
 
     project.service("/bad");
-    let error = project.check(request(Path::new("unused"))).unwrap_err().to_string();
+    let error = project.check(request()).unwrap_err().to_string();
     assert_eq!(error, "expected HTTP 200, received 500");
 }
 
-/// The worker that has `--resident`, when it has been built next to these tests.
-fn worker() -> Option<PathBuf> {
-    let target = std::env::current_exe().ok()?.parent()?.parent()?.to_path_buf();
-    let path = target.join(format!("fa-worker{}", std::env::consts::EXE_SUFFIX));
-    path.is_file().then_some(path)
-}
-
+// The counters are read by `fast` itself, so this one runs the program.
 #[test]
 fn process_counters_of_a_server() {
-    let (Some(_), Some(worker)) = (paths::tool("node", paths::PROGRAMS), worker()) else { return };
+    if paths::tool("node", paths::PROGRAMS).is_none() {
+        return;
+    }
     let project = Project::new();
     project.service("/big");
-    let report = project.check(Request { resident: true, ..request(&worker) }).unwrap();
-    assert_eq!((report.status, report.runtime), (Status::Growth, leaks::Runtime::Resident));
-    assert!(report.counter.is_some() && report.sites.is_empty());
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_fast"))
+        .args(["find", "--leaks", "--resident", "--scenario", "fast-service.json", "--json", "--cwd"])
+        .arg(project.root.path())
+        .env("FAST_ANYTHING_HOME", project.store.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    let answer: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(answer["outcome"], "found", "{said}");
+    assert_eq!(answer["leaks"]["runtime"], "resident", "{said}");
+    assert!(answer["leaks"]["counter"].is_string(), "{said}");
 }
