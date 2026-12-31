@@ -165,17 +165,12 @@ Run `fast languages --language rust` for one language or `fast doctor --details`
 
 [Neon](https://neon.com) sponsors Fast Anything through its open source program.
 
-<details>
-<summary>Star history</summary>
-
 <a href="https://www.star-history.com/#EL4CTEO/fast-anything&amp;Date">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=EL4CTEO/fast-anything&amp;type=Date&amp;theme=dark">
     <img alt="GitHub star history for Fast Anything" src="https://api.star-history.com/svg?repos=EL4CTEO/fast-anything&amp;type=Date" width="100%">
   </picture>
 </a>
-
-</details>
 
 ## License
 
