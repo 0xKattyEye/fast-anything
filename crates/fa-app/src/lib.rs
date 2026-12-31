@@ -1,14 +1,18 @@
 //! Fast Anything: finds slow code, explains it with evidence, and measures whether an edit helped.
 
 pub mod cause;
+pub mod built;
 pub mod dependencies;
+pub mod emitted;
 pub mod findings;
 pub mod git;
+pub mod ignored;
 pub mod kinds;
 pub mod languages;
 pub mod lock;
 pub mod paths;
 pub mod private;
+pub mod project;
 pub mod scan;
 pub mod session;
 pub mod sha256;
