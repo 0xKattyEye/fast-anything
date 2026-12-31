@@ -1,0 +1,65 @@
+name: Stage verified Fast Anything 4.5.0
+
+on:
+  push:
+    branches: [release/stage-4.5.0]
+    paths: [.github/workflows/stage-4.5.0.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  npm:
+    if: github.repository == 'EL4CTEO/fast-anything' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      VERIFIED_COMMIT: 2a7406e9eae346230cd496a39cfb52cd2d6fbaa0
+      VERIFIED_RUN: "52973555965"
+    steps:
+      - name: Require the successful release matrix and public tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run view "$VERIFIED_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,status,conclusion,jobs > "$RUNNER_TEMP/verified-run.json"
+          jq -e --arg sha "$VERIFIED_COMMIT" '
+            .headSha == $sha and .status == "completed" and .conclusion == "success"
+            and ([.jobs[] | select(.conclusion == "success")] | length == 16)
+          ' "$RUNNER_TEMP/verified-run.json"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v4.5.0" --jq .object.sha)" = "$VERIFIED_COMMIT"
+          gh release view v4.5.0 --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' | grep -Fx false
+          gh run view 52992402257 --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs > "$RUNNER_TEMP/tag-run.json"
+          jq -e '
+            .status == "completed" and (.conclusion == "cancelled" or .conclusion == "failure")
+            and all(.jobs[] | select(.name == "npm");
+              .conclusion == "skipped" or
+              (.conclusion == "cancelled" and all(.steps[]? | select(.name == "Stage all seven packages for npm approval"); .startedAt == null)))
+          ' "$RUNNER_TEMP/tag-run.json"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.VERIFIED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.VERIFIED_RUN }}
+          pattern: bin-*
+          path: release-bin
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build:ts
+      - name: Stage all seven packages for npm approval
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN"
+          node scripts/publish.mjs 4.5.0 release-bin --stage
