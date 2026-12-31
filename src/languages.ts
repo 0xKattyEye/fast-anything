@@ -1,14 +1,11 @@
-import { automatic } from './calls/registry.js';
 import { costly } from './hot-lines.js';
-import { schemas } from './lazy.js';
-import { createRequire } from 'node:module';
-import { basename, extname, relative, isAbsolute, join, posix } from 'node:path';
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { z } from 'zod';
+import { extname, relative, isAbsolute, posix } from 'node:path';
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { git, safe } from './workspace.js';
 import { executableLookup } from './toolchains.js';
 import type { Hot, Scan } from './model.js';
 
-const load = createRequire(import.meta.url);
 const extensions: Record<string, string> = {
   python: 'py pyw',
   javascript: 'js mjs cjs jsx',
@@ -117,52 +114,40 @@ const executables: Record<string, string> = {
   clojure: 'clj',
   cobol: 'cobc',
 };
-export function manualTarget(lang: string) {
-  return {
-    language: lang,
-    tool: executables[lang] ?? lang,
-    extension: extensions[lang]!.split(' ')[0]!,
-    manual: true,
-    reason:
-      'Explicit target. Provide an idiomatic integration and a reproducible build or syntax check. Measure runtime startup and transfer costs.',
-  };
-}
 const registry = new Map(
   Object.entries(extensions).flatMap(([lang, list]) => list.split(' ').map((ext) => [ext, lang] as const)),
 );
-const integratedReplay = ['python', 'javascript', 'typescript'];
-export const coverage = {
-  replay: integratedReplay,
-  callProbes: automatic,
-  callDriver: 'Use --calls with a trusted fast-replay.json for other languages and unsupported signatures.',
-  commandReplay:
-    'Use --inputs cases.json --focus FILE -- COMMAND to replay stdin and compare stdout for any executable.',
-  // Direct function timing. The worker handles some runtimes itself, others
-  // through the bundled fa-profiler. Replay is an independent capability.
-  profile: [
-    ...integratedReplay,
-    'ruby',
-    'java',
-    'kotlin',
-    'go',
-    'php',
-    'c',
-    'cpp',
-    'cuda',
-    'swift',
-    'csharp',
-    'r',
-    'powershell',
-    'rust',
-    'blood',
-    'dart',
-    'lua',
-    'scala',
-    'shell',
-  ],
-  components: ['vue', 'svelte'],
-  workload: 'Any executable workload with deterministic results',
-  sources: Object.keys(extensions),
+export type Level = 'complete' | 'functions' | 'command';
+// How much `find` can say. "complete": the function, the line, the cause and what it waits for. A language
+// is listed here only when it passes the same test as the others, a slow computation and a wait.
+const complete = ['python', 'javascript', 'typescript'];
+const functions = [
+  'ruby',
+  'java',
+  'kotlin',
+  'go',
+  'php',
+  'c',
+  'cpp',
+  'cuda',
+  'swift',
+  'csharp',
+  'r',
+  'powershell',
+  'rust',
+  'blood',
+  'dart',
+  'lua',
+  'scala',
+  'shell',
+];
+export const levels = { complete, functions };
+export const levelOf = (name: string): Level =>
+  complete.includes(name) ? 'complete' : functions.includes(name) ? 'functions' : 'command';
+export const levelText: Record<Level, string> = {
+  complete: 'function, line, cause and waits',
+  functions: 'the time of each function',
+  command: 'the time and resources of the whole command',
 };
 export function language(file: string) {
   const ext = extname(file).toLowerCase().slice(1);
@@ -193,39 +178,18 @@ const alternatives: Record<string, string[]> = {
   verilog: ['verilator'],
 };
 const hints: Record<string, string> = {
-  cuda: 'Time host functions with nvcc and a compatible GPU. Kernel execution is part of the workload. Kernel time is not reported separately.',
-  csharp:
-    'Use dotnet run with an SDK project. The profiling helper needs Roslyn and TraceEvent from NuGet on first use.',
-  java: 'Use a JDK with Flight Recorder and jfr for function timing.',
-  kotlin:
-    'Profile Kotlin/JVM with a Gradle application and a JDK with Flight Recorder. Android runtime profiling is unavailable.',
-  scala: 'Use a JDK with jfr and Scala sources. Run Scala directly or launch compiled classes with java.',
-  lua: 'Run a Lua 5.3+ script directly. Luau uses a different runtime.',
-  dart: 'Run a Dart VM script and let main return so the profiler can collect samples.',
-  swift: 'Use a SwiftPM executable product or a supported Xcode scheme for function profiling.',
-  objectivec:
-    'Free C or C++ functions in .m or .mm files. Exercise Objective-C messages in the complete workload.',
-  shell:
-    'Use Bash 5+ for function timing. Supported shell functions compare exit status and stdout for string arguments.',
-  powershell: 'Use a plain function with explicit parameters and a deterministic PowerShell script.',
-  gdscript: 'Run a Godot 4 headless script. Use disposable project data.',
-  zig: 'Use a conventional main function in the selected Zig file.',
-  blood:
-    'Use a Blood package with Clang 16+ for function timing. A standalone .blood file runs as a whole.',
-  sql: 'Bind query inputs to a database fixture with fast-replay.json. See examples/v4-driver.',
-  wasm: 'Build the module and call its exports from a driver. See examples/v4-wasm.',
-  css: 'Exercise a deterministic page at fixed viewport sizes. Compare computed layout in a local driver.',
-  batch:
-    'Use cmd.exe with fixed arguments. Pass varying data via stdin to a batch command that reads it literally.',
-  solidity: 'Use a deterministic local development chain and compare simulated calls and state.',
-  assembly: 'Assemble and link in checks.build. Drive the resulting executable or a test harness.',
-  jvm: 'Assemble the class in checks.build. Run a fixed JVM entry point with input cases.',
-  cobol: 'Compile the program in checks.build. Compare reports, files and stdin cases on a fixture.',
-  elm: 'Build the module and compare port messages through a deterministic host.',
-  vhdl: 'Run a simulator testbench and compare its output for each vector.',
-  verilog:
-    'Use .sv for SystemVerilog. Use a simulator testbench to compare output vectors. The .v suffix selects V.',
-  mojo: 'Build a CLI or a local test entry point, then supply stdin cases or an explicit driver.',
+  cuda: 'Times the host functions, with nvcc and a compatible GPU. Work on the GPU is part of the command.',
+  csharp: 'Use dotnet run with an SDK project. The first run fetches Roslyn and TraceEvent from NuGet.',
+  java: 'Needs a JDK with Flight Recorder (jfr).',
+  kotlin: 'Needs a Gradle application and a JDK with Flight Recorder (jfr). Android is not covered.',
+  scala: 'Needs a JDK with jfr. Run Scala directly or start compiled classes with java.',
+  lua: 'Run a Lua 5.3 or later script directly. Luau is another runtime.',
+  dart: 'Run a script on the Dart VM and let main return.',
+  swift: 'Use a SwiftPM program or a supported Xcode scheme.',
+  shell: 'Needs Bash 5 or later.',
+  blood: 'Use a Blood package with Clang 16 or later. A single .blood file runs as a whole.',
+  vue: 'Times the JavaScript generated from the components.',
+  svelte: 'Times the JavaScript generated from the components.',
 };
 // How a language is written for a person, where that is not its ID with a capital letter.
 const written: Record<string, string> = {
@@ -262,42 +226,6 @@ const aliases: Record<string, string> = {
   webassembly: 'wasm',
 };
 
-// Commands are relative to the installed package or source checkout. Keep
-// the example selection independent of what happens to be on this PATH.
-const samples: Record<string, [string, string?]> = {
-  javascript: ['v4-dispatch'],
-  typescript: ['ts-invoices'],
-  python: ['python'],
-  c: ['c', '--focus main.c::mix -- clang -O2 main.c'],
-  cpp: ['cpp', '--focus main.cpp::unique_count -- clang++ -O2 main.cpp'],
-  cuda: ['cuda', '--focus app.cu::count_multiples -- nvcc -O2 app.cu'],
-  batch: ['v4-batch', '--inputs cases.json --focus region.cmd -- cmd.exe /d /q /c .\\region.cmd'],
-  assembly: ['v4-assembly'],
-  cobol: ['v4-cobol', '--focus invoice.cob::price-order -- node check.mjs'],
-  blood: ['blood', '-- blood run'],
-  shell: ['shell', '-- bash app.sh'],
-  sql: ['v4-driver'],
-  wasm: ['v4-wasm'],
-  css: ['v4-css'],
-  solidity: ['v4-solidity'],
-  jvm: ['v4-jvm'],
-  elm: ['v4-elm'],
-  vhdl: ['v4-hdl', '--focus adder.vhd::add_bytes -- node check.mjs vhd'],
-  verilog: ['v4-hdl', '--focus adder.sv::add_bytes -- node check.mjs sv'],
-  mojo: ['v4-mojo', '--inputs cases.json --focus length.mojo -- ./length'],
-};
-function exampleCommand(name: string) {
-  const sample =
-    samples[name] ??
-    (['go', 'rust', 'java', 'php', 'ruby', 'csharp', 'r', 'powershell', 'swift', 'kotlin'].includes(name)
-      ? [name]
-      : undefined);
-  if (!sample) return;
-  const [folder, tail] = sample;
-  return ['fast scan --cwd examples/' + folder, !tail?.startsWith('--inputs') ? '--calls' : undefined, tail]
-    .filter(Boolean)
-    .join(' ');
-}
 export function languageInfo(filter?: string, installed?: Record<string, string | null>) {
   const search = filter?.trim().toLowerCase();
   const key =
@@ -310,31 +238,17 @@ export function languageInfo(filter?: string, installed?: Record<string, string 
   if (filter !== undefined && !key)
     throw new Error('Unknown language or extension. Run languages to list source families.');
   const available = executableLookup(installed);
-  return (key ? [key] : coverage.sources).map((name) => {
-    const integrated = coverage.replay.includes(name);
-    const component = coverage.components.includes(name);
-    const probe = coverage.callProbes.includes(name);
+  return (key ? [key] : Object.keys(extensions)).map((name) => {
     const tools = [executables[name] ?? name, ...(alternatives[name] ?? [])];
     return {
       language: name,
+      name: languageName(name),
+      level: levelOf(name),
       extensions: extensions[name]!.split(' '),
       tools,
       onPath: tools.filter(available),
-      profile: coverage.profile.includes(name) ? 'builtin' : component ? 'node' : 'custom',
-      replay: integrated ? 'integrated' : probe ? 'automatic' : 'driver',
-      stdin: true,
-      workload: true,
-      example: exampleCommand(name),
-      note:
-        hints[name] ??
-        (component
-          ? `Node profiles generated JavaScript. For component calls, use --calls --focus Component.${name}::name with a Node server-side render.`
-          : integrated
-            ? 'Integrated replay includes observed writes for supported functions.'
-            : probe
-              ? 'Select a supported function reached by the original workload.'
-              : 'Provide a trusted driver or a repeatable executable.'),
-    } as const;
+      ...(hints[name] ? { note: hints[name] } : {}),
+    };
   });
 }
 export function protectedSource(file: string) {
@@ -384,51 +298,10 @@ export function measuredBy(base: string, file: string) {
     return !!name && loads.some((line) => new RegExp('(?<![\\w-])' + word + '(?![\\w-])').test(line));
   });
 }
-export function sourceFocus(base: string, wanted: string): Hot {
-  // A Rust method is named Type::method, so only the first separator ends the file.
-  const [file, ...rest] = wanted.replaceAll('\\', '/').split('::');
-  const name = rest.join('::');
-  if (!file || !sourcePaths(base).includes(file))
-    throw new Error('Select one unprotected source file in this snapshot');
-  const path = safe(base, file);
-  if (!statSync(path).isFile() || statSync(path).size > 2000000 || readFileSync(path).includes(0))
-    throw new Error('Select a text source file under 2 MB');
-  return {
-    symbol: { file, name: name || '[workload]', line: 1 },
-    pure: false,
-    known: true,
-    share: 0,
-    total: 0,
-    self: 0,
-    distinct: null,
-    calls: null,
-  };
-}
 // These set a project up, describe it or hold its data. The program does not spend its time in them.
 const setupFile =
   /(?:^|\/)(?:package\.(?:blood|swift)|build\.(?:rs|zig|sbt|mill)|(?:build|settings)\.gradle(?:\.kts)?|setup\.py|conftest\.py|mix\.exs|(?:rake|gulp|grunt)file(?:\.\w+)?|[^/]+\.config\.[cm]?[jt]s|[^/]+\.d\.[cm]?ts|[^/]+\.(?:json|csv|tsv|xml|ya?ml|toml|txt|md))$/i;
-const entryFile = /^(?:main|app|program|lib|index|run|bench|benchmark|__init__|__main__|mod)\./i;
-// Files that only the project's own build and test commands start.
-function checkFiles(base: string) {
-  const path = join(base, 'fast.toml');
-  if (!existsSync(path)) return new Set<string>();
-  try {
-    const { checks = {} } = (load('smol-toml') as typeof import('smol-toml')).parse(
-      readFileSync(path, 'utf8'),
-    ) as { checks?: Record<string, unknown> };
-    const words = Object.values(checks)
-      .flat()
-      // Each named extra check holds its own command. Keep argv entries with spaces intact.
-      .flatMap((value) => (value && typeof value === 'object' && 'run' in value ? value.run : value))
-      .flatMap((value) => (typeof value === 'string' ? [value, ...value.split(/\s+/)] : []));
-    return new Set(words.map((word) => word.replaceAll('\\', '/').replace(/^\.\//, '')));
-  } catch {
-    // The worker reads the same file and reports what is wrong with it.
-    return new Set<string>();
-  }
-}
-// The same filename exclusions apply when ranking whole-command edit leads
-// and when checking an actual patch. Only projectFiles validates the checkout.
+/** Whether a file holds the program itself: not its benchmarks, checks, set-up or data. */
 export function applicationSource(commands: (string[] | undefined)[], locked = new Set<string>()) {
   const key = (word: string) => {
     const path = posix.normalize(word.replaceAll('\\', '/'));
@@ -441,68 +314,6 @@ export function applicationSource(commands: (string[] | undefined)[], locked = n
     !setupFile.test(file) &&
     registry.has(extname(file).slice(1).toLowerCase()) &&
     !/(^|[\/._-])(?:bench(?:mark)?s?|perf|workload|fixtures?|checks?)(?:[\/._-]|$)/i.test(file);
-}
-// Keep the project spelling used by the snapshot and the draft. Parent
-// components must still be rejected by the source allowlist.
-export function sourceSpelling(value: string) {
-  return value.replaceAll('\\', '/').replace(/^(\.\/)+/, '');
-}
-
-// A whole-command trial may span several files only when each source
-// was named explicitly. Resolve the entire list from one private index.
-export function projectFiles(
-  base: string,
-  wanted: string[],
-  commands: (string[] | undefined)[],
-  single = false,
-) {
-  if (wanted.length < (single ? 1 : 2) || wanted.length > 8)
-    throw new Error('Choose two to eight application files for a whole-command trial.');
-  const paths = new Set(sourcePaths(base));
-  const allowed = applicationSource(commands, checkFiles(base));
-  const unique = new Set<string>();
-  const files = wanted.map((value) => {
-    const file = sourceSpelling(value);
-    if (!paths.has(file) || !allowed(file))
-      throw new Error(
-        'Choose application source files outside workloads, tests and checks (' + value + ').',
-      );
-    const key = process.platform === 'win32' ? file.toLowerCase() : file;
-    if (unique.has(key)) throw new Error('Each source file may be selected only once (' + file + ').');
-    unique.add(key);
-    const path = safe(base, file);
-    const info = statSync(path);
-    if (!info.isFile() || info.size > 2_000_000 || readFileSync(path).includes(0))
-      throw new Error('Select text source files under 2 MB.');
-    return file;
-  });
-  if (new Set(files.map(language)).size !== 1)
-    throw new Error('Choose files in the same project language.');
-  return files;
-}
-/**
- * The files to offer when no function was timed. Code that the program imports comes before the file that
- * starts it, and among equals the file with more loops comes first. Nothing here was measured.
- */
-function candidateFiles(base: string, sources: string[], started: Set<string>) {
-  const checks = checkFiles(base);
-  const code = sources.filter((file) => !setupFile.test(file) && !checks.has(file));
-  let budget = 4_000_000;
-  const loops = (file: string) => {
-    const path = join(base, file);
-    const size = statSync(path, { throwIfNoEntry: false })?.size ?? Infinity;
-    if (size > Math.min(budget, 500_000)) return 0;
-    budget -= size;
-    return readFileSync(path, 'utf8').match(/\b(?:for|foreach|while|loop)\b/gi)?.length ?? 0;
-  };
-  return (code.length ? code : sources)
-    .map((file) => ({
-      file,
-      entry: Number(started.has(file) || entryFile.test(basename(file))),
-      loops: loops(file),
-    }))
-    .sort((a, b) => a.entry - b.entry || b.loops - a.loops || a.file.localeCompare(b.file))
-    .map((row) => row.file);
 }
 // A command or a profile can name the executable itself. Inspect only a bounded prefix
 // of possible targets, including extensionless scripts, rather than opening the entire tree.
@@ -522,9 +333,36 @@ function looksLikeSource(base: string, file: string) {
     return false;
   }
 }
-export function integrate(scan: Scan, base: string, scenario?: string, focus?: string) {
+/** The rows of a function profile, the worker's or the person's own. */
+const profile = z
+  .array(
+    z.object({
+      name: z.string().min(1).max(1000),
+      file: z.string().min(1),
+      line: z.number().int().nonnegative().default(1),
+      calls: z.number().int().nonnegative().nullable().default(null),
+      self: z.number().nonnegative(),
+      total: z.number().nonnegative().optional(),
+      share: z.number().min(0).optional(),
+      portable: z.boolean().default(false),
+      // Little time of its own and much spread below it: listed for that.
+      spans: z.boolean().optional(),
+      lines: z
+        .array(z.tuple([z.number().int().nonnegative(), z.number().min(0)]))
+        .max(40)
+        .nullish(),
+      // From the code map, for the languages it reads: slow patterns in the function's body.
+      smells: z
+        .array(
+          z.object({ kind: z.string().max(64), line: z.number().int().nonnegative(), detail: z.string() }),
+        )
+        .max(8)
+        .optional(),
+    }),
+  )
+  .max(5000);
+export function integrate(scan: Scan, base: string, scenario?: string) {
   if (scan.level === 'replay') return;
-  // The worker adds this to every such scan. The plan and each trial say what they compare, where it matters.
   scan.notes = scan.notes
     .filter((note) => !note.startsWith('Whole-workload verification compares'))
     .map((note) => note.replace(/^Using whole-workload evidence\. /, 'No function was timed: '));
@@ -554,7 +392,7 @@ export function integrate(scan: Scan, base: string, scenario?: string, focus?: s
   const patterns = new Map<Hot['symbol'], { kind: string; line: number; detail: string }[]>();
   // Only measured profiles need to match rows against the tracked files.
   let tracked: Set<string> | undefined;
-  for (const h of schemas().profile.parse(scan.functions ?? [])) {
+  for (const h of profile.parse(scan.functions ?? [])) {
     if (!h.file || !h.name) continue;
     const file = (isAbsolute(h.file) ? relative(base, h.file) : h.file)
       .replaceAll('\\', '/')
@@ -623,46 +461,8 @@ export function integrate(scan: Scan, base: string, scenario?: string, focus?: s
         };
       });
   } else {
+    // Nothing was timed below the command, so no file is named: that would be a guess.
     scan.level = 'workload';
-    // An unprofiled binary may have come from an entirely different revision.
-    // Do not attribute its time to files we happened to find in this checkout.
-    if (scan.prebuilt) {
-      scan.hot = [];
-      return;
-    }
-    // When the source tree exceeds the suggestion window, counting loops in
-    // the first few MB can nominate an unrelated benchmark or tool. A named
-    // file is still usable, as are measured functions handled above.
-    const limit = 40;
-    const target = focus
-      ?.split('::')[0]
-      ?.replaceAll('\\', '/')
-      .replace(/^(?:\.\/)+/, '');
-    let selected = target && sources.includes(target) ? [target] : undefined;
-    if (!focus && !scenario && args.length && scan.languages.includes('rust')) {
-      const { cargoFocus } = load('./ts/cargo-focus.js') as typeof import('./ts/cargo-focus.js');
-      selected = cargoFocus(base, args, paths, scan.cargoTarget)?.filter(
-        (file) => sources.includes(file) && !setupFile.test(file) && !checkFiles(base).has(file),
-      );
-      if (selected?.length) scan.notes.push('Cargo identifies the entry point. No function was timed.');
-    }
-    if (selected?.length === 0 || (!selected && !scenario && sources.length > limit)) {
-      scan.hot = [];
-      scan.notes.push(
-        'No function was timed. Choose --focus path/to/source or supply a function profile before editing this project.',
-      );
-      return;
-    }
-    const offered = selected ? selected.filter(text) : candidateFiles(base, sources.filter(text), hints);
-    scan.hot = offered.slice(0, limit).map((file) => ({
-      symbol: { file, name: '[workload]', line: 1 },
-      known: true,
-      share: 0,
-      self: 0,
-      total: 0,
-      calls: null,
-      distinct: null,
-      pure: false,
-    }));
+    scan.hot = [];
   }
 }

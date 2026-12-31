@@ -118,7 +118,7 @@ function fromIssue(scan: Scan, issue: Issue): Draft {
       : {}),
     evidence: issue.evidence.map((row) => row.label + ': ' + row.value),
     try: attempt,
-    keep: issue.risk || keep,
+    keep,
   };
 }
 function fromFunction(scan: Scan, h: Hot): Draft {

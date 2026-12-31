@@ -4,7 +4,7 @@ import { snapshot } from './checkout.js';
 import { useBuilt } from './ts/built.js';
 import { execution, workloadCommand } from './ts/project.js';
 import { worker } from './system.js';
-import { unsupported } from './problems.js';
+import { notFor } from './problems.js';
 import {
   describeRuns,
   planRounds,
@@ -75,7 +75,7 @@ export async function measureNoise(
     'budget',
     'session',
   ]);
-  for (const key of Object.keys(input)) if (!valid.has(key)) throw new Error(unsupported('noise', key));
+  for (const key of Object.keys(input)) if (!valid.has(key)) throw new Error(notFor('check --noise', key));
   let o = input;
   if (input.session) {
     if (input.argv?.length || input.workload || input.script || input.workspace || input.noInfer)

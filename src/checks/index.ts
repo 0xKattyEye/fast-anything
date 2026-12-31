@@ -1,7 +1,6 @@
-import type { Options, Timing, View } from '../model.js';
+import type { Options, View } from '../model.js';
 import type { Vault } from '../workspace.js';
-import { quantity } from '../measurements.js';
-import { limitText, resourceLimits, trialLimits, type LimitReport } from '../limits.js';
+import { limitText, resourceLimits, type LimitReport } from '../limits.js';
 import { problem } from '../problems.js';
 import { readPlan, type CheckKind, type Step } from './plan.js';
 import { analyze, BATCHES, thresholdBytes } from '../leaks/analysis.js';
@@ -16,7 +15,6 @@ type Result = {
   config?: Options;
   testCounts?: import('../model.js').Result['testCounts'];
   limits?: LimitReport;
-  size?: { actual: number; limit: number };
   leaks?: Pick<
     NonNullable<View['leaks']>,
     'status' | 'runtime' | 'mode' | 'growthBytes' | 'thresholdBytes' | 'callsPerBatch' | 'bytesPerCall'
@@ -34,11 +32,9 @@ export type CheckReport = {
   status: Status;
   exitCode: 0 | 1 | 3;
   summary: string;
-  runsCode: boolean;
   results: Result[];
 };
-type CheckView = View & { pairedTiming?: Timing };
-type Run = (kind: CheckKind, input: Options, label: string) => Promise<CheckView>;
+type Run = (kind: CheckKind, input: Options, label: string) => Promise<View>;
 
 function completeSeries(series: number[] | undefined, runs?: number) {
   return (
@@ -148,59 +144,8 @@ function completeGuard(report: NonNullable<View['regression']>, item: Extract<St
   );
 }
 
-function sizeSummary(artifact: string, actual: number, limit: number) {
-  const amount = quantity(actual, 'bytes'),
-    budget = quantity(limit, 'bytes');
-  // Rounding can make two sides look identical at the boundary.
-  const raw = actual !== limit && amount === budget;
-  const bytes = (value: number) => value.toLocaleString('en-US') + (value === 1 ? ' byte' : ' bytes');
-  const comparison = raw ? bytes(actual) + ' of ' + bytes(limit) : amount + ' of ' + budget;
-  return artifact + ' · ' + comparison + (actual > limit ? ' · ' + bytes(actual - limit) + ' over' : '');
-}
-
-function evidence(item: Step, v: CheckView): Result {
+function evidence(item: Step, v: View): Result {
   const { id, kind } = item;
-  // A pinned optimization has a known baseline. Measure the resource limits
-  // on the candidate samples from a single output-checked paired comparison.
-  if (item.kind === 'resources' && v.regression) {
-    const report = v.regression;
-    const testCounts = report.comparisons[0]?.testCounts;
-    if (report.status === 'mismatch')
-      return {
-        id,
-        kind,
-        status: 'fail',
-        ...(testCounts ? { testCounts } : {}),
-        summary: report.summary,
-      };
-    const t = v.pairedTiming;
-    const runs = t?.samples.trial.length;
-    if (
-      t &&
-      completeSeries(t.samples.trial, item.runs) &&
-      completeSeries(t.samples.base, runs) &&
-      completeSeries(t.samples.control, runs) &&
-      !report.comparisons[0]?.issue
-    ) {
-      const limits = trialLimits(item, t);
-      if (limits)
-        return {
-          id,
-          kind,
-          limits,
-          ...(testCounts ? { testCounts } : {}),
-          status: limits.status === 'exceeded' ? 'fail' : limits.status,
-          summary: limits.checks.map(limitText).join('\n'),
-        };
-    }
-    return {
-      id,
-      kind,
-      status: 'inconclusive',
-      ...(testCounts ? { testCounts } : {}),
-      summary: 'Could not compare this workload to the original snapshot. ' + report.summary,
-    };
-  }
   if (
     item.kind === 'resources' &&
     v.resources?.outputChecked === true &&
@@ -219,18 +164,6 @@ function evidence(item: Step, v: CheckView): Result {
         status: limits.status === 'exceeded' ? 'fail' : limits.status,
         limits,
         summary: limits.checks.map(limitText).join('\n'),
-      };
-  }
-  if (item.kind === 'size' && v.size?.goal === 'audit') {
-    const actual = v.size.bytes,
-      limit = item.maxBytes;
-    if (Number.isSafeInteger(actual) && actual >= 0)
-      return {
-        id,
-        kind,
-        status: actual <= limit ? 'pass' : 'fail',
-        size: { actual, limit },
-        summary: sizeSummary(item.artifact, actual, limit),
       };
   }
   if (kind === 'leaks' && v.leaks && completeLeak(v.leaks)) {
@@ -266,11 +199,7 @@ function reportText(report: CheckReport) {
     ...r.summary.split('\n').map((s) => '  ' + s),
   ]);
   if (report.status === 'preview')
-    lines.push(
-      report.runsCode
-        ? 'Review the commands, referenced files and project scripts before running them.'
-        : 'Only build sizes will be read. No project commands are needed.',
-    );
+    lines.push('Review the commands, referenced files and project scripts before running them.');
   return lines.join('\n');
 }
 
@@ -303,8 +232,7 @@ export async function runChecks(
   run: Run,
 ): Promise<View> {
   const { path, planHash, only, dryRun, selected } = readPlan(vault.root, input);
-  const runsCode = selected.some((item) => item.kind !== 'size');
-  const execute = async () => {
+  const execute = async (): Promise<View> => {
     const results: Result[] = [];
     for (const [index, item] of selected.entries()) {
       signal?.throwIfAborted();
@@ -323,8 +251,21 @@ export async function runChecks(
         results.push({ id, kind, status: 'error', summary: error.slice(0, 480), error: { code, hint } });
       }
     }
-    const check: CheckReport = { path, planHash, only, runsCode, results, ...summarize(results) };
-    return { action: 'check', check, message: reportText(check) };
+    const check: CheckReport = { path, planHash, only, results, ...summarize(results) };
+    const outcome = {
+      preview: 'ready',
+      pass: 'passed',
+      fail: 'failed',
+      inconclusive: 'unclear',
+      error: 'failed',
+    } as const;
+    return {
+      action: 'check',
+      plan: check,
+      outcome: outcome[check.status],
+      summary: check.summary,
+      message: reportText(check),
+    };
   };
-  return !dryRun && runsCode ? vault.locked(execute) : execute();
+  return !dryRun ? vault.locked(execute) : execute();
 }

@@ -8,7 +8,6 @@ export function driverLine(scan: Scan, argv = scan.profileArgv) {
   const top = scan.account?.find((row) => row.kind === 'top-level')?.share ?? 0;
   if (
     scan.level !== 'replay' ||
-    scan.callReplay ||
     scan.prebuilt ||
     scan.stdoutChecks?.profile !== true ||
     Object.values(scan.stdoutChecks).includes(false) ||
@@ -54,6 +53,6 @@ export function driverLine(scan: Scan, argv = scan.profileArgv) {
     line +
     ' accounts for ' +
     (share * 100).toFixed(1) +
-    '% of profiled time including calls. It is outside the whole-command edit scope.'
+    '% of profiled time including calls. It is the benchmark itself, not the code it measures.'
   );
 }

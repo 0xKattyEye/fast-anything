@@ -32,6 +32,7 @@ function stringOption(flag: string, value: string) {
   return value.startsWith('-') ? [flag + '=' + value] : [flag, value];
 }
 
+const tools = new Set<Command>(['find', 'explain', 'compare', 'check']);
 // Build CLI and MCP continuations from the same typed arguments. Clients never
 // need to split shell commands or interpret localized terminal prose.
 export function action(command: Command, title: string, input: Options = {}): Action {
@@ -39,15 +40,11 @@ export function action(command: Command, title: string, input: Options = {}): Ac
   const argv = ['fast', command];
   const flag = (key: string) => '--' + key.replace(/[A-Z]/g, (s) => '-' + s.toLowerCase());
   for (const [key, value] of Object.entries(args)) {
-    if (key === 'mode') argv.push('--' + value);
-    else if (key === 'gain') argv.push('--gain', percentArgument(Number(value)));
+    if (key === 'gain') argv.push('--gain', percentArgument(Number(value)));
     else if (key === 'noiseRounds') argv.push('--rounds', String(value));
     else if (key === 'slowdown') argv.push('--max-slowdown', percentArgument(Number(value)));
     else if (key === 'growth') argv.push('--max-growth', percentArgument(Number(value)));
-    else if (key === 'also' && Array.isArray(value))
-      for (const id of value) argv.push(...stringOption('--also', String(id)));
     else if (key === 'sizes' && Array.isArray(value)) argv.push('--sizes', value.join(','));
-    else if (key === 'objectives' && Array.isArray(value)) argv.push('--objectives', value.join(','));
     else if (key === 'argv') continue;
     else if (typeof value === 'boolean') {
       if (value) argv.push(flag(key));
@@ -56,33 +53,18 @@ export function action(command: Command, title: string, input: Options = {}): Ac
   }
   if (args.argv) argv.push('--', ...args.argv);
   const effect =
-    command === 'check'
-      ? args.dryRun
-        ? 'read'
-        : 'run'
-      : command === 'optimize' && (args.goal === 'size' || args.goal === 'cost')
-        ? 'stage'
-        : command === 'apply' || command === 'undo'
-          ? command
-          : [
-                'scan',
-                'scale',
-                'go',
-                'optimize',
-                'guard',
-                'investigate',
-                'service',
-                'resources',
-                'noise',
-                'leaks',
-                'verify',
-                'doctor',
-              ].includes(command)
-            ? 'run'
-            : ['prepare', 'init', 'report', 'studio'].includes(command)
-              ? 'stage'
-              : 'read';
-  return { command, title, effect, tool: 'fast_' + command, args, argv };
+    command === 'find' || command === 'doctor'
+      ? 'run'
+      : command === 'check'
+        ? args.dryRun
+          ? 'read'
+          : 'run'
+        : command === 'compare' && (args.base || args.head || args.findCommit)
+          ? 'run'
+          : command === 'init' || command === 'report'
+            ? 'write'
+            : 'read';
+  return { command, title, effect, ...(tools.has(command) ? { tool: 'fast_' + command } : {}), args, argv };
 }
 
 export function printArg(value: string) {
@@ -104,8 +86,8 @@ export const commandText = (item: Action) => {
 // If a user starts from a different directory, keep that directory in every
 // suggestion. Machine actions pin the CLI path even when another version is on PATH.
 // `latest` is the project's newest session. A command that only reads or prepares uses it by itself, so its ID is
-// left out for people: the line gets short enough to read. What runs, applies or undoes always names its session.
-export function forProject(view: View, root: string, machine = false, legacy = false, latest?: string) {
+// left out for people: the line gets short enough to read. What runs always names its session.
+export function forProject(view: View, root: string, machine = false, latest?: string) {
   if (!view.actions?.length) return view;
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
   const local = (path: string) => {
@@ -120,21 +102,14 @@ export function forProject(view: View, root: string, machine = false, legacy = f
       ? ['fast']
       : ['node', local(cli)];
   const directory = machine
-    ? ['--cwd', root, '--json', ...(legacy ? ['--legacy-tools'] : [])]
+    ? ['--cwd', root, '--json']
     : local(root) === '.'
       ? []
       : stringOption('--cwd', local(root));
   const given = ({ effect, args, argv }: Action) => {
     const rest = argv.slice(2);
     const at = rest.indexOf('--session');
-    if (
-      machine ||
-      args.lines !== undefined ||
-      !latest ||
-      args.session !== latest ||
-      !['read', 'stage'].includes(effect) ||
-      at < 0
-    )
+    if (machine || !latest || args.session !== latest || !['read', 'write'].includes(effect) || at < 0)
       return rest;
     return rest.toSpliced(at, 2);
   };
@@ -142,5 +117,5 @@ export function forProject(view: View, root: string, machine = false, legacy = f
     ...a,
     argv: [...start, a.command, ...directory, ...given(a)],
   }));
-  return { ...view, actions, next: commandText(actions[0]!) };
+  return { ...view, actions };
 }

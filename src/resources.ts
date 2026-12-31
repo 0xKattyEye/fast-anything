@@ -22,7 +22,7 @@ export async function measureResources(v: Vault, o: Options, progress: Progress,
     'runs',
     'workload',
   ]);
-  for (const key of Object.keys(o)) if (!valid.has(key)) throw new Error(notFor('resources', key));
+  for (const key of Object.keys(o)) if (!valid.has(key)) throw new Error(notFor('find --resources', key));
   if (o.workload && o.argv?.length) throw new Error('Choose a configured workload or a command after --.');
   const selected = execution(v.root, o);
   progress('Snapshotting project');

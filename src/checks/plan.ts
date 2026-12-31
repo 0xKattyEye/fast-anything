@@ -1,20 +1,16 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { win32 } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import type { ReviewPlan } from '../model.js';
 import { z } from 'zod';
-import { capFields, checkFields, options, runtimeGoal, type Options } from '../model.js';
+import { capFields, planFields, options, runtimeGoal, type Options } from '../model.js';
 import { caps } from '../limits.js';
 import { resourceGoal } from '../regression/resources.js';
 import { validateRevision } from '../regression/git.js';
 import { leakTarget } from '../leaks/job.js';
-import { projectPath } from '../size/inventory.js';
 import { hash, errorText } from '../system.js';
 import { safe } from '../workspace.js';
-import { execution } from '../ts/project.js';
 
 const s = options.shape;
-const id = checkFields.only.unwrap();
+const id = planFields.only.unwrap();
 const name = z
   .string()
   .regex(/^[^\x00-\x1f\x7f]+$/)
@@ -38,12 +34,6 @@ const step = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     id,
-    kind: z.literal('size'),
-    artifact: s.artifact.unwrap(),
-    maxBytes: s.maxBytes.unwrap(),
-  }),
-  z.strictObject({
-    id,
     kind: z.literal('leaks'),
     scenario: name.optional(),
     focus: name.optional(),
@@ -59,7 +49,7 @@ const step = z.discriminatedUnion('kind', [
     build: args.optional(),
     base: name.optional(),
     head: name.optional(),
-    goal: runtimeGoal.exclude(['balanced']).optional(),
+    goal: runtimeGoal.optional(),
     slowdown: s.slowdown,
     growth: s.growth,
     timeout: s.timeout,
@@ -70,10 +60,6 @@ export type Step = z.infer<typeof step>;
 export type CheckKind = Step['kind'];
 
 function validate(root: string, entry: Step) {
-  if (entry.kind === 'size') {
-    projectPath(root, entry.artifact);
-    return;
-  }
   if (entry.scenario) safe(root, entry.scenario);
   if (entry.kind === 'leaks') {
     if (!!entry.focus !== !!entry.inputs || (entry.focus && (entry.scenario || entry.resident)))
@@ -110,17 +96,16 @@ function validate(root: string, entry: Step) {
 // Read the plan once. Never infer a different command if the requested file or
 // check is missing. Validate all declarations, even when running just one row.
 export function readPlan(root: string, input: Options) {
-  const flags = z.strictObject(checkFields).parse(input);
-  const path = (flags.checks ?? 'fast-checks.json').replaceAll('\\', '/').replace(/^(\.\/)+/, '');
+  const flags = z.strictObject(planFields).parse(input);
+  const path = (flags.plan ?? 'fast-checks.json').replaceAll('\\', '/').replace(/^(\.\/)+/, '');
   const file = safe(root, path);
   const info = lstatSync(file, { throwIfNoEntry: false });
-  if (!info)
-    throw new Error('Check plan not found. Add ' + path + ' or choose a project file with --checks.');
+  if (!info) throw new Error('Check plan not found. Add ' + path + ' or name another file with --plan.');
   if (!info.isFile() || info.size > 1048576) throw new Error('Use a regular check plan file up to 1 MiB.');
   const bytes = readFileSync(file);
   const planHash = hash(bytes);
   if (flags.planHash && flags.planHash !== planHash)
-    throw new Error('Check plan changed after review. Use check --dry-run to review it again.');
+    throw new Error('Check plan changed after review. Use check --plan --dry-run to review it again.');
   let json: unknown;
   try {
     json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -145,7 +130,7 @@ export function readPlan(root: string, input: Options) {
   }
   const selected = parsed.data.checks.filter((row) => !flags.only || row.id === flags.only);
   if (!selected.length)
-    throw new Error('Unknown check ID ' + flags.only + '. Use check --dry-run to list the checks.');
+    throw new Error('Unknown check ID ' + flags.only + '. Use check --plan --dry-run to list the checks.');
   return {
     path: path.startsWith('-') ? './' + path : path,
     planHash,
@@ -153,66 +138,4 @@ export function readPlan(root: string, input: Options) {
     dryRun: flags.dryRun ?? false,
     selected,
   };
-}
-
-// The CLI hash binds the reviewed JSON. The snapshot also binds named cases,
-// service scenarios and launch configuration for the lifetime of a session.
-export function pinReview(root: string, input: Pick<Options, 'checks' | 'planHash'>): ReviewPlan {
-  const { checks, planHash } = input;
-  if (!checks || !planHash)
-    throw new Error('Use --checks PATH together with --plan-hash HASH from check --dry-run.');
-  const { path, selected } = readPlan(root, { checks, planHash });
-  const files = new Set<string>();
-  const include = (name: string, required = true) => {
-    const file = name.replaceAll('\\', '/').replace(/^(\.\/)+/, '');
-    if (required || existsSync(safe(root, file))) files.add(file);
-  };
-  for (const step of selected) {
-    if (step.kind === 'guard' && (step.base || step.head))
-      throw new Error(
-        'Invalid check ' +
-          step.id +
-          '. Omit base and head. Optimize compares the original snapshot to the patch.',
-      );
-    if (step.kind === 'size') continue;
-    if (step.scenario) include(step.scenario);
-    if (step.kind === 'leaks') {
-      if (step.inputs) include(step.inputs);
-      else if (!step.scenario) {
-        include('fast-leaks.json', false);
-        include('fast-service.json', false);
-      }
-    } else {
-      include('fast.toml', false);
-      include('package.json', false);
-      include('pnpm-workspace.yaml', false);
-      // Resolve an npm name, a script selected by name or a workspace
-      // launch flag exactly as the eventual paired run will.
-      if (!step.scenario) {
-        const launch = execution(root, step);
-        if (launch.workspace && launch.workspace !== '.') include(launch.workspace + '/package.json');
-        if (launch.config) include(launch.config);
-      }
-    }
-  }
-  let remaining = 32 * 1024 * 1024;
-  const inputs = [...files].sort().map((path) => {
-    const file = safe(root, path);
-    const info = lstatSync(file, { throwIfNoEntry: false });
-    if (!info?.isFile() || info.size > remaining)
-      throw new Error(
-        'Reviewed check inputs must be regular snapshot files up to 32 MiB in total. Check ' + path + '.',
-      );
-    remaining -= info.size;
-    return { path, digest: hash(readFileSync(file)) };
-  });
-  return { checks: path, planHash, inputs, steps: selected.map(({ id, kind }) => ({ id, kind })) };
-}
-
-export function assertReview(root: string, expected: ReviewPlan) {
-  const actual = pinReview(root, expected);
-  if (!isDeepStrictEqual(actual, expected))
-    throw new Error(
-      'A reviewed check input changed or is absent from the snapshot. Review the project and rescan.',
-    );
 }

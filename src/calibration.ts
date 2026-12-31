@@ -3,7 +3,6 @@ import type { Timing } from './model.js';
 import { loadNote, rawWins } from './meta.js';
 import { labels, targetMetric } from './measurements.js';
 import { distribution, interval } from './bootstrap.js';
-import { ratioOf } from './tradeoffs.js';
 
 // The chance that unchanged code wins at least `wins` of `rounds` rounds of three runs: the upper
 // tail of a binomial with success chance 1/3. The same sum as the worker's, term by term.
@@ -392,4 +391,64 @@ export function recheckLabel(r: Recheck, timing?: Timing) {
         (timing ? loadNote(timing) : '')
       : '')
   );
+}
+
+type Axis = 'speed' | 'cpu' | 'memory' | 'gpu' | 'vram';
+type Reading = { ratio: number; point: number };
+// Speed has no unit field on Timing. Every resource must carry exactly this unit.
+const UNIT: Partial<Record<Axis, string>> = {
+  cpu: 'seconds',
+  gpu: 'milliseconds',
+  memory: 'bytes',
+  vram: 'bytes',
+};
+const rec = (x: unknown): Record<string, unknown> | undefined =>
+  typeof x === 'object' && x !== null && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined;
+const pos = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x) && x > 0;
+const series = (x: unknown): x is number[] =>
+  Array.isArray(x) && x.length >= 3 && x.length <= 100 && Array.from(x).every(pos);
+const close = (a: number, b: number): boolean =>
+  Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-8 * Math.max(a, b);
+
+// Conservative ratio (>1 is better) and point estimate for one axis, or undefined when unusable.
+// A gain is credited only beyond the control drift, as in the worker gate. A loss is kept as measured.
+export function ratioOf(timing: Record<string, unknown> | undefined, axis: Axis): Reading | undefined {
+  const raw = axis === 'speed' ? timing : rec(rec(timing?.['resources'])?.[axis]);
+  const unit = UNIT[axis];
+  if (!raw || (unit !== undefined && raw['unit'] !== unit)) return undefined;
+  const before = raw['before'];
+  const after = raw['after'];
+  const low = raw['low'];
+  const high = raw['high'];
+  const noise = raw['noise'];
+  const samples = rec(raw['samples']);
+  const base = samples?.['base'];
+  const trial = samples?.['trial'];
+  const control = samples?.['control'];
+  if (!pos(before) || !pos(after) || !pos(low) || !pos(high) || low > high) return undefined;
+  if (!series(base) || !series(trial) || !series(control)) return undefined;
+  if (base.length !== trial.length || base.length !== control.length) return undefined;
+  if (!close(median(base), before) || !close(median(trial), after)) return undefined;
+  const center = before / after;
+  if (!pos(center) || (low > center && !close(low, center)) || (high < center && !close(high, center)))
+    return undefined;
+  if (typeof noise !== 'number' || !Number.isFinite(noise) || noise < 0) return undefined;
+  // The worker's control interval includes its observed median ratio.
+  // A drift larger than the claimed noise contradicts that interval.
+  if (Math.abs(before / median(control) - 1) > noise + 1e-10) return undefined;
+  if (axis !== 'speed') {
+    const elapsedBase = rec(timing?.['samples'])?.['base'];
+    if (!series(elapsedBase) || elapsedBase.length !== base.length) return undefined;
+    // Same floors as the worker verdict: one scheduler or GPU timer tick is not evidence.
+    const floor = axis === 'cpu' ? 0.05 : axis === 'gpu' ? 5 : 0;
+    if (Math.min(before, after, median(control)) < floor) return undefined;
+    if (axis === 'gpu' && !pos(raw['windowMs'])) return undefined;
+    const ratio = raw['ratio'];
+    if (!pos(ratio) || !close(ratio, after / before)) return undefined;
+  } else {
+    const speedup = raw['speedup'];
+    if (!pos(speedup) || !close(speedup, center)) return undefined;
+  }
+  const bound = Math.min(low, center);
+  return { ratio: bound > 1 + noise ? bound : Math.min(bound, 1), point: center };
 }

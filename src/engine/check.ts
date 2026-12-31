@@ -42,7 +42,9 @@ export async function check(engine: Host, s: Session, o: Options): Promise<Attem
   if (prebuilt)
     throw new ProblemError(
       'rebuild_required',
-      prebuilt + ' was built before it was measured, so an edit to the sources cannot reach it. ' + rebuildHint,
+      prebuilt +
+        ' was built before it was measured, so an edit to the sources cannot reach it. ' +
+        rebuildHint,
     );
   engine.progress('Reading what changed');
   const { paths, patch } = v.changes(s);
@@ -68,7 +70,9 @@ export async function check(engine: Host, s: Session, o: Options): Promise<Attem
   }
   attempt.verdict = verdict(attempt.result);
   // An edit to the benchmark can look faster by doing less.
-  const driver = paths.map((file) => [file, measuredBy(base, file)] as const).find(([, workload]) => workload);
+  const driver = paths
+    .map((file) => [file, measuredBy(base, file)] as const)
+    .find(([, workload]) => workload);
   if (driver)
     attempt.verdict.warnings.unshift(
       driver[0] + ' decides how much work is measured. Check that it still does the same amount.',
@@ -79,7 +83,13 @@ export async function check(engine: Host, s: Session, o: Options): Promise<Attem
   return attempt;
 }
 
-async function compare(engine: Host, s: Session, o: Options, attempt: Attempt, patch: string): Promise<Result> {
+async function compare(
+  engine: Host,
+  s: Session,
+  o: Options,
+  attempt: Attempt,
+  patch: string,
+): Promise<Result> {
   const v = engine.vault;
   const state = v.dir(s.id);
   const made = new Map<string, CheckoutIdentity>();
@@ -206,8 +216,7 @@ async function recount(result: Result, limits: ReturnType<typeof caps>) {
   }
 }
 
-const differs =
-  /differs? from original|outside writes differ|replay mismatch/i;
+const differs = /differs? from original|outside writes differ|replay mismatch/i;
 const failedCheck = /^(?:target build|build|lint|typecheck|test|[\w -]+) failed\./i;
 
 /** The worker's answer in the two questions a person has: is it faster, and does it still do the same? */
@@ -224,7 +233,8 @@ export function verdict(r: Result): Verdict {
 
   // Times are taken only after both versions gave the same result.
   let result: Verdict['result'] = t ? 'same' : 'unknown';
-  if (!t && r.status === 'rejected' && (differs.test(r.reason) || failedCheck.test(r.reason))) result = 'changed';
+  if (!t && r.status === 'rejected' && (differs.test(r.reason) || failedCheck.test(r.reason)))
+    result = 'changed';
   let speed: Verdict['speed'] = 'unknown';
   if (t && r.status === 'keep') speed = 'faster';
   else if (t && low != null && high != null) {

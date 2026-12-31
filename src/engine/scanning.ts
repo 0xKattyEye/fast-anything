@@ -1,19 +1,14 @@
-import type { Options, ReviewPlan, Scan, Session, View } from '../model.js';
-import { bin, errorText, worker } from '../system.js';
-import { caps } from '../limits.js';
-import { coverage, integrate, language, protectedSource } from '../languages.js';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import type { Options, Scan, Session } from '../model.js';
+import { errorText, worker } from '../system.js';
+import { integrate } from '../languages.js';
 import { diagnoseExcludedProgram, ignoredFile } from '../ignored.js';
-import { join } from 'node:path';
-import { objective } from '../optimizer.js';
 
-import { safe } from '../workspace.js';
 import { saveLibraries, snapshot } from '../checkout.js';
 import { cargoBuild, useBuilt } from '../ts/built.js';
 import { rebuildHint, version } from '../meta.js';
 import type { Host } from './state.js';
 
-export async function scan(engine: Host, o: Options, reviewPlan?: ReviewPlan) {
+export async function scan(engine: Host, o: Options) {
   const v = engine.vault;
   const { execution, configuredBuild, workloadCommand, needsCargo } = await import('../ts/project.js');
   const selected = execution(v.root, o);
@@ -23,9 +18,8 @@ export async function scan(engine: Host, o: Options, reviewPlan?: ReviewPlan) {
   const taken = await snapshot(v, engine.progress, engine.signal, needsCargo(v.root, selected, o.workload));
   const snapshotMs = Math.round(performance.now() - start);
   try {
-    const s = await profile(engine, taken, selected, o, snapshotMs, reviewPlan);
+    const s = await profile(engine, taken, selected, o, snapshotMs);
     await saveLibraries(v, taken, s.scan, engine.progress, engine.signal);
-    await analyzeProfile(engine, s, taken.base);
     engine.signal?.throwIfAborted();
     v.save(s);
     return s;
@@ -64,15 +58,12 @@ export async function scan(engine: Host, o: Options, reviewPlan?: ReviewPlan) {
     throw error;
   }
 }
-// Measure and resolve source names for every run. Only the session we keep needs
-// the search for edits and replay targets.
 async function profile(
   engine: Host,
   taken: Awaited<ReturnType<typeof snapshot>>,
   selected: import('../ts/project.js').Execution,
   o: Options,
   snapshotMs: number,
-  reviewPlan?: ReviewPlan,
   progress = engine.progress,
   // Sample the profile more often. Scale asks for it, because its smallest sizes are short runs.
   dense = false,
@@ -80,24 +71,7 @@ async function profile(
   const v = engine.vault;
   const { id, base, state, tree, modules, commit } = taken;
   const snap = performance.now();
-  if (reviewPlan) (await import('../checks/plan.js')).assertReview(base, reviewPlan);
   useBuilt(v.root, base, selected, o.workload);
-  if (o.inputs) {
-    const { fromInputs } = await import('../calls/catalog.js');
-    fromInputs(base, o);
-    selected.argv = [bin, '--case-workload', o.inputs, ...o.argv!];
-  }
-  // A Node process can drive a component renderer or another language.
-  // Explicitly selected non-JS sources need the portable replay route
-  // even when the launcher itself has a built-in JS or Python probe.
-  const focusedKind = o.focus ? language(o.focus.split('::')[0]!) : undefined;
-  const portableTarget = !!(
-    o.calls &&
-    !o.profileCommand &&
-    focusedKind &&
-    coverage.callProbes.includes(focusedKind)
-  );
-  const explicitDriver = o.calls && !o.profileCommand && existsSync(join(base, 'fast-replay.json'));
   const scan = await worker<Scan>(
     {
       op: 'scan',
@@ -112,29 +86,25 @@ async function profile(
       jsImports: selected.imports,
       jsConfig: selected.config,
       goal: o.goal === 'memory' ? 'memory' : undefined,
-      alloc: o.alloc,
+      alloc: o.memory || o.goal === 'memory' || undefined,
       quick: o.quick,
       dense: dense || undefined,
-      whole: o.whole || !!o.inputs || !!explicitDriver,
-      portableTarget,
+      whole: o.whole,
       profileCommand: o.profileCommand,
     },
     progress,
     engine.signal,
   );
   const measured = performance.now();
-  const { configuredCheckCount } = await import('../ts/project.js');
-  scan.verificationCosts = { checkCount: configuredCheckCount(base, selected) };
-  if (o.inputs) scan.command = '--inputs ' + o.inputs + ' -- ' + o.argv!.join(' ');
   // A compiled program runs under a name of ours. People know it by the command they typed.
-  else if ((selected.prebuilt || /^\S*\bfa-program(\.exe)?(\s|$)/.test(scan.command)) && o.argv)
+  if ((selected.prebuilt || /^\S*\bfa-program(\.exe)?(\s|$)/.test(scan.command)) && o.argv)
     scan.command = o.argv.join(' ');
   if (selected.prebuilt) {
     scan.prebuilt = true;
     if (!scan.notes.some((note) => note.includes('built before the scan')))
       scan.notes.unshift('The launched program was built before the scan. ' + rebuildHint);
   }
-  integrate(scan, base, o.scenario, o.focus);
+  integrate(scan, base, o.scenario);
   // useBuilt hands the worker an absolute path. Only the original relative
   // path tells us this looks like a Cargo target. Never guess its build flags.
   if (
@@ -168,82 +138,14 @@ async function profile(
     root: v.root,
     created: new Date().toISOString(),
     request: o,
-    ...(o.goal || o.gain !== undefined || Object.keys(caps(o)).length ? { objective: objective(o) } : {}),
-    ...(o.objectives ? { objectives: o.objectives } : {}),
-    ...(reviewPlan ? { reviewPlan } : {}),
     execution: selected,
     scan,
     attempts: [],
   };
 }
-async function analyzeProfile(engine: Host, s: Session, base: string, progress = engine.progress) {
-  const { request: o, scan } = s;
-  const start = performance.now();
-  if (scan.level !== 'replay' && scan.hot.some((h) => /\.cu$/i.test(h.symbol.file))) {
-    const { cudaSavings } = await import('../cuda.js');
-    const edited = new Set<string>();
-    for (const h of scan.hot) {
-      const file = h.symbol.file;
-      if (!/\.cu$/i.test(file) || edited.has(file) || protectedSource(file)) continue;
-      const path = safe(base, file);
-      if (statSync(path).size > 65_536) continue;
-      const change = cudaSavings(readFileSync(path, 'utf8'));
-      if (change) {
-        h.rewrites = [change.rule];
-        edited.add(file);
-      }
-    }
-    scan.hot.sort((a, b) => Number(!!b.rewrites) - Number(!!a.rewrites));
-  }
-  if (scan.level === 'replay' && scan.hot.some((h) => h.symbol.file.endsWith('.py'))) {
-    progress('Checking measured Python functions for local optimizations');
-    const { catalogPython } = await import('../python/index.js');
-    await catalogPython(scan, base);
-  }
-  if (scan.hot.some((h) => /\.[cm]?[jt]sx?$/i.test(h.symbol.file))) {
-    progress('Checking measured functions for local optimizations');
-    const { catalog } = await import('../ts/rewrites.js');
-    catalog(scan, base);
-  }
-  if (o.scenario && scan.level === 'workload') {
-    const { serviceRewrites } = await import('../service/sqlite.js');
-    let remaining = 4_000_000;
-    for (const h of scan.hot) {
-      if (!/\.[cm]?[jt]s$/i.test(h.symbol.file)) continue;
-      const path = safe(base, h.symbol.file);
-      const size = statSync(path).size;
-      if (size > Math.min(remaining, 500_000)) continue;
-      remaining -= size;
-      const text = readFileSync(path, 'utf8');
-      if (!text.includes('node:sqlite')) continue;
-      const rules = serviceRewrites(text);
-      if (rules.length) h.rewrites = rules;
-    }
-    scan.hot.sort((a, b) => Number(!!b.rewrites) - Number(!!a.rewrites));
-  }
-  if (
-    scan.level !== 'replay' &&
-    !o.whole &&
-    !o.scenario &&
-    (o.calls || !scan.hot.some((h) => h.rewrites?.some((rule) => rule.id === 'cuda-buffer')))
-  ) {
-    const { collect } = await import('../calls/index.js');
-    await collect(
-      { vault: engine.vault, session: s, progress, signal: engine.signal },
-      engine.budgetDeadline,
-    );
-  }
-  // Automatic call recording can include another checkout, build and run.
-  if (scan.phases) scan.phases.analysisMs += Math.round(performance.now() - start);
-}
 // Profile the same command at several input sizes in one snapshot. The run at the largest
-// size is saved as a normal session, so plan and context can follow without a new scan.
-export async function scale(
-  engine: Host,
-  argv: string[],
-  sizes: number[],
-  noInfer?: boolean,
-): Promise<View> {
+// size is saved as a normal session, so explain and check can follow.
+export async function scale(engine: Host, argv: string[], sizes: number[], noInfer?: boolean) {
   const v = engine.vault;
   const { fasterScan, scaleReport, withSize } = await import('../scale.js');
   const { execution, needsCargo } = await import('../ts/project.js');
@@ -252,12 +154,12 @@ export async function scale(
   const start = performance.now();
   const taken = await snapshot(v, engine.progress, engine.signal, needsCargo(v.root, selected)).catch(
     (error) => {
-      // The usual hint is to try --whole, which scale does not take. Say what scale needs instead.
+      // The usual hint is to try --whole, which has no functions to compare across sizes.
       if (/No source files found/.test(errorText(error)))
         throw new Error(
           'The folder has no source code to profile: ' +
             v.root +
-            '. Run scale from the project that holds the code the command runs.',
+            '. Run it from the project that holds the code the command runs.',
         );
       throw error;
     },
@@ -286,7 +188,6 @@ export async function scale(
             ...(fast ? { quick: true } : {}),
           },
           snapshotMs,
-          undefined,
           progress,
           true,
         );
@@ -317,17 +218,10 @@ export async function scale(
     }
     engine.signal?.throwIfAborted();
     await saveLibraries(v, taken, saved.scan, engine.progress, engine.signal);
-    try {
-      await analyzeProfile(engine, saved, taken.base, (text) =>
-        engine.progress(text + ' · n = ' + largest),
-      );
-    } catch (error) {
-      throw named(largest, error);
-    }
     engine.signal?.throwIfAborted();
     const scale = scaleReport(sizes, argv, scans, again);
     v.save(saved);
-    return { action: 'scale', session: saved.id, scale };
+    return { session: saved, scale };
   } catch (error) {
     if (taken.loan) await saveLibraries(v, taken, undefined, engine.progress).catch(() => {});
     await v.discardPending(taken.id).catch(() => {});
