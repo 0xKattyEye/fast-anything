@@ -130,7 +130,12 @@ export function explain({ v, w, details, add, prose, group, fact }: Page) {
     if (f.where) prose(spot(f), 2, muted);
     add('');
     fact('Costs', time(f.seconds) + ', ' + pct(f.share) + ' of the run', coral);
-    if (f.upTo) fact('At best', 'the whole run gets ' + f.upTo.toFixed(2) + '× faster', ivory);
+    if (f.upTo)
+      fact(
+        'At best',
+        'the whole run gets about ' + (f.upTo < 10 ? f.upTo.toFixed(1) : f.upTo.toFixed(0)) + '× faster',
+        ivory,
+      );
     fact('Cause', f.label);
     fact('How sure', sure[f.certainty], f.certainty === 'unknown' ? amber : ivory);
     for (const [i, row] of f.evidence.entries()) fact(i ? '' : 'Seen', row, muted);

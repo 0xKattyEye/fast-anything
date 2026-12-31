@@ -3,6 +3,7 @@ import {
   costName,
   factsFor,
   guidance,
+  mostlyIn,
   opportunity,
   priorities,
   shareOf,
@@ -93,6 +94,27 @@ const advice = (kind: string): [string, string] =>
 const place = (s: SymbolRef): Finding['where'] => ({ file: s.file, function: s.name, line: s.line });
 const pct = (n: number) => Math.round(n * 100) + '%';
 
+/** What was counted, once: the share is in the finding, and merged causes repeat each other's rows. */
+function seen(issue: Issue) {
+  const said = new Set<string>();
+  return issue.evidence.flatMap(({ label, value }) => {
+    const name = label.replace(/^[a-z]+(?:-[a-z]+)*: /, '');
+    if (name === 'share of the run' || name === 'also explained by' || said.has(name)) return [];
+    said.add(name);
+    return [name + ': ' + value];
+  });
+}
+/** Whether the busiest line asks an installed or built-in module, whose work is often compiled already. */
+function inModule(scan: Scan, h: Hot) {
+  const facts = factsFor(scan, h);
+  const busiest = h.lines?.[0];
+  if (!facts || !busiest || busiest[1] < h.share * 0.5) return false;
+  const modules = new Set(facts.imports.filter((i) => !i.file).map((i) => i.module.split('.')[0]));
+  return facts.sites.some(
+    (s) => s.line === busiest[0] && !s.target && s.name.includes('.') && modules.has(s.name.split('.')[0]!),
+  );
+}
+
 function fromIssue(scan: Scan, issue: Issue): Draft {
   const target = issue.targets[0];
   const spot = issue.locations?.[0];
@@ -103,7 +125,11 @@ function fromIssue(scan: Scan, issue: Issue): Draft {
     kind: issue.kind,
     type: types[issue.kind] ?? 'compute',
     label: costName(issue.kind),
-    title: issue.title,
+    // Native profilers write the function, its share and the pattern in one line.
+    title:
+      target && issue.title.includes(' · ')
+        ? subject(target) + ' takes ' + pct(issue.share) + ' of the run'
+        : issue.title,
     where: target
       ? { ...place(target)!, line: spot?.file === target.file ? spot.line : target.line }
       : spot && { file: spot.file, line: spot.line },
@@ -116,7 +142,7 @@ function fromIssue(scan: Scan, issue: Issue): Draft {
     ...(issue.locations?.length
       ? { places: issue.locations.slice(0, 6).map(({ file, line, note }) => ({ file, line, note })) }
       : {}),
-    evidence: issue.evidence.map((row) => row.label + ': ' + row.value),
+    evidence: seen(issue),
     try: attempt,
     keep,
   };
@@ -190,7 +216,15 @@ function portQuestion(scan: Scan, listed: Draft[]): PortQuestion | undefined {
   const from = h && interpreted[h.symbol.file.split('.').at(-1)!.toLowerCase()];
   if (!h || !from || protectedSource(h.symbol.file)) return;
   const share = chargedShare(scan, h);
-  if (share < 0.5 || h.waits?.length || factsFor(scan, h)?.io.length) return;
+  // Time inside a built-in or a library is compiled code already.
+  if (
+    share < 0.5 ||
+    h.waits?.length ||
+    factsFor(scan, h)?.io.length ||
+    mostlyIn(scan, h) ||
+    inModule(scan, h)
+  )
+    return;
   return {
     function: h.symbol.name,
     file: h.symbol.file,
@@ -205,6 +239,16 @@ function portQuestion(scan: Scan, listed: Draft[]): PortQuestion | undefined {
       pct(share) +
       ' of the run.',
   };
+}
+
+const sameFunction = (d: Draft, s: SymbolRef) => d.where?.file === s.file && d.where.function === s.name;
+/** The repeated work or wait that this function does its part of, when nothing else calls it. */
+function calledBy(scan: Scan, h: Hot, drafts: Draft[]) {
+  const callers = factsFor(scan, h)?.callers ?? [];
+  if (callers.length !== 1) return;
+  return drafts.find(
+    (d) => ['repeat', 'wait', 'lock'].includes(d.type) && sameFunction(d, callers[0]!.symbol),
+  );
 }
 
 export function findings(scan: Scan): Findings {
@@ -224,7 +268,16 @@ export function findings(scan: Scan): Findings {
     for (const h of priorities(scan)) {
       const share = shareOf(scan, h);
       if (!(share > 0) || (known.get(symbolId(h.symbol)) ?? 0) >= share * 0.5) continue;
-      drafts.push(fromFunction(scan, h));
+      const row = fromFunction(scan, h);
+      // The same cause in the same function is one problem, with the larger cost.
+      const twin = drafts.findIndex((d) => d.kind === row.kind && sameFunction(d, h.symbol));
+      if (twin >= 0) drafts[twin] = { ...row, certainty: drafts[twin]!.certainty };
+      else {
+        // A loop that asks one thing at a time was found where it calls this function.
+        const asked = row.certainty === 'unknown' && calledBy(scan, h, drafts);
+        if (asked) asked.share = Math.max(asked.share, Math.min(1, share));
+        else drafts.push(row);
+      }
       cover(h.symbol, share);
     }
   for (const row of usedLibraries(scan))
@@ -266,11 +319,13 @@ export function findings(scan: Scan): Findings {
     'top-level': ['startup'],
     idle: ['wait', 'lock', 'repeat', 'disk', 'process'],
     collector: ['memory'],
-    outside: [],
+    outside: ['startup'],
   };
   for (const part of account) {
     const by = covering[part.kind];
-    if (!by || part.share < 0.1 || explained(by) >= part.share * 0.5) continue;
+    // Starting the runtime matters only when it is much of the run.
+    if (!by || part.share < (part.kind === 'outside' ? 0.4 : 0.1) || explained(by) >= part.share * 0.5)
+      continue;
     drafts.push(
       general(
         part.kind,

@@ -46,6 +46,9 @@ export function action(command: Command, title: string, input: Options = {}): Ac
     else if (key === 'growth') argv.push('--max-growth', percentArgument(Number(value)));
     else if (key === 'sizes' && Array.isArray(value)) argv.push('--sizes', value.join(','));
     else if (key === 'argv') continue;
+    // The problem or function to explain is written right after the command.
+    else if (key === 'focus' && command === 'explain') argv.splice(2, 0, String(value));
+    else if (key === 'plan') argv.push('--plan', ...(value === 'fast-checks.json' ? [] : [String(value)]));
     else if (typeof value === 'boolean') {
       if (value) argv.push(flag(key));
     } else if (Array.isArray(value)) argv.push(flag(key), JSON.stringify(value));
@@ -85,8 +88,8 @@ export const commandText = (item: Action) => {
 };
 // If a user starts from a different directory, keep that directory in every
 // suggestion. Machine actions pin the CLI path even when another version is on PATH.
-// `latest` is the project's newest session. A command that only reads or prepares uses it by itself, so its ID is
-// left out for people: the line gets short enough to read. What runs always names its session.
+// `latest` is the project's newest session, which every command uses by itself, so its ID is left out for people:
+// the line gets short enough to read and to type.
 export function forProject(view: View, root: string, machine = false, latest?: string) {
   if (!view.actions?.length) return view;
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -106,11 +109,10 @@ export function forProject(view: View, root: string, machine = false, latest?: s
     : local(root) === '.'
       ? []
       : stringOption('--cwd', local(root));
-  const given = ({ effect, args, argv }: Action) => {
+  const given = ({ args, argv }: Action) => {
     const rest = argv.slice(2);
     const at = rest.indexOf('--session');
-    if (machine || !latest || args.session !== latest || !['read', 'write'].includes(effect) || at < 0)
-      return rest;
+    if (machine || !latest || args.session !== latest || at < 0) return rest;
     return rest.toSpliced(at, 2);
   };
   const actions = view.actions.map((a) => ({

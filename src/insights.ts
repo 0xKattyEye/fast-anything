@@ -299,7 +299,7 @@ function operationFor(scan: Scan, h: Hot, issue: ReturnType<typeof issueFor>): O
 // A profiler that sees the runtime names the one call outside the project that a function mostly waits
 // for ("main.load spends 97% of its time in os.ReadFile"). The shape of the function's own loops says
 // little then. Without a file in the note, a name that two functions share says nothing.
-function mostlyIn(scan: Scan, h: Hot) {
+export function mostlyIn(scan: Scan, h: Hot) {
   if (scan.hot.filter((x) => x.symbol.name === h.symbol.name).length !== 1) return;
   const found = (scan.notes ?? []).flatMap((note) => {
     const match = /^(\S+) spends (\d+)% of its time in (\S+)$/.exec(note);
@@ -654,8 +654,10 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
   const kind = specific?.kind ?? pattern?.kind ?? (issue && said(issue.kind) ? issue.kind : 'hot-compute');
   const share = shareOf(scan, h);
   const operation = operationFor(scan, h, issue);
-  const base = h.sampled === false ? 'No CPU samples' : pct(h.share) + ' self time';
-  const evidence = [base];
+  const evidence: string[] = [];
+  if (h.sampled === false) evidence.push('No CPU samples');
+  // The share of the finding is said once, in its title.
+  else if (Math.abs(share - h.share) > 0.02) evidence.push(pct(h.share) + ' of the run in its own code');
   const charged = chargedShare(scan, h);
   if (charged >= h.share + 0.01) evidence.push(pct(charged) + ' with the library calls it makes');
   if (outside) evidence.push(outside.share + '% of it in ' + outside.call);
@@ -690,14 +692,12 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
   if (specific && waits.has(kind)) evidence.push(pct(issue!.share) + ' in the measured wait pattern');
   else if (pattern && !specific)
     evidence.push(pattern.kind.replaceAll('-', ' ') + ' at line ' + pattern.line);
-  if (h.calls)
+  if (h.calls && h.calls > 1)
     evidence.push(
       label(h.calls) +
-        (h.calls === 1 ? ' call' : ' calls') +
-        (h.distinct
-          ? ' · ~' +
-            label(h.distinct) +
-            (h.distinct === 1 ? ' distinct argument set' : ' distinct argument sets')
+        ' calls' +
+        (h.distinct && h.distinct < h.calls
+          ? ', about ' + label(h.distinct) + ' with different inputs'
           : ''),
     );
   const prefix = countedPrefix(scan, h);
