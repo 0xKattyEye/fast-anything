@@ -6,5 +6,5 @@ if not exist "%FA_LLVM%\clang++.exe" (
   exit /b 1
 )
 set "PATH=%FA_LLVM%;%PATH%"
-node "%~dp0dist\cli.js" %*
+node "%~dp0npm\fast.js" %*
 exit /b %errorlevel%

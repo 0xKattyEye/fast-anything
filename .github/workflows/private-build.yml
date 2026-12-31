@@ -37,14 +37,11 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check manifests, locks and changelog
         id: read
         run: |
-          version="$(node scripts/qa/release-version.mjs)"
+          version="$(node scripts/check-release.mjs)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: npm run build:ts
-      - run: node scripts/qa/release-evidence.mjs
 
   test:
     needs: [version]
@@ -62,12 +59,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-          cache: npm
+          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
-      - run: python -m pip install -r examples/v4-matrix/requirements.txt
-      # The Java and Kotlin adapter tests need a current JDK with jfr. The runner's default is older.
+      # The Java and Kotlin tests need a current JDK with jfr. The runner's default is older.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -76,12 +72,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: npm ci
-      - run: npm run build
-      - run: npm run test:rust
-      # still run when the Rust suite failed: one round then shows every failure
+      - run: cargo test --locked --workspace --no-fail-fast -- --test-threads=3
+      # still run when the first suite failed: one round then shows every failure
       - if: ${{ !cancelled() }}
-        run: npm test
+        run: npm run test:package
 
   build:
     needs: [version]
@@ -112,12 +106,12 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - run: node scripts/worker.mjs --target ${{ matrix.target }}
-      - name: the worker starts on this machine and names this version
+      - run: node scripts/build.mjs --target ${{ matrix.target }}
+      - name: the program starts on this machine and names this version
         run: |
-          out="$(printf '{"op":"version"}' | ./bin/fa-worker${{ matrix.ext }})"
+          out="$(./bin/fast${{ matrix.ext }} --version)"
           echo "$out"
-          case "$out" in *"\"version\":\"$VERSION\""*) ;; *) echo "::error::the worker does not report $VERSION"; exit 1 ;; esac
+          case "$out" in *"$VERSION"*) ;; *) echo "::error::the program does not report $VERSION"; exit 1 ;; esac
         env:
           VERSION: ${{ needs.version.outputs.version }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -147,7 +141,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-          cache: npm
+          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
@@ -157,14 +151,12 @@ jobs:
         with:
           pattern: bin-*
           path: release-bin
-      - run: npm ci
-      - run: npm run build:ts
       - name: Check the binaries and assemble the packages
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: node scripts/publish.mjs "$VERSION" release-bin --preflight
       - name: install them from local archives and run the smoke test
-        run: node scripts/qa/installed-smoke.mjs target/npm
+        run: node scripts/smoke.mjs target/npm
 
   # One archive for each system, the npm archives and a SHA-256 list, kept as one private artifact.
   package:
@@ -181,13 +173,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-          cache: npm
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
           path: release-bin
-      - run: npm ci
-      - run: npm run build:ts
       - name: archives of the prebuilt programs
         run: |
           mkdir out
@@ -195,8 +185,8 @@ jobs:
           for dir in release-bin/bin-*; do
             target="${dir#release-bin/bin-}"
             case "$target" in
-              *windows*) (cd "$dir" && zip -q "$GITHUB_WORKSPACE/out/fast-anything-$VERSION-$target.zip" fa-worker.exe fa-profiler.exe) ;;
-              *) tar --mode=755 --owner=0 --group=0 --numeric-owner -C "$dir" -czf "out/fast-anything-$VERSION-$target.tar.gz" fa-worker fa-profiler ;;
+              *windows*) (cd "$dir" && zip -q "$GITHUB_WORKSPACE/out/fast-anything-$VERSION-$target.zip" fast.exe) ;;
+              *) tar --mode=755 --owner=0 --group=0 --numeric-owner -C "$dir" -czf "out/fast-anything-$VERSION-$target.tar.gz" fast ;;
             esac
             count=$((count + 1))
           done

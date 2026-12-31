@@ -25,7 +25,7 @@ impl Place {
         Place { file: symbol.file.clone(), function: Some(symbol.name.clone()), line: Some(symbol.line) }
     }
 
-    fn is(&self, symbol: &Symbol) -> bool {
+    pub fn is(&self, symbol: &Symbol) -> bool {
         self.file == symbol.file && self.function.as_deref() == Some(&symbol.name)
     }
 }

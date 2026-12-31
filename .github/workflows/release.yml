@@ -29,12 +29,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-          cache: npm
+          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
-      - run: python -m pip install -r examples/v4-matrix/requirements.txt
-      # The Java and Kotlin adapter tests need a current JDK with jfr. The runner's default is older.
+      # The Java and Kotlin tests need a current JDK with jfr. The runner's default is older.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -43,12 +42,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: npm ci
-      - run: npm run build
-      - run: npm run test:rust
-      # still run when the Rust suite failed: one round then shows every failure
+      - run: cargo test --locked --workspace --no-fail-fast -- --test-threads=3
+      # still run when the first suite failed: one round then shows every failure
       - if: ${{ !cancelled() }}
-        run: npm test
+        run: npm run test:package
 
   build:
     needs: [verify-version]
@@ -78,7 +75,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - run: node scripts/worker.mjs --target ${{ matrix.target }}
+      - run: node scripts/build.mjs --target ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.target }}
@@ -101,7 +98,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check the release tag, manifests, locks and changelog
         id: version
         run: |
@@ -110,10 +106,8 @@ jobs:
           else
             tag="v$(node -p 'require("./package.json").version')"
           fi
-          version="$(node scripts/qa/release-version.mjs --tag "$tag")"
+          version="$(node scripts/check-release.mjs --tag "$tag")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: npm run build:ts
-      - run: node scripts/qa/release-evidence.mjs
       - name: The launcher selects this release and forwards arguments and exit status
         env:
           EXPECTED: ${{ steps.version.outputs.version }}
@@ -154,7 +148,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-          cache: npm
+          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.3"
@@ -164,14 +158,12 @@ jobs:
         with:
           pattern: bin-*
           path: release-bin
-      - run: npm ci
-      - run: npm run build:ts
       - name: Check the binaries and assemble the packages
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
         run: node scripts/publish.mjs "$VERSION" release-bin --preflight
       - name: Test an installation from local archives
-        run: node scripts/qa/installed-smoke.mjs target/npm
+        run: node scripts/smoke.mjs target/npm
 
   github:
     if: github.event.repository.private == false && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v4.5.')
@@ -198,8 +190,8 @@ jobs:
           for dir in release-bin/bin-*; do
             target="${dir#release-bin/bin-}"
             case "$target" in
-              *windows*) (cd "$dir" && zip -q "$GITHUB_WORKSPACE/out/fast-anything-$target.zip" fa-worker.exe fa-profiler.exe) ;;
-              *) tar --mode=755 --owner=0 --group=0 --numeric-owner -C "$dir" -czf "out/fast-anything-$target.tar.gz" fa-worker fa-profiler ;;
+              *windows*) (cd "$dir" && zip -q "$GITHUB_WORKSPACE/out/fast-anything-$target.zip" fast.exe) ;;
+              *) tar --mode=755 --owner=0 --group=0 --numeric-owner -C "$dir" -czf "out/fast-anything-$target.tar.gz" fast ;;
             esac
           done
           (cd out && sha256sum fast-anything-* > SHA256SUMS.txt)
@@ -229,8 +221,6 @@ jobs:
         with:
           pattern: bin-*
           path: release-bin
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run build:ts
       - name: Stage all seven packages for npm approval
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

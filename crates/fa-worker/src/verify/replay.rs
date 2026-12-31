@@ -301,6 +301,10 @@ struct Pass {
 
 type Witnesses = witness::Witnesses<(CaseInput, ReplayMode, Answer)>;
 
+/// What the runtime raises by itself when a value has the wrong type or shape.
+const STUMBLES: &[&str] =
+    &["TypeError", "AttributeError", "KeyError", "IndexError", "NameError", "UnboundLocalError", "ReferenceError"];
+
 /// The fixed facts of one replay.
 struct Referee<'a> {
     id: &'a str,
@@ -340,6 +344,15 @@ impl Referee<'_> {
         let real = matches!(case.origin, CaseOrigin::Recorded | CaseOrigin::Test);
         let exact = real && compare::stable(&original, &control, &spoken);
         let rules = if exact { &spoken } else { self.rules };
+        // The original stumbles over a made-up input it was never written for, and so does the edit, only at
+        // another place: `None["name"]` and `{}[id]` are the same answer.
+        let stumbles = |answer: &Answer| {
+            let raised = answer.raised.as_ref().map(|raised| raised.type_name.as_str());
+            answer.failure.is_none() && raised.is_some_and(|name| STUMBLES.contains(&name))
+        };
+        if !real && stumbles(&original) && stumbles(&candidate) {
+            return Ok(true);
+        }
         if let Some(mismatch) = effects::difference(&original, &candidate, rules, &input.effects) {
             bail!("replay mismatch on {id}, case {number} ({:?} at {})", mismatch.kind, mismatch.path);
         }

@@ -1,3 +1,3 @@
 @echo off
-node "%~dp0dist\cli.js" %*
+node "%~dp0npm\fast.js" %*
 exit /b %errorlevel%

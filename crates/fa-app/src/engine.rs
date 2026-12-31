@@ -139,7 +139,7 @@ impl Engine<'_> {
     pub fn found(&self, session: &Session) -> Result<Answer> {
         let scan = read(session)?;
         let mut found = findings(&scan);
-        code::quote(&mut found, &self.vault.dir(&session.id)?.join("base"));
+        code::quote(&mut found, &scan, &self.vault.dir(&session.id)?.join("base"));
         let here = || Options::default().with("session", session.id.as_str());
         let mut next = Vec::new();
         if let Some(top) = found.findings.first() {

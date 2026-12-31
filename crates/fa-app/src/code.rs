@@ -7,13 +7,19 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::findings::Findings;
+use crate::findings::{Certainty, Findings};
+use crate::kinds;
 use crate::paths;
+use crate::scan::Scan;
 
 const LONGEST: usize = 160;
 
-/// Adds the text of the hot lines. A file that cannot be read leaves the numbers.
-pub fn quote(found: &mut Findings, base: &Path) {
+/// Fewer calls than this do not make a search a repeated one.
+const MANY: u64 = 50;
+
+/// Adds the text of the hot lines, and the causes that only the text shows. A file that cannot be read leaves
+/// the numbers.
+pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     for finding in &mut found.findings {
         let Some(place) = &finding.place else { continue };
@@ -25,6 +31,25 @@ pub fn quote(found: &mut Findings, base: &Path) {
             finding.evidence.push(format!("{one} is compared with {other} for every pair"));
             finding.attempt =
                 "Go through the inner list once and index it by that key. Then look each match up in the index.".into();
+        }
+        let calls = scan.hot.iter().find(|hot| place.is(&hot.symbol)).and_then(|hot| hot.calls);
+        if finding.kind == "hot-compute"
+            && calls.is_none_or(|calls| calls >= MANY)
+            && finding.lines.iter().take(2).any(|line| searches(text, line.line))
+        {
+            let kind = "linear-search-in-loop";
+            finding.kind = kind.into();
+            finding.family = kinds::type_of(kind);
+            finding.label = kinds::name(kind);
+            finding.certainty = Certainty::Likely;
+            finding.evidence.push("Every call goes through the list until it finds a match".into());
+            finding.attempt = "Index the list once by the value it is searched for, before the calls. Then look each \
+                               one up in the index."
+                .into();
+            finding.keep = "Keep the first match when there are several, and the answer when there is none.".into();
+            if finding.number <= 1 {
+                found.port = None;
+            }
         }
         for line in &mut finding.lines {
             let code = line_of(text, line.line).map(|code| without_texts(code.trim()));
@@ -50,6 +75,32 @@ fn matched(code: &str) -> Option<(String, String)> {
     let found = PAIR.as_ref()?.captures(code)?;
     let side = |at: usize| format!("{}.{}", &found[at], &found[at + 1]);
     (found[1] != found[3]).then(|| (side(1), side(3)))
+}
+
+/// Whether this line looks for one item of a list by comparing each: a loop that stops at the first match, or
+/// `find(x => x.id === id)` and its like in one line.
+fn searches(text: &[String], line: u32) -> bool {
+    static LOOP: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\W*(?:for|foreach|while|loop)\b").ok());
+    static EQUAL: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"[\w)\]'\x22]\s*={2,3}\s*[\w('\x22&*$@-]|\.equals\(|\beq\b").ok());
+    static ASKED: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bnext\(.+\bfor\b.+\bin\b.+\bif\b|\.(?:find|findIndex|some|any|position|first\w*|detect)\s*[({]",
+        )
+        .ok()
+    });
+    let is = |rule: &LazyLock<Option<Regex>>, at: u32| {
+        let code = line_of(text, at).map(without_texts);
+        code.is_some_and(|code| rule.as_ref().is_some_and(|rule| rule.is_match(&code)))
+    };
+    let stops = |at: u32| {
+        line_of(text, at)
+            .is_some_and(|code| code.split(|c: char| !c.is_alphanumeric()).any(|w| w == "return" || w == "break"))
+    };
+    let compared = if is(&LOOP, line) && !is(&EQUAL, line) { line + 1 } else { line };
+    is(&EQUAL, compared)
+        && (is(&ASKED, compared)
+            || (is(&LOOP, compared.saturating_sub(1)) || is(&LOOP, compared)) && (compared..compared + 3).any(stops))
 }
 
 fn read(base: &Path, file: &str) -> Option<Vec<String>> {
@@ -109,7 +160,7 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{matched, without_texts};
+    use super::{matched, searches, without_texts};
 
     #[test]
     fn texts_are_left_out_and_code_stays() {
@@ -123,6 +174,24 @@ mod tests {
             ("s = `https://x.y/${key}` + é", "s = `…` + é"),
         ] {
             assert_eq!(without_texts(code), shown);
+        }
+    }
+
+    #[test]
+    fn a_search_through_a_list_is_seen() {
+        let found = |code: &str, line: u32| searches(&code.lines().map(String::from).collect::<Vec<_>>(), line);
+        let python = "for c in customers:\n    if c['id'] == id:\n        return c\n";
+        assert!(found(python, 1) && found(python, 2) && !found(python, 3));
+        assert!(found("for _, c := range list {\n\tif c.ID == id {\n\t\treturn &c", 2));
+        assert!(found("return next((c for c in items if c.id == id), None)", 1));
+        assert!(found("return items.find((item) => item.id === id);", 1));
+        for other in [
+            "for c in items:\n    if c.id == id:\n        total += 1\n        n += 1\n",
+            "x = items.find('name')",
+            "while a == b:\n    a = step(a)",
+            "for i in range(n):\n    t = (t * 31 + i) % m\nreturn t",
+        ] {
+            assert!(!found(other, 1) && !found(other, 2), "{other}");
         }
     }
 

@@ -1,6 +1,6 @@
 # Fast Anything
 
-Find what is slow in a real command, test a fix in a private copy and ship a verified patch.
+Find slow code, understand why it is slow and check that your edit made it faster.
 
 ```sh
 cargo install fast-anything
