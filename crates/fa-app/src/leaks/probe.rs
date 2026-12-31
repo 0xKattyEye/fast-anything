@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use fa_sys::proc::{Command, End, Running};
 use serde::Deserialize;
 
+use super::Site;
 use super::job::{Job, Runtime, Target, Work, is_python};
-use super::{Request, Site};
 use crate::{Progress, paths, service};
 
 const NODE_PROBE: &str = include_str!("../../rt/leaks.mjs");
@@ -152,7 +152,9 @@ fn unavailable() -> anyhow::Error {
 }
 
 impl Monitor {
-    fn start(worker: &Path, cwd: &Path, pid: u32) -> Result<Monitor> {
+    fn start(cwd: &Path, pid: u32) -> Result<Monitor> {
+        // This program answers `--engine --resident PID` itself.
+        let worker = std::env::current_exe().context("Cannot find the program fast itself")?;
         let mut worker = Command::new(worker, cwd)
             .args(["--engine", "--resident", &pid.to_string()])
             .pipe_stdin()
@@ -287,14 +289,7 @@ impl Served<'_> {
     }
 }
 
-pub(super) fn run(
-    job: &Job,
-    request: &Request,
-    state: &Path,
-    tree: &Path,
-    until: Instant,
-    progress: Progress,
-) -> Result<Run> {
+pub(super) fn run(job: &Job, state: &Path, tree: &Path, until: Instant, progress: Progress) -> Result<Run> {
     let scenario = match &job.work {
         Work::Function { target, program } => {
             return function(target, program, job.runtime, state, tree, until);
@@ -317,7 +312,7 @@ pub(super) fn run(
             env.push(("PYTHONPATH", joined));
         }
         return service::with_server(launch(scenario, &env), |live| {
-            served.exercise(live, Source::Monitor(Box::new(Monitor::start(request.worker, tree, live.pid)?)))
+            served.exercise(live, Source::Monitor(Box::new(Monitor::start(tree, live.pid)?)))
         });
     }
     // The same server, with the probe loaded before its own code.

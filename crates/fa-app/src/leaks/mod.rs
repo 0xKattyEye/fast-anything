@@ -2,7 +2,6 @@
 //! identical batches. Node and Python are read by a small probe inside them, any other server by the
 //! operating system's counters.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
@@ -16,6 +15,7 @@ pub use analysis::{Analysis, BATCHES, Status, analyze, threshold_bytes};
 pub use job::{FILE, Runtime, is_target};
 
 use crate::Progress;
+use crate::page::{Page, Row, Tone};
 use crate::session::Session;
 use crate::vault::{Taken, Vault};
 
@@ -31,8 +31,6 @@ pub struct Request<'a> {
     pub timeout: Option<u64>,
     /// Read the server's process counters, even for Node and Python.
     pub resident: bool,
-    /// The program that has `--resident`.
-    pub worker: &'a Path,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +127,7 @@ fn measure(vault: &Vault, taken: &Taken, request: &Request, until: Instant, prog
         ensure!(Instant::now() < until, "Memory check timed out.");
         progress(&format!("{label} · fresh process {i} / 2"));
         let tree = vault.copy(&session, &format!("pass-{i}"))?;
-        let run = probe::run(&job, request, &taken.state, &tree, until, progress)?;
+        let run = probe::run(&job, &taken.state, &tree, until, progress)?;
         let (signature, counter) = first.get_or_insert_with(|| (run.signature.clone(), run.counter.clone()));
         if *signature != run.signature {
             bail!("Results changed across fresh processes. Use the same deterministic workload for both runs.");
@@ -230,52 +228,58 @@ fn combine(mode: Mode, runtime: Runtime, calls: usize, counter: Option<String>, 
     }
 }
 
-/// The report as text.
-pub fn render(report: &Report) -> String {
+/// The report as a screen.
+pub fn page(report: &Report) -> Page {
     let resident = report.runtime == Runtime::Resident;
     let measure = match report.runtime {
-        Runtime::Resident if report.counter.as_deref() == Some("private") => "Current private committed memory",
-        Runtime::Resident => "Current resident memory (RSS)",
-        Runtime::Node => "JS heap and external memory after garbage collection",
+        Runtime::Resident if report.counter.as_deref() == Some("private") => {
+            "Private memory of the server process, as the operating system counts it"
+        }
+        Runtime::Resident => "Resident memory of the server process, as the operating system counts it",
+        Runtime::Node => "JavaScript heap and external memory after garbage collection",
         Runtime::Python => "Python traced allocations after garbage collection",
     };
     let unit = unit(report.mode);
+    let mut p = Page::new("");
+    let (tone, verdict) = match report.status {
+        Status::Growth if resident => (Tone::Bad, "Process memory keeps growing"),
+        Status::Growth => (Tone::Bad, "Possible memory leak"),
+        Status::Stable => (Tone::Good, "No sustained growth seen"),
+        Status::Inconclusive => (Tone::Warn, "The memory trend is uncertain"),
+    };
+    p.verdict(tone, verdict);
+    p.say(Tone::Plain, &report.reason);
     let calls = report.calls_per_batch;
-    let mut lines = vec![
-        match report.status {
-            Status::Growth if resident => "Process memory growth",
-            Status::Growth => "Possible memory leak",
-            Status::Stable => "No sustained growth observed",
-            Status::Inconclusive => "Memory trend uncertain",
-        }
-        .to_string(),
-        report.reason.clone(),
-        format!(
-            "2 fresh processes · 10 measured batches each · {calls} {unit}{} per batch",
-            if calls == 1 { "" } else { "s" }
-        ),
-        measure.to_string(),
-    ];
-    for (i, pass) in report.passes.iter().enumerate() {
-        let at = |point: Option<&Point>| size(point.map_or(0.0, |p| p.bytes as f64));
-        let status = format!("{:?}", pass.analysis.status).to_lowercase();
-        lines.push(format!(
-            "Run {}   {} → {}   {status}",
-            i + 1,
-            at(pass.checkpoints.first()),
-            at(pass.checkpoints.last())
-        ));
-    }
+    let calls = format!("{calls} {unit}{}", if calls == 1 { "" } else { "s" });
+    p.say(Tone::Quiet, format!("2 fresh processes, {BATCHES} batches of {calls} each. {measure}."));
+    let every = report.passes.iter().flat_map(|pass| pass.checkpoints.iter().map(|point| point.bytes));
+    let low = every.clone().min().unwrap_or(0);
+    let span = (every.max().unwrap_or(0) - low).max(report.threshold_bytes).max(1);
+    let rows = report.passes.iter().enumerate().map(|(i, pass)| {
+        let at = |point: Option<&Point>| size(point.map_or(0.0, |point| point.bytes as f64));
+        let graph: String = pass
+            .checkpoints
+            .iter()
+            .filter_map(|point| "▁▂▃▄▅▆▇█".chars().nth(usize::try_from((point.bytes - low) * 8 / (span + 1)).ok()?))
+            .collect();
+        let memory = format!("{} → {}", at(pass.checkpoints.first()), at(pass.checkpoints.last()));
+        Row::new([format!("Run {}", i + 1), graph, memory])
+    });
+    p.rows(rows);
     if report.status == Status::Growth {
-        lines.push(format!("Estimated growth per {unit}   {}", size(report.bytes_per_call)));
+        p.fact("Growth", format!("about {} per {unit}", size(report.bytes_per_call)));
         if !report.sites.is_empty() {
-            lines.push("Allocation sites seen in both runs".to_string());
-            let places = report.sites.iter().take(4);
-            lines.extend(places.map(|s| format!("  {}:{}   {}", s.file, s.line, size(s.bytes as f64))));
+            p.head_of("Where to look", "allocated in both runs");
+            let row = |s: &Site| {
+                Row::new([format!("{}:{}", s.file, s.line), s.name.clone().unwrap_or_default(), size(s.bytes as f64)])
+            };
+            p.rows(report.sites.iter().take(6).map(row));
         } else if !resident {
-            lines
-                .push("No common allocation site was captured. Inspect retained references in the tested path.".into());
+            p.say(
+                Tone::Quiet,
+                "No allocation place was seen in both runs. Look at what keeps references on this path.",
+            );
         }
     }
-    lines.join("\n")
+    p
 }

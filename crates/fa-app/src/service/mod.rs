@@ -15,6 +15,7 @@ pub(crate) use http::{Client, Failure};
 pub use scenario::{Expect, FILE, Route, Scenario, read};
 pub(crate) use server::{Launch, Live, with_server};
 
+use crate::page::{Page, Row, Tone};
 use crate::{Progress, sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,28 +132,24 @@ pub fn driver(args: &[String]) -> i32 {
     }
 }
 
-/// The report as text. `details` adds the checksum.
-pub fn render(report: &Report, details: bool) -> String {
-    let times = |l: &Latencies| format!("median {:.2} ms · p95 {:.2} ms", l.median_ms, l.p95_ms);
-    let mut lines = vec![
-        format!(
-            "Local service · {} checked requests · {:.1} req/s",
-            report.latencies.requests, report.requests_per_second
-        ),
-        format!("{} · {} concurrent", times(&report.latencies), report.concurrency),
-        format!(
-            "Ready in {:.0} ms · {} warmup iterations · {} measured",
-            report.startup_ms, report.warmup, report.iterations
-        ),
-    ];
-    lines.extend(
-        report
-            .routes
-            .iter()
-            .map(|r| format!("  {} {} · HTTP {} · {}", r.method, r.name, r.status, times(&r.latencies))),
-    );
-    if details {
-        lines.push(format!("SHA-256 {}", report.checksum));
+/// The report as a screen, under its closing sentence.
+pub fn page(report: &Report, summary: &str) -> Page {
+    let mut p = Page::new("");
+    p.verdict(Tone::Plain, summary);
+    let ms = |time: f64| format!("{time:.2} ms");
+    let requests = report.latencies.requests;
+    p.fact("Requests", format!("{requests} checked, {} at a time", report.concurrency));
+    p.fact("Throughput", format!("{:.1} requests a second", report.requests_per_second));
+    p.fact("Ready after", format!("{:.0} ms", report.startup_ms));
+    let row = |name: String, status: String, l: &Latencies| Row::new([name, status, ms(l.median_ms), ms(l.p95_ms)]);
+    let mut rows: Vec<Row> = report
+        .routes
+        .iter()
+        .map(|r| row(format!("{} {}", r.method, r.name), r.status.to_string(), &r.latencies))
+        .collect();
+    if report.routes.len() > 1 {
+        rows.push(row("All requests".into(), String::new(), &report.latencies));
     }
-    lines.join("\n")
+    p.table(&["Request", "Status", "Median", "95th percentile"], rows);
+    p
 }
