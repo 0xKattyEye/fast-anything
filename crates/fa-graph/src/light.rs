@@ -387,7 +387,13 @@ impl Walker<'_> {
             loops: scan
                 .loops
                 .iter()
-                .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone(), polls: l.kind == LoopKind::While || l.exits_early })
+                .map(|l| LoopInfo {
+                    line: l.line,
+                    end_line: l.end_line,
+                    depth: l.depth,
+                    over: l.over.clone(),
+                    polls: l.kind == LoopKind::While || l.exits_early,
+                })
                 .collect(),
             smells: evaluate(&scan, &ctx),
             // Unjudged: an unknown effect keeps the function from counting as pure.
