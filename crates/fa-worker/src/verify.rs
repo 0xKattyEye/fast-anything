@@ -61,14 +61,12 @@ fn crowded(state: &Path, free: Option<u64>) -> bool {
     peak.zip(free).is_some_and(|(peak, free)| peak.saturating_mul(2) > free)
 }
 
-fn checks(p: &Project, tree: &Path, build: &[String]) -> Result<(Vec<String>, Option<TestCount>)> {
+fn checks(p: &Project, tree: &Path) -> Result<(Vec<String>, Option<TestCount>)> {
     let c = &p.config.checks;
     let timeout = check_limit(p);
-    let native = (!build.is_empty()).then(|| Cmd::Argv(build.to_vec()));
     let mut passed = Vec::new();
     let mut count = None;
     let commands = [
-        ("target build", native.as_ref(), false),
         ("build", c.build.as_ref(), false),
         ("lint", c.lint.as_ref(), false),
         ("typecheck", c.typecheck.as_ref(), false),
@@ -321,7 +319,7 @@ fn valid_group(r: &Request, whole: bool) -> bool {
     if r.additional.is_empty() {
         return true;
     }
-    if r.additional.len() > 7 || !r.build.is_empty() {
+    if r.additional.len() > 7 {
         return false;
     }
     let file = |s: &SymbolRef| s.name == "[workload]" && s.line == 1;
@@ -405,27 +403,26 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     // The two checkouts are independent, so their checks run side by side. A failure there may only
     // come from sharing the machine (a fixed port, a lock file, memory): it counts once it fails
     // again on its own, in the old order. Two builds that do not fit in memory together take turns.
-    let build: &[String] = if r.op == "guard" { &[] } else { &r.build };
     // Validate the candidate before either checkout starts building in parallel.
-    portable::check_trial_cargo(&r.candidate, p.config.checks.build.as_ref(), w, build)?;
+    portable::check_trial_cargo(&r.candidate, p.config.checks.build.as_ref(), w)?;
     Events.step("Baseline checks");
     let candidate_checks = || {
         Events.step("Candidate checks");
-        checks(p, &r.candidate, build)
+        checks(p, &r.candidate)
     };
     let (original, candidate) = if crowded(&r.state, fa_sys::memory::free()) {
-        (checks(p, &r.base, &[]), Ok(candidate_checks()))
+        (checks(p, &r.base), Ok(candidate_checks()))
     } else {
         std::thread::scope(|scope| {
             let other = scope.spawn(candidate_checks);
-            (checks(p, &r.base, &[]), other.join())
+            (checks(p, &r.base), other.join())
         })
     };
     let (_, original_tests) = match original {
         Ok(done) => done,
         Err(_) => {
             Events.step("Baseline checks");
-            match checks(p, &r.base, &[]) {
+            match checks(p, &r.base) {
                 Ok(done) => done,
                 // It says nothing about the edit: the project as it was does not pass here either.
                 Err(e) if r.op == "verify" => {
@@ -439,7 +436,7 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         Ok(Ok(done)) => done,
         _ => {
             Events.step("Candidate checks");
-            match checks(p, &r.candidate, build) {
+            match checks(p, &r.candidate) {
                 Ok(done) => done,
                 // The same command has just passed on the original. A failure here is a change in
                 // behavior, not a comparison that could not run. The output stays out of the reason.
@@ -811,8 +808,6 @@ mod tests {
         assert!(!valid_group(&r, true));
         r.whole = false;
         assert!(valid_group(&r, false));
-        r.build.push("cargo".into());
-        assert!(!valid_group(&r, false));
     }
 
     #[test]

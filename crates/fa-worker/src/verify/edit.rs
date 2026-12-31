@@ -15,11 +15,10 @@ pub(super) fn check(
     // Extra files, ports, resource comparisons and regression guards need their normal trials.
     let single_source = r.op == "verify"
         && !r.goal.resource()
-        && r.build.is_empty()
         && scope.len() == 1
         && r.diff.lines().filter(|l| l.starts_with("diff --git ")).count() == 1;
     // The coordinator names every file of an edit to the whole command, so all of them can be read.
-    let listed = whole && r.op == "verify" && !r.goal.resource() && r.build.is_empty() && !r.paths.is_empty();
+    let listed = whole && r.op == "verify" && !r.goal.resource() && !r.paths.is_empty();
     if whole && !single_source && !listed {
         return Ok(false);
     }

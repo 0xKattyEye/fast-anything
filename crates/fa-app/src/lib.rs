@@ -1,20 +1,32 @@
 //! Fast Anything: finds slow code, explains it with evidence, and measures whether an edit helped.
 
+pub mod answer;
 pub mod cause;
+pub mod check;
+pub mod code;
+pub mod commands;
 pub mod dependencies;
+pub mod engine;
+pub mod environment;
 pub mod findings;
 pub mod git;
 pub mod kinds;
 pub mod languages;
+pub mod libraries;
+pub mod limits;
 pub mod lock;
+pub mod options;
 pub mod paths;
 pub mod private;
+pub mod problems;
+pub mod profile;
 pub mod scan;
 pub mod session;
 pub mod sha256;
 pub mod snapshot;
 pub mod vault;
 pub mod words;
+pub mod worker;
 
 /// Says what is going on now, in a few words.
 pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/fa-worker"]
+default-members = ["crates/fa-app"]
 
 [workspace.package]
 version = "4.5.1"
@@ -21,6 +21,8 @@ fa-lang-node = { path = "crates/fa-lang-node" }
 fa-detect = { path = "crates/fa-detect" }
 fa-measure = { path = "crates/fa-measure" }
 fa-proof = { path = "crates/fa-proof" }
+fa-profiles = { path = "crates/fa-profiles" }
+fa-worker = { path = "crates/fa-worker" }
 # external (one version for the whole workspace)
 anyhow = "1.0.105"
 serde = { version = "1.0.230", features = ["derive"] }

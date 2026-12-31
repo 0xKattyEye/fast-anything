@@ -193,36 +193,6 @@ pub fn blood_named_entry(argv: &[String]) -> Option<String> {
     blood_entry(argv).flatten().map(|at| argv[at].clone())
 }
 
-/// A `blood build` command that builds `entry` instead of the program's own.
-pub fn blood_other_entry(argv: &[String], entry: &str) -> Option<Vec<String>> {
-    let mut build = argv.to_vec();
-    match blood_entry(argv)? {
-        Some(at) => build[at] = entry.to_owned(),
-        None => build.insert(2, entry.to_owned()),
-    }
-    Some(build)
-}
-
-/// A `blood build` command without optimization, the only kind in which `dbg` still writes.
-pub fn blood_dev(argv: &[String]) -> Option<Vec<String>> {
-    blood_entry(argv)?;
-    let mut build = Vec::with_capacity(argv.len() + 1);
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
-        match a.split('=').next().unwrap_or_default() {
-            "--release" | "--dev" => {}
-            "--opt" | "--lto" | "--pgo" => {
-                if !a.contains('=') {
-                    it.next();
-                }
-            }
-            _ => build.push(a.clone()),
-        }
-    }
-    build.push("--dev".to_owned());
-    Some(build)
-}
-
 /// `swift run ...` split into the build and the program it runs: `(build argv, program argv)`.
 /// None when the product is not named, an option is not known, or SwiftPM does not say where it
 /// puts the program inside the package.
@@ -424,12 +394,9 @@ pub fn with_lines(build: &[String]) -> Option<Vec<String>> {
 
 /// A trial or historical revision can have different Cargo configuration
 /// from the baseline. Resolve paths in the tree that will run Cargo.
-pub(super) fn check_trial_cargo(tree: &Path, build: Option<&Cmd>, w: &Workload, extra: &[String]) -> Result<()> {
+pub(super) fn check_trial_cargo(tree: &Path, build: Option<&Cmd>, w: &Workload) -> Result<()> {
     if let Some(Cmd::Argv(args)) = build {
         cargo::check_lock(tree, args)?;
-    }
-    if !extra.is_empty() {
-        cargo::check_lock(tree, extra)?;
     }
     // Include the two output overrides added by configure for unsplit runs.
     if w.cwd.is_none()
@@ -726,12 +693,12 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
         "custom cwd, environment or driver uses whole-workload validation"
     );
     Events.step(&format!("Profiling with the {name} adapter"));
-    let bin = std::env::current_exe()?.with_file_name(if cfg!(windows) { "fa-profiler.exe" } else { "fa-profiler" });
     // The Rust profiler rebuilds the program with timers: it needs the project's own build command
     // when the workload is the built program, and time for a first build of the dependencies.
     let (build, cargo_lock) =
         if rust { rust_profile_build(&r.base, args, workload_build)? } else { Default::default() };
-    let out = fa_sys::proc::Command::new(bin, &r.base)
+    let out = fa_sys::proc::Command::new(std::env::current_exe()?, &r.base)
+        .args([crate::ENGINE, "--profiler"])
         .envs(p.tree_env(&r.base))
         .env("FAST_ANYTHING_BUILD", build)
         .env("FAST_ANYTHING_CARGO_LOCK", cargo_lock.as_os_str())
@@ -785,7 +752,7 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     if cargo::run_at(&argv(w)).is_some() {
         notes.push("Timing includes Cargo and any compilation it performs. To time only the program, set checks.build in fast.toml and run the resulting executable.".into());
     }
-    let data = if r.whole || (r.portable_target && deep(w) && w.profile.is_none()) {
+    let data = if r.whole {
         Value::Null
     } else {
         match collector(p, w, r, &args, sample.sample.wall_s) {
@@ -1046,21 +1013,6 @@ mod tests {
         ] {
             assert!(blood_run(&s(whole)).is_none(), "{whole:?}");
         }
-    }
-
-    #[test]
-    fn a_blood_probe_is_built_from_the_programs_own_command() {
-        let own = s(&["blood", "build", "-o", "bin/app", "--opt", "3", "shop.main", "--release", "--lto=thin"]);
-        assert_eq!(
-            blood_other_entry(&own, "fa_v5.main").unwrap(),
-            s(&["blood", "build", "-o", "bin/app", "--opt", "3", "fa_v5.main", "--release", "--lto=thin"])
-        );
-        assert_eq!(blood_dev(&own).unwrap(), s(&["blood", "build", "-o", "bin/app", "shop.main", "--dev"]));
-        assert_eq!(
-            blood_other_entry(&s(&["blood", "build", "-o", "app"]), "fa_v5.main").unwrap(),
-            s(&["blood", "build", "fa_v5.main", "-o", "app"])
-        );
-        assert!(blood_dev(&s(&["cargo", "build"])).is_none());
     }
 
     #[test]
@@ -1364,17 +1316,16 @@ mod tests {
         let mut build = s(&["cargo", "build", "--target-dir=target", "--config=.cargo/check.toml"]);
         let program = Workload::new("app", Cmd::Argv(s(&["target/debug/app"])));
         let cmd = Cmd::Argv(build.clone());
-        check_trial_cargo(&base, Some(&cmd), &program, &[]).unwrap();
-        assert!(check_trial_cargo(&trial, Some(&cmd), &program, &[]).is_err());
-        assert!(check_trial_cargo(&trial, None, &program, &build).is_err());
+        check_trial_cargo(&base, Some(&cmd), &program).unwrap();
+        assert!(check_trial_cargo(&trial, Some(&cmd), &program).is_err());
         build.extend(s(&["--config", "resolver.lockfile-path='local/Cargo.lock'"]));
-        check_trial_cargo(&trial, Some(&Cmd::Argv(build)), &program, &[]).unwrap();
+        check_trial_cargo(&trial, Some(&Cmd::Argv(build)), &program).unwrap();
         let run = s(&["cargo", "run", "--config=.cargo/check.toml", "--bin=app"]);
         let mut cfg = Config { workloads: vec![Workload::new("app", Cmd::Argv(run))], ..Default::default() };
         configure(&mut cfg, &Request { base, ..Default::default() }).unwrap();
         assert!(cfg.checks.build.is_none());
-        assert!(check_trial_cargo(&trial, None, &cfg.workloads[0], &[]).is_err());
-        check_trial_cargo(&trial, Some(&Cmd::Argv(s(&["other", "--config=missing"]))), &program, &[]).unwrap();
+        assert!(check_trial_cargo(&trial, None, &cfg.workloads[0]).is_err());
+        check_trial_cargo(&trial, Some(&Cmd::Argv(s(&["other", "--config=missing"]))), &program).unwrap();
         assert!(!project.path().join("shared").exists());
     }
 

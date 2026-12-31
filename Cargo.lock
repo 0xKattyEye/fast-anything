@@ -160,6 +160,7 @@ version = "4.5.1"
 dependencies = [
  "anyhow",
  "fa-sys",
+ "fa-worker",
  "fastrand",
  "rayon",
  "regex",
@@ -337,6 +338,7 @@ dependencies = [
  "fa-lang-node",
  "fa-lang-python",
  "fa-measure",
+ "fa-profiles",
  "fa-proof",
  "fa-stats",
  "fa-sys",

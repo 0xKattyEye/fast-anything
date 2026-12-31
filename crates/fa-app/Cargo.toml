@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 fa-sys.workspace = true
+fa-worker.workspace = true
 fastrand.workspace = true
 rayon.workspace = true
 regex.workspace = true

@@ -90,13 +90,7 @@ pub fn name(kind: &str) -> String {
         "await-in-loop" => "Await inside a loop",
         "io-in-loop" => "I/O inside a loop",
         "workload" => "Whole command",
-        _ => {
-            let words = crate::words::plain(kind);
-            let mut letters = words.chars();
-            return letters
-                .next()
-                .map_or(String::new(), |first| first.to_uppercase().collect::<String>() + letters.as_str());
-        }
+        _ => return crate::words::sentence(&crate::words::plain(kind)),
     }
     .to_string()
 }

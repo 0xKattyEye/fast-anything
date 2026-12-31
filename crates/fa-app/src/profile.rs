@@ -1,0 +1,175 @@
+//! Fits a function profile from another language's profiler, or from the person's own, into the scan: only
+//! functions of the project, the costly ones first, each with the slow pattern it holds.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::cause::costly;
+use crate::scan::{Hot, Issue, Level, Location, Pattern, Scan, Symbol};
+use crate::{git, kinds, languages, paths, words};
+
+/// The project's source files in a copy: what Git has, without tests, settings and installed code.
+pub fn sources(base: &Path) -> Result<Vec<String>> {
+    let files = git::run(base, &["ls-files", "-z"])?;
+    Ok(files.split('\0').filter(|file| !file.is_empty() && !languages::is_protected(file)).map(String::from).collect())
+}
+
+fn is_text(base: &Path, file: &str) -> bool {
+    let start = || -> Result<Vec<u8>> {
+        let mut start = Vec::new();
+        std::fs::File::open(paths::safe(base, file)?)?.take(8192).read_to_end(&mut start)?;
+        Ok(start)
+    };
+    start().is_ok_and(|start| !start.contains(&0))
+}
+
+fn plain(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    file.strip_prefix("./").map(String::from).unwrap_or(file)
+}
+
+/// `scenario` is a file of ours that describes the workload, so it is not a source of the project.
+pub fn integrate(scan: &mut Scan, base: &Path, scenario: Option<&str>) -> Result<()> {
+    if scan.level == Level::Replay {
+        return Ok(());
+    }
+    for note in &mut scan.notes {
+        if let Some(why) = note.strip_prefix("Using whole-workload evidence. ") {
+            *note = format!("No function was timed: {why}");
+        }
+    }
+    let files = sources(base)?;
+    let named: HashSet<String> = scan.profile_argv.iter().map(|word| plain(word)).collect();
+    let scenario = scenario.map(plain);
+    let mut seen = BTreeSet::new();
+    scan.files = 0;
+    for file in &files {
+        let known = languages::of(file);
+        let is_source = if named.contains(file) { is_text(base, file) } else { known.is_some() };
+        if is_source && scenario.as_deref() != Some(file) {
+            scan.files += 1;
+            seen.extend(known.map(|language| language.id.to_string()));
+        }
+    }
+
+    let files: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut texts: HashMap<String, bool> = HashMap::new();
+    let mut rows: Vec<(Hot, bool, Vec<Pattern>)> = Vec::new();
+    for row in std::mem::take(&mut scan.functions) {
+        let path = Path::new(&row.file);
+        let file = plain(&path.strip_prefix(base).unwrap_or(path).to_string_lossy());
+        let known = !row.name.is_empty() && files.contains(file.as_str());
+        if !known || !*texts.entry(file.clone()).or_insert_with(|| is_text(base, &file)) {
+            continue;
+        }
+        let share = row.share.unwrap_or(if scan.seconds > 0.0 { row.own / scan.seconds } else { 0.0 });
+        seen.extend(languages::of(&file).map(|language| language.id.to_string()));
+        let hot = Hot {
+            symbol: Symbol { file, name: row.name, line: row.line.unwrap_or(1) },
+            own: row.own,
+            total: row.total.unwrap_or(row.own),
+            share: share.clamp(0.0, 1.0),
+            lines: row.lines.filter(|lines| !lines.is_empty()),
+            calls: row.calls,
+            pure: row.portable,
+            known: true,
+            ..Hot::default()
+        };
+        rows.push((hot, row.spans, row.smells));
+    }
+    scan.languages = seen.into_iter().collect();
+    if rows.is_empty() {
+        // Nothing was timed below the command, so no file is named: that would be a guess.
+        scan.level = Level::Workload;
+        scan.hot.clear();
+        return Ok(());
+    }
+    rows.sort_by(|a, b| b.0.own.total_cmp(&a.0.own));
+    scan.level = Level::Profile;
+    scan.probes = 1;
+    scan.symbols = rows.len() as u64;
+    // Functions with little time of their own follow when the work below them is spread over many.
+    let mut at = 0;
+    rows.retain(|(_, spans, _)| {
+        at += 1;
+        at <= 40 || *spans
+    });
+    // The worker names waiting from its own timings: those functions are not costs of computing as well.
+    let waits =
+        |symbol: &Symbol| scan.issues.iter().any(|issue| issue.targets.iter().any(|target| target.same(symbol)));
+    let busy = rows.iter().filter(|(h, ..)| h.share >= 0.02 && !waits(&h.symbol)).take(8);
+    let issues: Vec<Issue> = busy.map(|(h, _, patterns)| issue(h, patterns)).collect();
+    scan.issues.extend(issues);
+    scan.issues.sort_by(|a, b| b.share.total_cmp(&a.share));
+    scan.hot = rows.into_iter().map(|(hot, ..)| hot).collect();
+    Ok(())
+}
+
+/// A slow pattern in a measured function names the cost and points at its line.
+fn issue(h: &Hot, patterns: &[Pattern]) -> Issue {
+    let structural: Vec<Pattern> = patterns.iter().filter(|p| kinds::is_structural(&p.kind)).cloned().collect();
+    let found = costly(h, &structural);
+    let kind = found.first().map_or("hot-compute", |pattern| pattern.kind.as_str());
+    Issue {
+        id: format!("cpu:{}", h.symbol.id()),
+        kind: kind.into(),
+        title: format!("{} · {} measured self time", h.symbol.name, words::percent_1(h.share)),
+        targets: vec![h.symbol.clone()],
+        share: h.share,
+        locations: found
+            .iter()
+            .map(|pattern| Location {
+                file: h.symbol.file.clone(),
+                line: pattern.line,
+                end_line: pattern.line,
+                note: format!("{}: {}", words::plain(&pattern.kind), pattern.detail),
+            })
+            .collect(),
+        ..Issue::default()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::scan::Row;
+
+    #[test]
+    fn rows_of_a_profiler_become_functions_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(base.join("app.go"), "package main\n").unwrap();
+        std::fs::write(base.join("blob.go"), "a\0b").unwrap();
+        git::run(base, &["init", "-q"]).unwrap();
+        git::run(base, &["add", "."]).unwrap();
+        let row =
+            |file: &str, name: &str, own: f64| Row { file: file.into(), name: name.into(), own, ..Row::default() };
+        let mut slow = row(&base.join("app.go").to_string_lossy(), "slow", 0.6);
+        slow.smells = vec![Pattern { kind: "nested-loop".into(), line: 7, detail: "two loops".into() }];
+        let wait = Symbol { file: "app.go".into(), name: "wait".into(), line: 1 };
+        let mut scan = Scan {
+            level: Level::Workload,
+            seconds: 1.0,
+            notes: vec!["Using whole-workload evidence. no profiler".into()],
+            functions: vec![
+                row("./app.go", "wait", 0.3),
+                slow,
+                row("lib/x.go", "gone", 0.1),
+                row("blob.go", "bin", 0.1),
+            ],
+            issues: vec![Issue { kind: "idle-wait".into(), share: 0.3, targets: vec![wait], ..Issue::default() }],
+            ..Scan::default()
+        };
+        integrate(&mut scan, base, None).unwrap();
+        assert_eq!(scan.level, Level::Profile);
+        assert_eq!(scan.hot.iter().map(|h| h.symbol.id()).collect::<Vec<_>>(), ["app.go::slow", "app.go::wait"]);
+        assert_eq!(scan.issues.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(), ["nested-loop", "idle-wait"]);
+        assert_eq!(scan.issues[0].locations[0].line, 7);
+        assert_eq!((scan.languages, scan.files), (vec!["go".to_string()], 2));
+        assert_eq!(scan.notes, ["No function was timed: no profiler"]);
+    }
+}
