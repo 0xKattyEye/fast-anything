@@ -13,59 +13,40 @@ import {
 } from './terminal.js';
 import type { Command, Options } from './model.js';
 
-const jobs: Partial<Record<Command, string>> = {
-  check: 'Check the project',
-  scan: 'Profile the workload',
-  scale: 'Measure growth with input size',
-  verify: 'Verify a change',
-  go: 'Test optimizations',
-  size: 'Inspect build size',
-  optimize: 'Optimize the workload',
-  guard: 'Compare revisions',
-  investigate: 'Find a regression',
-  leaks: 'Check memory growth',
-  service: 'Measure the service',
-  resources: 'Measure resource use',
-  noise: 'Measure run-to-run noise',
-  prepare: 'Prepare a copy',
-  doctor: 'Check installed tools',
-  apply: 'Apply a patch',
-  undo: 'Restore the original files',
-};
-const objectives = {
-  memory: 'Reduce peak memory',
-  cpu: 'Reduce CPU time',
-  gpu: 'Reduce GPU time',
-  vram: 'Reduce video memory',
-  speed: 'Make it faster',
-  balanced: 'Balance time and memory',
-  size: 'Find lossless savings',
-  cost: 'Check delivery costs',
+const jobs: Record<Command, string> = {
+  find: 'Find what is slow',
+  explain: 'Explain a problem',
+  compare: 'Compare two versions',
+  check: 'Check your edit',
+  report: 'Write the report',
+  history: 'Read the saved runs',
+  init: 'Set up fast.toml',
+  languages: 'List the languages',
+  doctor: 'Check the installed tools',
 };
 export function activity(command: Command, o: Options) {
-  const label =
-    o.goal && ['optimize', 'go', 'verify'].includes(command) ? objectives[o.goal] : jobs[command];
-  return {
-    label,
-    budget:
-      command === 'optimize' && o.goal !== 'size' && o.goal !== 'cost' ? (o.budget ?? 300) : undefined,
-  };
+  const label = o.leaks
+    ? 'Check whether memory keeps growing'
+    : o.sizes
+      ? 'Measure growth with input size'
+      : o.scenario && command === 'find'
+        ? 'Measure the local service'
+        : o.findCommit
+          ? 'Find the commit that slowed it'
+          : o.noise
+            ? 'Measure how steady this machine is'
+            : o.plan || o.only || o.dryRun
+              ? 'Run the project checks'
+              : jobs[command];
+  return { label, budget: command === 'check' ? o.budget : undefined };
 }
 
-type Phase =
-  | 'Snapshot'
-  | 'Build'
-  | 'Map'
-  | 'Profile'
-  | 'Analyze'
-  | 'Edit'
-  | 'Check'
-  | 'Replay'
-  | 'Benchmark'
-  | 'Result';
+type Phase = 'Snapshot' | 'Build' | 'Map' | 'Profile' | 'Analyze' | 'Check' | 'Replay' | 'Benchmark';
 function phase(message: string): Phase | undefined {
   if (
-    /^(Snapshotting|Reading project|Saving the working|Creating the isolated|Package script)/i.test(message)
+    /^(Snapshotting|Reading project|Reading what changed|Making two copies|Saving the working|Creating the isolated|Package script)/i.test(
+      message,
+    )
   )
     return 'Snapshot';
   if (/^Building the (baseline|workload)/.test(message)) return 'Build';
@@ -80,7 +61,6 @@ function phase(message: string): Phase | undefined {
     return 'Profile';
   if (/^(analyzing |resolving generated|checking measured|reviewing the measured)/i.test(message))
     return 'Analyze';
-  if (/^(preparing |editor )/i.test(message)) return 'Edit';
   if (
     /^(checking patch|creating the verification|creating the reference|baseline checks|candidate checks|comparing observed|establishing clean|whole-workload comparison)/i.test(
       message,
@@ -92,7 +72,6 @@ function phase(message: string): Phase | undefined {
   )
     return 'Replay';
   if (/^(benchmark |measuring resources|resource run)/i.test(message)) return 'Benchmark';
-  if (/^a\d+ · (keep|rejected|inconclusive)/.test(message)) return 'Result';
 }
 const elapsed = (ms: number) =>
   ms < 60000

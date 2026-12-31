@@ -1,4 +1,4 @@
-import { amber, clip, ivory, mint, muted } from '../terminal.js';
+import { amber, clip, ivory, mint, muted, time } from '../terminal.js';
 import { commandLabel } from '../meta.js';
 import { printArg } from '../commands.js';
 import { age } from './format.js';
@@ -44,46 +44,26 @@ export function project({ v, w, details, add, prose, group }: Page) {
     }
     if (!v.actions?.length && !p.warnings.some((line) => /-- /.test(line))) {
       group('Examples');
-      const scan = '  fast scan ' + printArg('--') + ' ';
+      const scan = '  fast find ' + printArg('--') + ' ';
       add(scan + 'node bench.mjs\n' + scan + 'python main.py');
     }
     for (const line of p.warnings) prose(line, 2, amber);
   }
-  if (details && v.languageSupport && v.languageSupport.length > 1) {
-    group('Language · profiling · replay · tools on PATH');
-    for (const row of v.languageSupport)
-      add(
-        '  ' +
-          row.language.padEnd(13) +
-          { builtin: 'Built in', node: 'Node JS', custom: 'Custom' }[row.profile].padEnd(13) +
-          row.replay.padEnd(13) +
-          clip(row.onPath.join(', ') || '—', w - 43),
-      );
-    prose(
-      'Node JS refers to generated JavaScript. A PATH match alone does not confirm a working toolchain.',
-      2,
-    );
-  }
   if (v.tools) {
     group('Local tool checks');
     for (const [tool, ver] of Object.entries(v.tools))
-      add('  ' + (ver ? mint('✓') : muted('·')) + ' ' + tool.padEnd(13) + clip(ver ?? 'unavailable', w - 19));
+      add(
+        '  ' + (ver ? mint('✓') : muted('·')) + ' ' + tool.padEnd(13) + clip(ver ?? 'unavailable', w - 19),
+      );
   }
   if (v.history) {
     group('Sessions in this project');
     if (!v.history.length) prose('No measurements yet.');
     for (const h of v.history) {
-      const kept = h.verdict === 'verified' || h.verdict === 'applied';
-      const gain = kept && h.speedup ? '  ' + h.speedup.toFixed(2) + '× speed' : '';
       const when = age(h.created);
-      add(
-        '  ' +
-          muted(h.id) +
-          '  ' +
-          (kept ? mint(h.verdict + gain) : h.verdict === 'open' ? 'measured' : h.verdict) +
-          (when ? muted('  ·  ' + when) : ''),
-      );
+      add('  ' + muted(h.id) + '  ' + time(h.seconds) + (when ? muted('  ·  ' + when) : ''));
       add('    ' + clip(commandLabel(h.command), w - 6));
+      prose(h.verdict, 4, /^(?:Faster|Better)/.test(h.verdict) ? mint : muted);
     }
   }
 }

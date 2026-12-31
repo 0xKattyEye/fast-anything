@@ -58,7 +58,8 @@ const schema = z.strictObject({
   build: command.optional(),
   test: command.optional(),
   protect: z.array(relative).max(64).default([]),
-  suggest: z.array(relative).max(64).default([]),
+  // Up to 4.5.0 this listed files for automatic patches. Old policies stay valid.
+  suggest: z.array(relative).max(64).optional(),
   workloads: z.array(workload).min(1).max(8),
 });
 export type Policy = z.output<typeof schema>;

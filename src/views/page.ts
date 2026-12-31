@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { commandLabel } from '../meta.js';
-import type { Attempt, HotLine, View } from '../model.js';
+import type { HotLine, View } from '../model.js';
 import { bold, brandLine, clip, columns, faint, muted, pad, pct, width, wrap } from '../terminal.js';
 
 type Paint = (text: string) => string;
@@ -19,12 +19,6 @@ export type Page = {
   command(text: string, color?: Paint): void;
   /** A name in a narrow column and what is known about it. */
   fact(name: string, text: string, color?: Paint): void;
-  results: Attempt[];
-  win?: Attempt;
-  /** The one trial the page is about, if there is one. */
-  featured?: Attempt;
-  showTrials: boolean;
-  overview: boolean;
 };
 
 /** The lines of a function that take the time, with what is written there. */
@@ -33,12 +27,12 @@ export function hotLines(add: (line: string) => void, lines: HotLine[] | undefin
   const digits = Math.max(...lines.map((at) => String(at.line).length));
   for (const at of lines)
     add(
-      '  ' +
+      '     ' +
         pct(at.share).padStart(6) +
-        '   ' +
+        '  ' +
         muted(String(at.line).padStart(digits)) +
         '  ' +
-        clip(at.code ?? (at.call ? at.call + '()' : ''), w - digits - 15),
+        clip(at.code ?? (at.call ? at.call + '()' : ''), w - digits - 17),
     );
 }
 
@@ -81,27 +75,5 @@ export function page(v: View, details: boolean, guided: boolean): Page {
     .filter(Boolean)
     .join('  /  ');
   add('\n' + brandLine(context, w) + '\n');
-  const results = (v.attempts ?? (v.attempt ? [v.attempt] : [])).filter((a) => !v.busy || a.result);
-  const win = results.find((a) => a.id === v.winner);
-  const showTrials =
-    results.length > 0 && v.action !== 'diff' && v.action !== 'undo' && v.action !== 'apply';
-  const overview = showTrials && !details && !v.busy;
-  const featured = win ?? (results.length === 1 ? results[0] : undefined);
-  return {
-    v,
-    w,
-    details,
-    guided,
-    lines,
-    add,
-    prose,
-    group,
-    command,
-    fact,
-    results,
-    win,
-    featured,
-    showTrials,
-    overview,
-  };
+  return { v, w, details, guided, lines, add, prose, group, command, fact };
 }

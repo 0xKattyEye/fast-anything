@@ -23,19 +23,6 @@ const blocked = {
   output: 'The comparison needs unfiltered output or an observed file or state.',
   tests: 'The required tests or their previous coverage could not be confirmed.',
 };
-const withheld = {
-  disabled: 'The base policy enables measurements only.',
-  build: 'A separate build is required. Automatic changes are disabled for this workload.',
-  test: 'Set up a test command before requesting a patch.',
-  profile: 'Profiling could not identify a measured function on changed lines.',
-  scope: 'The profiled function falls outside the approved files.',
-  rule: 'No supported local rewrite with replay coverage was available.',
-  proof: 'The local trial lacked a verified win, complete replay or sufficient test evidence.',
-  identity: 'The measured source or proposed change could not be matched to the reviewed revision.',
-  recheck: 'The change did not clear every workload against the original baseline.',
-  incomplete: 'A second workload needs more evidence.',
-  execution: 'The trial could not finish. The pull request verdict still stands.',
-};
 const short = (sha: string) => sha.slice(0, 12);
 const change = (v?: number) => (v === undefined ? '—' : (v > 0 ? '+' : '') + pct(v));
 const value = (row: Row, v?: number) => (v === undefined ? '—' : quantity(v, row.unit));
@@ -104,7 +91,6 @@ export function headline(r: Review) {
   if (!d) return heading[r.status];
   const row = rowFor(r.checks, d.id, d.metric);
   if (!row) return heading[r.status];
-  const fix = r.suggestion?.status === 'verified' ? rowFor(r.suggestion.checks, d.id, d.metric) : undefined;
   return (
     names[d.metric] +
     ' rose from ' +
@@ -115,8 +101,7 @@ export function headline(r: Review) {
     change(row.change) +
     ') on ' +
     d.id +
-    '.' +
-    (fix ? ' The proposed patch measured ' + value(fix, fix.after) + '.' : '')
+    '.'
   );
 }
 
@@ -135,14 +120,7 @@ export function renderReview(r: Review, md = false, details = false) {
   else
     lines.push(brandLine('Pull request'), '', ...wrap(heading[r.status]).map((x) => '  ' + paint(bold(x))));
   const d = r.diagnosis;
-  const solution = r.suggestion;
-  const verified = solution?.status === 'verified' ? solution : undefined;
   if (d) para(headline(r));
-  if (verified)
-    para(
-      (md ? '**Verified patch ready for review.**' : 'Verified patch ready for review.') +
-        ' The submitted revision still fails. Nothing was applied.',
-    );
   const scope =
     code(short(r.baseline)) +
     ' → ' +
@@ -193,6 +171,7 @@ export function renderReview(r: Review, md = false, details = false) {
           ' of profiled self time' +
           (h.calls ? ' · ' + h.calls + ' calls' : ''),
       );
+    if (h?.cause) para(h.cause + '. ' + (h.try ?? ''));
   }
   for (const c of r.checks) {
     if (c.reason === 'inputs') continue;
@@ -209,35 +188,23 @@ export function renderReview(r: Review, md = false, details = false) {
     if (md)
       lines.push(
         '',
-        '| Metric | Base | Pull request | Change | Limit | Result |' + (verified ? ' With patch |' : ''),
-        '|:--|--:|--:|--:|--:|:--|' + (verified ? '--:|' : ''),
+        '| Metric | Base | Pull request | Change | Limit | Result |',
+        '|:--|--:|--:|--:|--:|:--|',
       );
     for (const row of c.rows) {
-      const fix = rowFor(verified?.checks, c.id, row.metric);
       const old = value(row, row.before),
         now = value(row, row.after);
       const status = label(row);
       if (md) {
         const result = row.status === 'regression' ? '**' + status + '**' : status;
         lines.push(
-          '| ' +
-            [
-              names[row.metric],
-              old,
-              now,
-              change(row.change),
-              limit(row),
-              result,
-              ...(fix ? [value(fix, fix.after)] : []),
-            ].join(' | ') +
-            ' |',
+          '| ' + [names[row.metric], old, now, change(row.change), limit(row), result].join(' | ') + ' |',
         );
       } else {
         const fields = [names[row.metric], status];
         if (row.before !== undefined && row.after !== undefined)
           fields.push(old + ' → ' + now + ' (' + change(row.change) + ')');
         if (row.limit !== undefined) fields.push('limit ' + limit(row));
-        if (fix?.after !== undefined) fields.push('patch ' + value(fix, fix.after));
         para(fields.join(' · '));
       }
     }
@@ -258,51 +225,6 @@ export function renderReview(r: Review, md = false, details = false) {
             ? ' Give each run more work, or measure on a quieter machine.'
             : ' Give each run more work or collect more runs.'),
       );
-  }
-  if (verified) {
-    title('Review the proposed change');
-    const p = verified.proof;
-    const hint =
-      verified.rule === 'stream-sum'
-        ? 'Add each value as it arrives, avoiding an intermediate array.'
-        : verified.rule === 'split-count'
-          ? 'Count separators without allocating a list of fields.'
-          : 'Built-in rewrite ' + code(verified.rule) + '.';
-    para(hint + ' See ' + code(source(r)! + '#L' + verified.line) + '.');
-    para(
-      p.recorded +
-        ' recorded calls replayed · ' +
-        p.heldOut +
-        ' held out · ' +
-        p.generated +
-        ' generated cases · ' +
-        p.caught +
-        '/' +
-        p.mutants +
-        ' planted errors caught.',
-    );
-    para(
-      'Every selected workload and test passed again against the original baseline. The patch results use fresh measurements.',
-    );
-    if (verified.saved) {
-      para(
-        'Review the patch at ' +
-          code(short(r.head)) +
-          ' and check it with ' +
-          code('git apply --check PATCH_FILE') +
-          ' before deciding whether to apply it.',
-      );
-      para('SHA-256 ' + code(verified.sha256));
-    } else
-      para(
-        'No patch file was saved. Use ' +
-          code('--patch FILE') +
-          ' when starting a new review to export a verified patch.',
-      );
-  } else if (solution?.status === 'withheld') {
-    title('No patch offered');
-    para(withheld[solution.reason]);
-    if (solution.checks) para(solution.checks.map((c) => c.id + ' · ' + c.status).join(' / '));
   }
   if (r.checks.some((c) => c.rows.length)) {
     para(
@@ -328,35 +250,28 @@ export function renderReview(r: Review, md = false, details = false) {
       para(
         'Each 95% interval describes the change from its paired baseline. Control noise is measured separately.',
       );
-      for (const [group, checks] of [
-        ['PR', r.checks],
-        ['Patch', verified?.checks ?? []],
-      ] as const) {
-        for (const c of checks) {
-          const entries = c.rows.filter(
-            (v) => v.low !== undefined && v.high !== undefined && v.noise !== undefined,
+      for (const c of r.checks) {
+        const entries = c.rows.filter(
+          (v) => v.low !== undefined && v.high !== undefined && v.noise !== undefined,
+        );
+        if (entries.length)
+          para(
+            c.id +
+              ' · ' +
+              entries
+                .map(
+                  (v) =>
+                    names[v.metric] +
+                    ' ' +
+                    change(v.low) +
+                    ' to ' +
+                    change(v.high) +
+                    ' (noise ' +
+                    pct(v.noise!) +
+                    ')',
+                )
+                .join(' · '),
           );
-          if (entries.length)
-            para(
-              group +
-                ' · ' +
-                c.id +
-                ' · ' +
-                entries
-                  .map(
-                    (v) =>
-                      names[v.metric] +
-                      ' ' +
-                      change(v.low) +
-                      ' to ' +
-                      change(v.high) +
-                      ' (noise ' +
-                      pct(v.noise!) +
-                      ')',
-                  )
-                  .join(' · '),
-            );
-        }
       }
       para('Target ' + code(r.base) + ' · Common ancestor ' + code(r.baseline) + ' · Head ' + code(r.head));
       para('Policy SHA-256 ' + code(r.policyHash));

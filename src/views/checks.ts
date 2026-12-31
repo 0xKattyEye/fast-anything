@@ -18,8 +18,6 @@ function previewFields(config: Options) {
     scenario: 'Service',
     focus: 'Function',
     inputs: 'Examples',
-    artifact: 'Files',
-    maxBytes: 'Size limit',
     base: 'Compare with',
     head: 'Revision',
     slowdown: 'Allowed slowdown',
@@ -48,18 +46,16 @@ function previewFields(config: Options) {
     else if (typeof value === 'boolean') text = value ? 'Yes' : 'No';
     else if (typeof value === 'string') text = arg(value);
     else if (key === 'growth' || key === 'slowdown') text = Number((value * 100).toPrecision(12)) + '%';
-    else if (key === 'maxBytes') text = value.toLocaleString('en-US') + ' bytes';
     else text = String(value) + (key === 'timeout' ? ' s' : '');
     return { name, text };
   });
 }
 
 export function checks({ v, add, prose, group }: Page) {
-  if (!v.check) return;
-  const check = v.check;
+  if (!v.plan) return;
+  const check = v.plan;
   const kinds = {
     resources: 'Resource use',
-    size: 'Build size',
     leaks: 'Memory growth',
     guard: 'Git comparison',
   };
@@ -94,9 +90,7 @@ export function checks({ v, add, prose, group }: Page) {
   if (check.status === 'preview') {
     add('');
     prose(
-      check.runsCode
-        ? 'Review the commands, project scripts and referenced files before running these checks.'
-        : 'Only file sizes will be read. No project commands are needed.',
+      'Review the commands, project scripts and referenced files before running these checks.',
       2,
       muted,
     );

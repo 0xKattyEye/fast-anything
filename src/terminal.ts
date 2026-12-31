@@ -121,7 +121,7 @@ export function sampleBar(share: number, w: number) {
 export function logo(context?: string, large = false, path?: string) {
   const w = width();
   const mode = logoMode(process.env, ansi, path !== undefined);
-  const label = context ?? 'Measure, optimize and verify';
+  const label = context ?? 'Find what is slow';
   const versionLabel = 'v' + version;
   const location = path ? '  ' + muted(clip(path, w - 4)) + '\n' : '';
   const caption = muted(versionLabel) + '   ' + ivory(clip(label, w - versionLabel.length - 7));

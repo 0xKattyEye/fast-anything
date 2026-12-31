@@ -1,8 +1,7 @@
-import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { hash } from '../system.js';
 import { renderReview } from './report.js';
 import { planReview, validSHA } from './revisions.js';
 import { review, type Review } from './review.js';
@@ -58,17 +57,6 @@ function eventRange() {
   return githubRange(value, process.env);
 }
 
-function destination(value: string) {
-  const file = resolve(value);
-  if (
-    !value.trim() ||
-    !statSync(dirname(file), { throwIfNoEntry: false })?.isDirectory() ||
-    lstatSync(file, { throwIfNoEntry: false })
-  )
-    throw new Error('Choose a new --patch file in an existing folder. Existing files are never replaced.');
-  return file;
-}
-
 export const exitFor = (status: Review['status']) =>
   ['preview', 'skipped', 'pass'].includes(status) ? 0 : 3;
 export async function runPR(args: string[]) {
@@ -85,12 +73,10 @@ export async function runPR(args: string[]) {
       cwd: { type: 'string' },
       base: { type: 'string' },
       head: { type: 'string' },
-      patch: { type: 'string' },
       github: { type: 'boolean' },
       markdown: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
       json: { type: 'boolean' },
-      compact: { type: 'boolean' },
       details: { type: 'boolean' },
     },
   });
@@ -102,12 +88,10 @@ export async function runPR(args: string[]) {
     args.includes('--')
   )
     throw new Error('Use pr with one value per option. Workloads come from .github/fast-anything.json.');
-  const json = f.json || f.compact;
+  const json = f.json;
   if (json && f.markdown) throw new Error('Choose Markdown or JSON output.');
-  if (f.patch !== undefined && f['dry-run']) throw new Error('A dry run cannot produce a patch.');
   if (f.github ? f.base !== undefined || f.head !== undefined : !f.base || !f.head)
     throw new Error('Choose --base REF and --head REF together, or use --github.');
-  const path = f.patch === undefined ? undefined : destination(f.patch);
   const refs = f.github ? eventRange() : { base: f.base!, head: f.head! };
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -119,27 +103,12 @@ export async function runPR(args: string[]) {
     const plan = await planReview(resolve(f.cwd ?? '.'), refs.base, refs.head, signal);
     if (f.github && (plan.range.base !== refs.base || plan.range.head !== refs.head))
       throw new Error('GitHub commits do not match the checkout.');
-    const { report, diff } = await review(plan, signal, f['dry-run'], (message) => {
+    const report = await review(plan, signal, f['dry-run'], (message) => {
       if (!json && !f.markdown && process.stderr.isTTY) console.error('  · ' + message);
     });
     signal.throwIfAborted();
-    if (report.suggestion?.status === 'verified') {
-      if (!diff || hash(diff) !== report.suggestion.sha256)
-        throw new Error('Review patch identity changed.');
-      if (path) {
-        writeFileSync(path, diff, { flag: 'wx', mode: 0o600 });
-        report.suggestion.saved = true;
-      }
-    }
-    for (const check of [...report.checks, ...(report.suggestion?.checks ?? [])])
-      for (const row of check.rows) {
-        if (!f.json || !f.details || f.compact) delete row.samples;
-        if (f.compact) {
-          delete row.low;
-          delete row.high;
-          delete row.noise;
-        }
-      }
+    if (!json || !f.details)
+      for (const check of report.checks) for (const row of check.rows) delete row.samples;
     console.log(json ? JSON.stringify(report) : renderReview(report, !!f.markdown, !!f.details));
     return exitFor(report.status);
   } catch (error) {
@@ -148,7 +117,7 @@ export async function runPR(args: string[]) {
       throw new Error('Review exceeded eight minutes. Reduce the workload or the run count.');
     if (f.github)
       throw new Error(
-        'Could not complete the private review. Check the event, base policy, Git history and patch destination.',
+        'Could not complete the private review. Check the event, base policy and Git history.',
       );
     throw error;
   } finally {

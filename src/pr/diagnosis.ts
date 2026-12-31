@@ -20,6 +20,9 @@ export type Hotspot = {
   name: string;
   share: number;
   calls?: number;
+  /** What makes it slow, and what to try. */
+  cause?: string;
+  try?: string;
 };
 export function primaryFault(plan: Plan, checks: Check[]): Fault | undefined {
   const failures = checks.flatMap((c) =>

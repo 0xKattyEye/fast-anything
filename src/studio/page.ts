@@ -6,7 +6,7 @@ export function page(json: string) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Fast Anything · Studio</title>
+<title>Fast Anything · Dashboard</title>
 <style>
 :root{color-scheme:dark;--bg:#141515;--panel:#1b1c1c;--fg:#f5f2e9;--muted:#a5a7a5;--line:#343634;--accent:#ff7239;--good:#84e5b3;--warn:#ffd496;--bad:#ff8e86;--code:'Cascadia Mono',Consolas,monospace}
 *{box-sizing:border-box}
@@ -58,23 +58,23 @@ ${plotStyle}
 </style></head>
 <body><header><div class="top">
 <div class="brand"><svg aria-hidden="true" width="31" height="28" viewBox="0 0 32 28"><g transform="skewX(-13) translate(7,1)"><path fill="currentColor" d="M0 0h24v6H0zM0 10h17v6H0z"/><path fill="#ff7239" d="M0 20h8v6H0z"/></g></svg>
-Fast Anything <strong>Studio</strong></div><div class="meta"><span class="version" id="version"></span>LOCAL SNAPSHOT</div></div></header>
+Fast Anything <strong>Dashboard</strong></div><div class="meta"><span class="version" id="version"></span>LOCAL SNAPSHOT</div></div></header>
 <main><div class="split"><div><p class="kicker">Project</p><h1 id="project"></h1></div><div class="stats" id="stats"></div></div>
 <div class="content">
 <aside><div class="filters"><input type="search" id="query" aria-label="Filter results" placeholder="Find a run…">
-<select id="type" aria-label="Run type"><option value="">All runs</option><option value="optimization">Scans</option><option value="size">Build size</option><option value="resources">Resources</option><option value="leaks">Memory checks</option><option value="service">HTTP</option><option value="guard">Guard</option><option value="investigate">History</option></select></div>
+<select id="type" aria-label="Run type"><option value="">All runs</option><option value="find">Problems</option><option value="resources">Resources</option><option value="leaks">Memory growth</option><option value="service">HTTP</option><option value="guard">Versions</option><option value="investigate">Commit search</option></select></div>
 <nav id="list" aria-label="Saved runs"></nav></aside>
 <section id="main" aria-live="polite"></section></div>
-<footer>Saved on this machine. Run <code>fast studio</code> again to refresh. <span id="status"></span></footer></main>
+<footer>Saved on this machine. Run <code>fast report --all</code> again to refresh. <span id="status"></span></footer></main>
 <script type="application/json" id="data">${json}</script>
 <script>
 'use strict';
 const id=s=>document.getElementById(s),data=JSON.parse(id('data').textContent),main=id('main'),list=id('list');
-const words={guard:'Guard',optimization:'Scan',service:'HTTP service',investigate:'Investigation',resources:'Resources',leaks:'Memory check',size:'Build size'};
+const words={find:'Problems',guard:'Two versions',service:'HTTP service',investigate:'Commit search',resources:'Resources',leaks:'Memory growth'};
 const time=s=>s>=1?s.toFixed(2)+' s':(1000*s).toFixed(s<.01?2:1)+' ms';
 const ratio=n=>n.toFixed(2)+'×',pct=n=>(100*n).toFixed(1)+'%';
 const date=v=>new Date(v).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
-const tone=s=>['stable','verified','keep','applied','pass','passed'].includes(s)?'good':['growth','mismatch','rejected','regression'].includes(s)?'bad':s==='inconclusive'?'warn':'';
+const tone=s=>['stable','faster','pass','passed'].includes(s)?'good':['growth','mismatch','rejected','regression','slower','result changed'].includes(s)?'bad':['inconclusive','unclear','not faster'].includes(s)?'warn':'';
 function put(parent,tag,text='',cls=''){
  const e=document.createElement(tag);e.className=cls;e.textContent=text;parent.append(e);return e;
 }
@@ -101,38 +101,25 @@ function bar(parent,label,value,scale,hue,title){
  put(b,'output',value);
 }
 ${plotScript}
-function trialView(host,t,winner){
+function checkView(host,t){
  host.replaceChildren();
- put(host,'p',t.id+' · '+t.label+' · '+t.status,'selection');
- if(t.state==='prepared'){put(host,'p','This draft has no verification result.','note');return}
- if(t.passing)put(host,'p','Passing tests · '+t.passing.before+' → '+(t.passing.after??'unconfirmed'),'note');
- if(t.suite)put(host,'p','Reviewed checks · '+t.suite.passed+' of '+t.suite.total+' passed · '+t.suite.status,'note');
+ put(host,'h3',t.headline,'line '+tone(t.state));
+ put(host,'p',t.reason,'note');
+ for(const w of t.warnings)put(host,'p',w,'note warn');
+ if(t.files.length)put(host,'p','Files · '+t.files.join(', '),'note');
  const x=t.timing;
- if(!x){put(host,'p','This trial has no timing result. Open the full report to review the available checks.','note');return}
- const goal=x.resources?.find(r=>r.selected);
- if(goal){
-   put(host,'h3',goal.label,'line');
-   row(host,goal.change,goal.before+' → '+goal.after,winner?'verified':'observed only',winner?'good':'');
- }
- if(x.slowdown!=null)put(host,'p','Maximum elapsed time increase '+pct(x.slowdown),'note');
+ if(!x)return;
  const metrics=put(host,'div','','metrics');
- metric(metrics,'Speed ratio',ratio(x.ratio),goal?'':tone(t.state));
- metric(metrics,'Memory change',x.memory==null?'Unknown':(x.memory>1?'+':'')+pct(x.memory-1));
- metric(metrics,'Control noise',pct(x.noise));
+ metric(metrics,'Speed',ratio(x.ratio),tone(t.state));
+ metric(metrics,'Range',ratio(x.low)+' – '+ratio(x.high));
+ metric(metrics,'Noise',pct(x.noise));
  const max=Math.max(x.before,x.after);
- bar(host,'Original',time(x.before),x.before/max,'#959e9f');
- bar(host,'Candidate',time(x.after),x.after/max,t.state==='keep'?'#84e5b3':'#ff7239');
- put(host,'p','95% speed interval '+ratio(x.low)+' to '+ratio(x.high)+(t.replay?' · '+t.replay+(t.commandReplay?' command inputs checked':' calls replayed'):'')+' · '+t.status,'note');
- if(t.sensitivity)put(host,'p',t.sensitivity,'note');
- if(x.recheck)put(host,'p',x.recheck,x.disagreement?'note warn':'note');
- if(x.limits?.length){
-   put(host,'h3','Limits for every measured run','line');
-   for(const check of x.limits)put(host,'p',check,'note');
- }
- if(x.resources?.some(r=>!r.selected)){
-   put(host,'h3','Other measurements','line');
-   for(const r of x.resources)if(!r.selected)row(host,r.label,r.before+' → '+r.after,r.change);
-   put(host,'p','Medians for the same workload. Graphics readings are sampled on the launched process. I/O counts depend on the operating system.','note');
+ bar(host,'Before',time(x.before),x.before/max,'#959e9f');
+ bar(host,'After',time(x.after),x.after/max,t.state==='faster'?'#84e5b3':'#ff7239');
+ if(x.limits?.length)for(const check of x.limits)put(host,'p',check,'note');
+ if(x.resources?.length){
+   put(host,'h3','Resources','line');
+   for(const r of x.resources)row(host,r.label,r.before+' → '+r.after,r.change);
  }
  runsView(host,x.plots);
 }
@@ -160,61 +147,43 @@ function show(item){
  main.replaceChildren();
  if(!item){
   const b=box(data.items.length?'No runs match':'Start with a local measurement');
-  put(b,'p',data.items.length?'Clear the search or choose a different type.':'Run a scan, service measurement or guard check, then rebuild Studio.','muted');return;
+  put(b,'p',data.items.length?'Clear the search or choose a different type.':'Run fast find, then write this page again.','muted');return;
  }
  const hero=box(null,'hero'),head=put(hero,'div','','split');
  put(head,'div',words[item.kind]+'   /   '+date(item.date),'stamp');
  put(head,'span',item.state,'state '+tone(item.state));
  put(hero,'h2',item.title);
- if(item.kind!=='optimization'){
+ if(item.kind!=='find'){
    if(item.note)put(hero,'p',item.note,'note');
-   const body=box(item.kind==='service'?'Request latency':item.kind==='resources'?'Resource use per run':item.kind==='size'?'Build size and delivery':item.kind==='leaks'?(item.processCounter?'Server process memory':'Memory after garbage collection'):'Revision comparison');
+   const body=box(item.kind==='service'?'Request latency':item.kind==='resources'?'Resource use per run':item.kind==='leaks'?(item.processCounter?'Server process memory':'Memory after garbage collection'):'Versions compared');
    if(item.kind==='leaks'&&item.series)memoryTrend(body,item.series,item.processCounter);
    for(const r of item.rows) if(r)row(body,r.label,r.value,r.detail);
    if(item.kind==='resources')runsView(body,item.plots);
    return;
  }
  const m=put(hero,'div','','metrics');
- metric(m,'Scan run',time(item.seconds));metric(m,'Files mapped',item.files.toLocaleString());metric(m,'Trial results',item.resultCount.toLocaleString());
- let caption=item.level+' · '+item.id;
- if(item.draftCount) caption+=' · '+item.draftCount.toLocaleString()+(item.draftCount===1?' unverified draft':' unverified drafts');
- if(item.index) caption+=' · '+item.index.reused+' files reused';
- put(hero,'div',caption,'meta line');
- if(item.decision)put(hero,'p',item.decision,'note');
- if(item.search){
-   const stop={running:'running',exhausted:'search complete',budget:'time budget reached',limit:'trial limit reached','needs-edit':'draft prepared',cancelled:'interrupted'};
-   const tried=item.search.tried;
-   const count=Number.isSafeInteger(tried)?' · '+tried+(tried===1?' trial':' trials'):'';
-   put(hero,'p','Search · '+item.search.goal+count+' · '+item.search.elapsed.toFixed(1)+'s of '+item.search.budget+'s · '+(stop[item.search.stop]||item.search.stop),'note');
- }
+ metric(m,'Run',time(item.seconds));metric(m,'Problems',String(item.problems.length));metric(m,'Checks',String(item.checks.length));
+ put(hero,'p',item.summary,'note');
  if(item.report && /^[a-z0-9-]+$/.test(item.id)){
-   const link=put(hero,'a','Open full report and flame graph ↗');link.href='./'+item.id+'/report.html';
+   const link=put(hero,'a','Open the full report ↗');link.href='./'+item.id+'/report.html';
  }
- if(item.trials.length){
+ if(item.checks.length){
    const b=box(null),top=put(b,'div','','split');
-   put(top,'h3',item.draftCount?(item.resultCount?'Trials and drafts':'Drafts'):'Trial comparison');
-   const select=put(top,'select','','trial');select.setAttribute('aria-label','Select a trial or draft');
-   for(const t of item.trials){
-     const o=put(select,'option',t.id+' · '+t.label+' · '+(t.id===item.winner?'winner':t.status));o.value=t.id;
-   }
-   const total=item.resultCount+item.draftCount;
-   if(item.trials.length<total)put(b,'p','Showing '+item.trials.length+' of '+total.toLocaleString()+' saved entries. Older entries are omitted.','note');
+   put(top,'h3','Checks of your edits');
+   const select=put(top,'select','','trial');select.setAttribute('aria-label','Choose a check');
+   for(const t of item.checks){const o=put(select,'option',t.id+' · '+t.state);o.value=t.id}
    const detail=put(b,'div');
-   select.value=item.winner||item.currentAttempt||item.trials[item.trials.length-1].id;
-   const update=()=>{select.title=select.selectedOptions[0].textContent;trialView(detail,item.trials.find(t=>t.id===select.value),select.value===item.winner)};
+   select.value=item.checks[item.checks.length-1].id;
+   const update=()=>checkView(detail,item.checks.find(t=>t.id===select.value));
    select.onchange=update;update();
  }
- if(item.hot.length){
-   const b=box('Where the time went');
-   const most=Math.max(.0000001,...item.hot.map(t=>t.share));
-   item.hot.forEach(t=>bar(b,t.label,pct(t.share),t.share/most,'#ff7239',t.file+' · '+t.line+' · '+time(t.seconds)));
-   put(b,'p','Sampled self time. Bar lengths are relative to the most expensive function.','note');
- }
- if(item.phases){
-   const b=box('Scan breakdown');
-   const most=Math.max(1,...Object.values(item.phases));
-   for(const [key,label] of [['snapshotMs','Snapshot'],['workerMs','Worker'],['analysisMs','Analysis']]){
-     const n=item.phases[key];bar(b,label,time(n/1000),n/most,'#aaa4f7');
+ if(item.problems.length){
+   const b=box('Problems');
+   const most=Math.max(.0000001,...item.problems.map(t=>t.share));
+   for(const t of item.problems){
+     bar(b,t.label,pct(t.share),t.share/most,'#ff7239',t.title);
+     put(b,'p',t.title+(t.place?' · '+t.place:'')+' · '+time(t.seconds),'note');
+     put(b,'p',t.try,'note');
    }
  }
 }
@@ -231,7 +200,7 @@ function filter(){
  show(items.find(x=>x.id===selected));
 }
 id('version').textContent=data.version+'  /  ';id('project').textContent=data.project;
-for(const [n,label] of [[data.items.length,'Saved runs'],[data.verified,'Verified sessions'],[data.items.filter(s=>s.state==='regression').length,'Regressions']]){
+for(const [n,label] of [[data.items.length,'Saved runs'],[data.items.filter(s=>s.state==='faster').length,'Faster'],[data.items.filter(s=>['regression','slower'].includes(s.state)).length,'Slower']]){
  const s=put(id('stats'),'div','','stat');put(s,'b',n);s.append(label);
 }
 if(data.skipped)id('status').textContent=data.skipped+' unreadable sessions skipped.';

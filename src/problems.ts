@@ -35,11 +35,13 @@ const renamed: Record<string, string> = {
   investigate: 'compare --find-commit',
   studio: 'report --all',
 };
-const removed = new Set(['optimize', 'go', 'plan', 'prepare', 'apply', 'undo', 'diff', 'size', 'demo']);
+const removed = new Set(['optimize', 'go', 'plan', 'prepare', 'apply', 'undo', 'diff', 'size']);
 
 /** What to say about a command that is not there, or undefined when it never was. */
 export function formerCommand(name: string) {
   if (Object.hasOwn(renamed, name)) return 'fast ' + name + ' is now fast ' + renamed[name] + '.';
+  if (name === 'demo')
+    return 'fast demo was removed in 4.5.1. Run fast find in one of the folders under examples.';
   if (removed.has(name))
     return (
       'fast ' +
