@@ -425,3 +425,37 @@ fn looking_inside_a_string_or_a_set_under_another_name_is_not_a_list_search() {
     let f = py("def f(items, ids):\n    known = list(ids)\n    s = known\n    return [x for x in items if x in s]\n");
     assert!(has_smell(&f, "f", LinearSearchInLoop), "another name for a list is still a list");
 }
+
+#[test]
+fn an_empty_list_that_grows_is_searched_one_item_at_a_time() {
+    let f = py(
+        "def dedupe(n):\n    seen = []\n    for i in range(n):\n        v = (i * 7919) % n\n        if v not in seen:\n            seen.append(v)\n    return len(seen)\n",
+    );
+    assert!(has_smell(&f, "dedupe", LinearSearchInLoop));
+}
+
+#[test]
+fn membership_in_a_set_or_dictionary_is_fine() {
+    let f = py(
+        "def f(items):\n    seen = set()\n    where = {}\n    for i, x in enumerate(items):\n        if x not in seen:\n            seen.add(x)\n        if x not in where:\n            where[x] = i\n    return where\n",
+    );
+    assert!(!has_smell(&f, "f", LinearSearchInLoop));
+}
+
+#[test]
+fn lines_that_take_a_lock_are_marked() {
+    let f = py(
+        "import threading\nlock = threading.Lock()\nclass C:\n    def __init__(self):\n        self.guard = threading.RLock()\n    def a(self):\n        with lock:\n            pass\n        with self.guard:\n            pass\n        lock.acquire()\n        lock.release()\ndef b(path):\n    with open(path) as block:\n        return block.read()\n",
+    );
+    let lines: Vec<u32> = sym(&f, "C.a").smells.iter().filter(|s| s.kind == LockAcquire).map(|s| s.line).collect();
+    assert_eq!(lines, [7, 9, 11]);
+    assert!(!has_smell(&f, "b", LockAcquire));
+}
+
+#[test]
+fn loops_say_whether_they_wait_for_a_condition() {
+    let f = py(
+        "def f(done, items):\n    while not done():\n        pass\n    for _ in range(9):\n        pass\n    for x in items:\n        if x:\n            break\n",
+    );
+    assert_eq!(sym(&f, "f").loops.iter().map(|l| l.polls).collect::<Vec<_>>(), [true, false, true]);
+}

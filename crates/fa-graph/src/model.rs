@@ -151,6 +151,8 @@ pub(crate) struct Scan {
     pub searches: Vec<SearchFact>,
     pub concats: Vec<ConcatFact>,
     pub awaits: Vec<AwaitFact>,
+    /// Lines that take a lock, with their source.
+    pub locks: Vec<(u32, String)>,
     /// Names initialised from a string, and the line of the initialisation.
     pub string_vars: HashMap<String, u32>,
     pub containers: HashMap<String, Container>,

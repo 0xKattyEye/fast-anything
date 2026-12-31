@@ -8,7 +8,7 @@ use crate::facts::Facts;
 use crate::model::{Arg, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact};
 use crate::smells::{SymCtx, evaluate};
 use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
-use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
+use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Smell, SmellKind, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -290,6 +290,8 @@ struct State<'t> {
     has_self: bool,
     /// The callee of each call as written, in the order of `scan.calls`.
     written: Vec<String>,
+    /// `$list += $item` in a loop: the line and the source.
+    appends: Vec<(u32, String)>,
 }
 
 struct Walker<'a> {
@@ -386,6 +388,7 @@ impl<'a> Walker<'a> {
             params: params.iter().map(|p| p.name.to_ascii_lowercase()).collect(),
             has_self,
             written: Vec::new(),
+            appends: Vec::new(),
         };
         for p in &params {
             if let Some(kind) = p.type_hint.as_deref().and_then(container_of_type) {
@@ -438,7 +441,7 @@ impl<'a> Walker<'a> {
             .scan
             .loops
             .iter()
-            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone() })
+            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone(), polls: l.kind == LoopKind::While || l.exits_early })
             .collect();
         let no_containers = HashMap::new();
         let ctx = SymCtx {
@@ -453,6 +456,9 @@ impl<'a> Walker<'a> {
             stateless: false,
         };
         sym.smells = evaluate(&st.scan, &ctx);
+        for (line, detail) in st.appends {
+            sym.smells.push(Smell { kind: SmellKind::ArrayAppendInLoop, line, detail });
+        }
         sym.params = params;
         sym.effects = st.effects;
         self.symbols.push(sym);
@@ -640,6 +646,10 @@ impl<'a> Walker<'a> {
                     let name = self.written(st, left, adds && core(left).kind() != "variable");
                     if let Some(name) = name {
                         if adds {
+                            // A PowerShell array cannot grow: `+=` makes a new one and copies every item.
+                            if st.scan.containers.get(&name) == Some(&Container::List) && !st.stack.is_empty() {
+                                st.appends.push((line_of(node), one_line(txt(node, src), 120)));
+                            }
                             // Text built piece by piece: every `+=` copies what is already there.
                             if st.scan.string_vars.contains_key(&name) && !st.stack.is_empty() {
                                 st.scan.concats.push(ConcatFact {
@@ -656,7 +666,10 @@ impl<'a> Walker<'a> {
                                 st.scan.string_vars.insert(name.clone(), line_of(node));
                             }
                         }
-                        Self::bind(st, &[name]);
+                        // An array that grows is still the array searched: `+=` does not make it a new name.
+                        if !(adds && st.scan.containers.get(&name) == Some(&Container::List)) {
+                            Self::bind(st, &[name]);
+                        }
                     }
                 }
                 if let Some(value) = value {
@@ -991,6 +1004,17 @@ class Shop {
         let all = symbols();
         let s = all.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} in {all:#?}"));
         s.smells.iter().map(|s| (s.kind, s.line)).collect()
+    }
+
+    #[test]
+    fn an_array_searched_and_grown_in_a_loop_is_marked() {
+        let text = "function Get-Unique2([int]$n) {\n  $seen = @()\n  for ($i = 0; $i -lt $n; $i++) { $v = ($i * 7919) % $n; if ($seen -notcontains $v) { $seen += $v } }\n  return $seen.Count\n}\nfunction Get-Table($n) {\n  $seen = @{}\n  $sum = 0\n  for ($i = 0; $i -lt $n; $i++) { if (-not $seen.ContainsKey($i)) { $seen[$i] = 1; $sum += $i } }\n}\n";
+        let all = crate::index_file("u.ps1", text, Language::PowerShell).symbols;
+        let kinds = |name: &str| -> Vec<SmellKind> {
+            all.iter().find(|s| s.name == name).unwrap().smells.iter().map(|s| s.kind).collect()
+        };
+        assert_eq!(kinds("Get-Unique2"), [SmellKind::LinearSearchInLoop, SmellKind::ArrayAppendInLoop]);
+        assert_eq!(kinds("Get-Table"), []);
     }
 
     #[test]

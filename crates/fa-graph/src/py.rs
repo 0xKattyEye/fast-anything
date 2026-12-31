@@ -5,7 +5,7 @@ use crate::model::{Arg, AwaitFact, CallFact, ConcatFact, Container, FnSpan, Loop
 use crate::smells::{SymCtx, evaluate};
 use crate::tables::{Aliases, classify_py, py_has_db_module, py_state_name};
 use crate::text::{body_hash, end_line_of, is_upper_case, line_of, one_line, push_unique, txt};
-use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
+use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Smell, SmellKind, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -48,6 +48,8 @@ struct ModuleInfo {
     mutated: HashSet<String>,
     /// Module names that stand for a dotted function: `_loads = json.loads`.
     paths: HashMap<String, String>,
+    /// Names that hold a lock anywhere in the file: `lock`, `self.guard`.
+    locks: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -192,6 +194,7 @@ fn container_from(n: Node<'_>, src: &str) -> Option<Container> {
 }
 
 /// A list written out as one to seven literals (`["a", "b"]`): too small for a search to matter.
+/// `[]` is not one: an empty list is there to grow.
 fn is_tiny_literal_list(n: Node<'_>) -> bool {
     let mut c = n.walk();
     let items: Vec<Node<'_>> = n.named_children(&mut c).filter(|x| x.kind() != "comment").collect();
@@ -411,7 +414,35 @@ fn scan_module(root: Node<'_>, src: &str) -> ModuleInfo {
     for ch in root.named_children(&mut c) {
         module_stmt(ch, src, &mut m);
     }
+    lock_names(root, src, &mut m.locks);
     m
+}
+
+/// Every name the file fills with a lock from `threading` or `multiprocessing`.
+fn lock_names(n: Node<'_>, src: &str, out: &mut HashSet<String>) {
+    if n.kind() == "assignment"
+        && let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+        && right.kind() == "call"
+        && is_plain_path(left)
+        && let Some(f) = right.child_by_field_name("function")
+        && matches!(
+            txt(f, src).rsplit('.').next(),
+            Some("Lock" | "RLock" | "Semaphore" | "BoundedSemaphore" | "Condition")
+        )
+    {
+        out.insert(txt(left, src).to_string());
+    }
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        lock_names(ch, src, out);
+    }
+}
+
+/// A name that says it is a lock, for one handed in from elsewhere. Only measured time on its line makes a finding.
+fn says_lock(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let lower = last.to_ascii_lowercase();
+    lower == "lock" || lower.ends_with("_lock") || last.ends_with("Lock") || lower.contains("mutex")
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -709,7 +740,7 @@ impl Walker<'_> {
         sym.loops = scan
             .loops
             .iter()
-            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone() })
+            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone(), polls: l.kind == LoopKind::While || l.exits_early })
             .collect();
         let ctx = SymCtx {
             js: false,
@@ -722,6 +753,9 @@ impl Walker<'_> {
             stateless: effects.is_pure() && effects.reads_global.is_empty() && effects.reads_self.is_empty(),
         };
         sym.smells = evaluate(&scan, &ctx);
+        for (line, detail) in &scan.locks {
+            sym.smells.push(Smell { kind: SmellKind::LockAcquire, line: *line, detail: detail.clone() });
+        }
         sym.effects = effects;
         self.symbols.push(sym);
         let inner =
@@ -1567,6 +1601,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
             let mut c = clause.walk();
             for item in clause.named_children(&mut c) {
                 let Some(value) = item.child_by_field_name("value") else { continue };
+                self.note_lock(value, value);
                 if value.kind() != "as_pattern" {
                     self.walk(value);
                     continue;
@@ -1587,6 +1622,18 @@ impl<'w, 'a> FnScan<'w, 'a> {
         }
         if let Some(b) = n.child_by_field_name("body") {
             self.walk(b);
+        }
+    }
+
+    /// Marks the line of `at` when `what` is a lock being taken.
+    fn note_lock(&mut self, what: Node<'_>, at: Node<'_>) {
+        let src = self.src();
+        if !is_plain_path(what) {
+            return;
+        }
+        let name = txt(what, src);
+        if self.w.module.locks.contains(name) || says_lock(name) {
+            self.scan.locks.push((line_of(at), one_line(txt(at, src), 100)));
         }
     }
 
@@ -1937,6 +1984,11 @@ impl<'w, 'a> FnScan<'w, 'a> {
         let args: Vec<Arg> = arg_nodes.iter().map(|a| arg_info(*a, src)).collect();
         if func.kind() == "attribute" {
             let attr = func.child_by_field_name("attribute").map_or("", |a| txt(a, src));
+            if attr == "acquire"
+                && let Some(obj) = func.child_by_field_name("object")
+            {
+                self.note_lock(obj, n);
+            }
             if MUTATING.contains(&attr)
                 && let Some(obj) = func.child_by_field_name("object")
             {

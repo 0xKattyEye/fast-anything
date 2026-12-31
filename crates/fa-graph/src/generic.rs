@@ -948,7 +948,7 @@ impl<'a> Walker<'a> {
             .scan
             .loops
             .iter()
-            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone() })
+            .map(|l| LoopInfo { line: l.line, end_line: l.end_line, depth: l.depth, over: l.over.clone(), polls: l.kind == LoopKind::While || l.exits_early })
             .collect();
         let no_containers = HashMap::new();
         let ctx = SymCtx {
