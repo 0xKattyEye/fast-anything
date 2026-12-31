@@ -1,6 +1,6 @@
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import type { Progress, Session } from './model.js';
-import { cargoCopy, type CheckoutIdentity, type CopyPurpose, Vault } from './workspace.js';
+import { cargoCopy, type CheckoutIdentity, Vault } from './workspace.js';
 
 // File indexing and Git can block for seconds in large working trees. Keep the
 // CLI event loop free to repaint, forward MCP progress and honor cancellation.
@@ -15,7 +15,6 @@ type Request = {
   clone?: {
     session: Pick<Session, 'id' | 'commit' | 'modules'> & { cargo?: boolean };
     dest: string;
-    purpose: CopyPurpose;
     reserved?: CheckoutIdentity;
   };
 };
@@ -35,7 +34,6 @@ if (!isMainThread && workerData?.type === 'checkout') {
       ? await vault.clone(
           request.clone.session,
           request.clone.dest,
-          request.clone.purpose,
           request.clone.reserved,
         )
       : await vault.snapshot(
@@ -148,7 +146,6 @@ export async function copy(
   dest: string,
   progress: Progress,
   signal?: AbortSignal,
-  purpose: CopyPurpose = 'build',
   reserved?: CheckoutIdentity,
 ) {
   const { id, commit, modules } = s;
@@ -156,7 +153,7 @@ export async function copy(
     {
       root: vault.root,
       temporaryStore: vault.temporaryStore,
-      clone: { session: { id, commit, modules, cargo: cargoCopy(s) }, dest, purpose, reserved },
+      clone: { session: { id, commit, modules, cargo: cargoCopy(s) }, dest, reserved },
     },
     progress,
     signal,

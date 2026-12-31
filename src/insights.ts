@@ -1,10 +1,4 @@
-import type {
-  Hot,
-  HotLine,
-  Scan,
-  Opportunity,
-  SymbolRef,
-} from './model.js';
+import type { Hot, HotLine, Scan, Opportunity, SymbolRef } from './model.js';
 import { costly, whole } from './hot-lines.js';
 import { subject, symbolId } from './meta.js';
 export { reach } from './hot-lines.js';
@@ -815,17 +809,16 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
   return {
     ...measured,
     operation,
-    suggestion:
-      operation
-        ? operation.experiment
-        : inLibrary
-          ? inLibrary
-          : issue?.kind === 'hot-compute' && share > charged && !often?.text
-              ? (start ? start + ' ' : '') +
-                'Trace the work below ' +
-                subject(h.symbol) +
-                '. Look for repeated passes over the same data before changing a single helper.'
-              : suggestion,
+    suggestion: operation
+      ? operation.experiment
+      : inLibrary
+        ? inLibrary
+        : issue?.kind === 'hot-compute' && share > charged && !often?.text
+          ? (start ? start + ' ' : '') +
+            'Trace the work below ' +
+            subject(h.symbol) +
+            '. Look for repeated passes over the same data before changing a single helper.'
+          : suggestion,
     caution: operation && !specific && !pattern ? operation.validation : caution,
   };
 }

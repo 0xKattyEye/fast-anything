@@ -1,8 +1,8 @@
 import { toolPath } from './tool-path.js';
-import { privateComponent, privateNames } from './private-files.js';
+import { privateNames } from './private-files.js';
 import { keepLibraries, lendLibraries, takeLibraries } from './cargo.js';
 import { hasWriter, locked } from './session-lock.js';
-import { confirmationRequired, readSession, saveSession, sessionFile } from './session-storage.js';
+import { readSession, saveSession, sessionFile } from './session-storage.js';
 import { projectRoot } from './project-root.js';
 import { packedSnapshot, snapshotReader } from './snapshot.js';
 import { dependencyFolders, mountDependencies } from './ts/dependencies.js';
@@ -16,9 +16,7 @@ import { promisify } from 'node:util';
 import { join, resolve, relative, isAbsolute, dirname, sep } from 'node:path';
 import {
   appendFileSync,
-  closeSync,
   mkdirSync,
-  openSync,
   realpathSync,
   existsSync,
   writeFileSync,
@@ -26,14 +24,12 @@ import {
   statSync,
   lstatSync,
   readdirSync,
-  linkSync,
-  renameSync,
   unlinkSync,
   rmSync,
 } from 'node:fs';
 import { hash, nonce, errorText } from './system.js';
 import { idPattern } from './meta.js';
-import type { Attempt, Session } from './model.js';
+import type { Session } from './model.js';
 import { createRequire } from 'node:module';
 
 // The checkout thread loads this file for every private copy, three times in one `go`. A valid
@@ -273,18 +269,6 @@ const inside = (dir: string, file: string) => {
   const rel = relative(dir, file);
   return !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 };
-export class MissingEdit extends Error {
-  constructor(
-    readonly file: string,
-    other?: string,
-  ) {
-    super(
-      file +
-        ' is unchanged in the trial copy. Edit it there, then verify again.' +
-        (other ? ' To change ' + other + ', prepare a copy for a function in it with --focus.' : ''),
-    );
-  }
-}
 export function safe(dir: string, file: string) {
   dir = resolve(dir);
   if (
@@ -438,7 +422,7 @@ function stage(root: string, base: string, indexFile: string, source: Inventory 
       'Linked sources or submodules require a narrower project root. ' + link.split('\t').at(-1),
     );
   const paths = records.filter(Boolean).map((record) => record.slice(record.indexOf('\t') + 1));
-  // The delivery check stages into an empty private index. Apply only modes
+  // The comparison with the files as they are now stages into an empty private index. Apply only modes
   // belonging to files that still exist, without touching the user's index.
   if (source?.executable.size) {
     const current = paths.filter((p) => source.executable.has(p));
@@ -486,7 +470,6 @@ export function ownPaths(text: string, root: string, place: string) {
     used === '/' ? root.replaceAll('\\', '/') : used.length === 2 ? root.replaceAll('\\', '\\\\') : root,
   );
 }
-export type CopyPurpose = 'build' | 'draft';
 export type CheckoutIdentity = { dev: bigint; ino: bigint };
 
 type Source = Pick<Session, 'id' | 'commit' | 'modules'> & {
@@ -714,7 +697,7 @@ export class Vault {
     const items = keepLibraries(this.home, base, true, recover);
     releaseLibraries(state, 'base', items);
   }
-  clone(s: Source, dest: string, purpose: CopyPurpose = 'build', reserved?: CheckoutIdentity) {
+  clone(s: Source, dest: string, reserved?: CheckoutIdentity) {
     const state = this.dir(s.id);
     const base = safe(state, 'base');
     if (!inside(state, dest) || (!reserved && existsSync(dest)))
@@ -754,23 +737,24 @@ export class Vault {
       throw new Error('Snapshot changed. Scan again.');
     checkoutTree(dest);
     sealCopy(dest);
-    // Advice and editing use sources. Verification builds the patch on fresh copies.
-    const borrowed = purpose !== 'draft' && cargoCopy(s) ? lendLibraries(this.home, dest) : undefined;
+    const borrowed = cargoCopy(s) ? lendLibraries(this.home, dest) : undefined;
     const modules = s.modules ?? dependencyFolders(this.root, git(dest, ['ls-files', '-z']).split('\0'));
     mountDependencies(this.root, dest, modules);
     return borrowed;
   }
-  patch(s: Session, a: Attempt, extra?: string) {
-    const dir = safe(this.dir(s.id), checkedId(a.id) + '/edit');
-    // Inspect the entire trial without staging or unstaging the editor's work.
-    const index = join(this.dir(s.id), a.id, 'trial-index-' + nonce());
-    const env = { GIT_INDEX_FILE: index };
+  /**
+   * What the project's files say now that the measured copy does not: the edit to check, whoever made it.
+   * The project's own Git index is only read, so nothing staged there changes.
+   */
+  changes(s: Pick<Session, 'id' | 'commit' | 'tree'>) {
+    const state = this.dir(s.id);
+    const base = safe(state, 'base');
+    const temporary = join(state, 'index-' + nonce());
     try {
-      git(dir, ['read-tree', s.commit], undefined, env);
-      git(dir, ['add', '-A', '--', '.', ...exclusions], undefined, env);
+      const tree = index(this.root, base, temporary);
+      if (tree === s.tree) return { paths: [], patch: '' };
       const flags = [
         'diff',
-        '--cached',
         '--no-ext-diff',
         '--no-textconv',
         '--no-renames',
@@ -779,227 +763,12 @@ export class Vault {
         '--dst-prefix=b/',
         '--no-relative',
         s.commit,
+        tree,
       ];
-      const paths = git(dir, [...flags, '--name-only', '-z'], undefined, env)
-        .split('\0')
-        .filter(Boolean);
-      this.follow(s, a, paths);
-      const allowed = new Set([a.focus.file, ...(a.additional ?? []).map((h) => h.focus.file)]);
-      for (const file of allowed) if (!paths.includes(file)) throw new MissingEdit(file, paths[0]);
-      const base = join(this.dir(s.id), 'base');
-      for (const p of paths) {
-        if (
-          !allowed.has(p) &&
-          !(
-            a.choice.kind === 'port' &&
-            (/^native\/[A-Za-z0-9_./-]+\.(?:py|rs|zig|c|cpp|h|go|toml|js|mjs|json|md|lock|cc|hpp|ts|cjs)$/.test(
-              p,
-            ) ||
-              (extra && p.startsWith('native/') && p.endsWith('.' + extra))) &&
-            !existsSync(safe(base, p))
-          )
-        )
-          throw new Error(
-            `Out of scope change to ${p}. This trial covers ${[...allowed].join(' and ')} only. Undo the rest there, then verify again.`,
-          );
-        const file = safe(dir, p);
-        if (!statSync(file).isFile() || statSync(file).size > 2_000_000 || readFileSync(file).includes(0))
-          throw new Error('Only small text sources may be submitted');
-      }
-      const patch = git(dir, [...flags, '--full-index', '--binary'], undefined, env);
-      if (
-        patch.length > 500000 ||
-        /^(?:old mode |new mode |new file mode (?!100644|100755)|deleted file mode |GIT binary patch)/m.test(
-          patch,
-        )
-      )
-        throw new Error('Invalid patch size or mode change');
-      return { paths, patch };
+      const paths = git(base, [...flags, '--name-only', '-z']).split('\0').filter(Boolean);
+      return { paths, patch: git(base, [...flags, '--full-index', '--binary']) };
     } finally {
-      rmSync(index, { force: true });
-    }
-  }
-  /**
-   * The cause of a slow function often lies in one it calls. When the whole command is compared and the edit
-   * is in one other file with a measured function, the trial is about that function. Nothing else gets into
-   * the patch, and a replay keeps to the function whose calls were recorded.
-   */
-  private follow(s: Session, a: Attempt, paths: string[]) {
-    const [file] = paths;
-    if (paths.length !== 1 || !file || file === a.focus.file) return;
-    if (a.choice.kind === 'port' || a.additional?.length || s.scan.level === 'replay' || s.scan.callReplay)
-      return;
-    const { protectedSource } = createRequire(import.meta.url)(
-      './languages.js',
-    ) as typeof import('./languages.js');
-    const row = s.scan.hot.find((h) => h.known && h.symbol.file === file);
-    if (!row || protectedSource(file)) return;
-    a.focus = row.symbol;
-    a.runtime = row.runtime;
-  }
-  deliver(s: Session, a: Attempt, undo: boolean) {
-    if (!a.patch || !a.files || a.result?.status !== 'keep')
-      throw new Error('Only verified winners can be applied');
-    // Apply the current exclusion policy even to sessions from older versions.
-    // Check the whole set before reading destinations or starting delivery.
-    const sealed = Object.keys(a.files);
-    if (sealed.some((file) => file.split('/').some(privateComponent)))
-      throw new Error('Refusing to change a private project file. Review the file list and rescan.');
-    // Undo must cover the whole verified change before it can clear a recovery record.
-    // Older sessions can have file digests without a separate list of patch paths.
-    const expected = a.paths && new Set([...a.paths, ...(a.build ? (a.artifacts ?? []) : [])]);
-    if (
-      !sealed.length ||
-      (expected && (expected.size !== sealed.length || sealed.some((p) => !expected.has(p))))
-    )
-      throw new Error(
-        'The saved file list does not match the verified patch. ' +
-          (undo ? 'Restore the original session before running undo.' : 'Verify again.'),
-      );
-    if (!undo) {
-      // The checkout threads never deliver, so keep the recount out of their startup.
-      const load = createRequire(import.meta.url);
-      if (confirmationRequired(s)) {
-        const { choose } = load('./optimizer.js') as typeof import('./optimizer.js');
-        if (choose(s) !== a) throw new Error('Only the confirmed winner can be applied.');
-      } else {
-        const { confirmedTiming } = load('./calibration.js') as typeof import('./calibration.js');
-        if (!a.result.timing || !confirmedTiming(a.result.timing))
-          throw new Error('Only verified winners can be applied');
-      }
-    }
-    const dir = this.dir(s.id),
-      base = safe(dir, 'base');
-    const proof = safe(dir, checkedId(a.id) + '/proof-' + a.patch.slice(0, 16));
-    const diff = readFileSync(join(dir, a.id, 'change.patch'));
-    if (hash(diff) !== a.patch) throw new Error('Patch changed. Verify again.');
-    const checkRoot = () => {
-      if (projectRoot(this.root) !== this.root)
-        throw new Error('The project folder moved since it was opened. Refusing to change files.');
-    };
-    checkRoot();
-    if (!undo) {
-      const tmp = join(dir, 'index-' + nonce());
-      try {
-        if (index(this.root, base, tmp) !== s.tree)
-          throw new Error('Project changed since scan. Rescan before applying.');
-      } finally {
-        rmSync(tmp, { force: true });
-      }
-    }
-    const pending = s.delivery;
-    if (pending && (!undo || pending.attempt !== a.id || pending.patch !== a.patch))
-      throw new Error('An interrupted delivery needs undo with its original attempt.');
-    const digest = (data: Buffer | null) => (data === null ? null : hash(data));
-    const bytes = (path: string) => {
-      const file = lstatSync(path, { throwIfNoEntry: false });
-      if (!file) return null;
-      if (!file.isFile()) throw new Error('Refusing to overwrite a non-file ' + path);
-      return readFileSync(path);
-    };
-    const changes = Object.entries(a.files).flatMap(([path, digests]) => {
-      const dst = safe(this.root, path);
-      const src = safe(undo ? base : proof, path);
-      const before = bytes(dst),
-        after = bytes(src);
-      if (digest(after) !== digests[undo ? 0 : 1])
-        throw new Error('Saved source changed. Refusing to overwrite ' + path);
-      if (pending && digest(before) === digests[0]) return [];
-      if (digest(before) !== digests[undo ? 1 : 0])
-        throw new Error('Refusing to overwrite changed file ' + path);
-      return [{ path, dst, before, after, mode: statSync(before === null ? src : dst).mode & 0o777 }];
-    });
-    const put = (item: (typeof changes)[number], revert = false) => {
-      const dst = item.dst;
-      const expected = digest(revert ? item.after : item.before);
-      const check = () => {
-        checkRoot();
-        if (safe(this.root, item.path) !== dst || digest(bytes(dst)) !== expected)
-          throw new Error('Refusing to overwrite changed file ' + item.path);
-      };
-      check();
-      const data = revert ? item.before : item.after;
-      if (data === null) return unlinkSync(dst);
-      mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
-      const suffix = '.' + nonce() + '.tmp';
-      const tmp = dst + suffix;
-      const fd = openSync(tmp, 'wx', item.mode);
-      let cleanup = true;
-      try {
-        try {
-          writeFileSync(fd, data);
-        } finally {
-          closeSync(fd);
-        }
-        // The editor may have saved while a large artifact was being staged.
-        // New paths need exclusive publication even after this last check.
-        check();
-        if (expected === null) {
-          try {
-            linkSync(tmp, dst);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'EEXIST')
-              throw new Error('Refusing to overwrite changed file ' + item.path);
-            throw error;
-          }
-        } else {
-          renameSync(tmp, dst);
-          cleanup = false;
-        }
-      } finally {
-        if (cleanup)
-          try {
-            checkRoot();
-            unlinkSync(safe(this.root, item.path + suffix));
-          } catch {
-            // Cleanup must not hide a write failure or invalidate a completed update.
-          }
-      }
-    };
-    // Persist the recovery intent before touching any user file. Recovery
-    // accepts only exact originals or exact delivered bytes, never later edits.
-    const snapshot = { ...s };
-    const intent = {
-      attempt: a.id,
-      patch: a.patch,
-      operation: undo ? ('undo' as const) : ('apply' as const),
-    };
-    this.save({ ...s, delivery: intent });
-    const done: typeof changes = [];
-    try {
-      for (const item of changes) {
-        put(item);
-        done.push(item);
-      }
-      const complete = { ...s };
-      delete complete.delivery;
-      if (undo) {
-        complete.undone = a.id;
-        delete complete.applied;
-      } else {
-        complete.applied = a.id;
-        delete complete.undone;
-      }
-      this.save(complete);
-      delete s.applied;
-      delete s.undone;
-      delete s.delivery;
-      Object.assign(s, complete);
-    } catch (error) {
-      let failed = false;
-      for (const item of done.reverse()) {
-        try {
-          put(item, true);
-        } catch {
-          failed = true;
-        }
-      }
-      if (!failed) {
-        this.save(snapshot);
-        throw error;
-      }
-      s.delivery = intent;
-      throw new Error('Interrupted file update. Review local edits before running undo.', { cause: error });
+      rmSync(temporary, { force: true });
     }
   }
 }

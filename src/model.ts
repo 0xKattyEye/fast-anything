@@ -306,7 +306,13 @@ export type Finding = {
   try: string;
   keep: string;
 };
-export type PortQuestion = { function: string; file: string; share: number; from: string; question: string };
+export type PortQuestion = {
+  function: string;
+  file: string;
+  share: number;
+  from: string;
+  question: string;
+};
 export type Findings = {
   summary: string;
   findings: Finding[];

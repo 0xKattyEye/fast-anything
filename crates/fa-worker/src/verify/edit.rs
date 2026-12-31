@@ -18,10 +18,15 @@ pub(super) fn check(
         && r.build.is_empty()
         && scope.len() == 1
         && r.diff.lines().filter(|l| l.starts_with("diff --git ")).count() == 1;
-    if whole && !single_source {
+    // The coordinator names every file of an edit to the whole command, so all of them can be read.
+    let listed = whole && r.op == "verify" && !r.goal.resource() && r.build.is_empty() && !r.paths.is_empty();
+    if whole && !single_source && !listed {
         return Ok(false);
     }
-    let paths = scope.iter().map(|(source, _)| source.file.clone()).collect::<Vec<_>>();
+    let mut paths = scope.iter().map(|(source, _)| source.file.clone()).collect::<Vec<_>>();
+    if whole && paths.is_empty() {
+        paths.clone_from(&r.paths);
+    }
     let changes = fa_graph::diff_trees(&r.base, &r.candidate, &paths);
     if whole {
         // Whole-workload verification also handles sources outside the parser's coverage.
@@ -31,9 +36,8 @@ pub(super) fn check(
     for f in &changes.functions {
         ensure!(
             sources.contains(&f.id) || f.kind == fa_graph::ChangeKind::Added,
-            "the edit also changes {}, and this trial replays the calls of the selected function only. Undo that part, or test both together: scan again with --whole, then prepare with --focus {}",
-            f.id,
-            f.id.split("::").next().unwrap_or(&f.id)
+            "the edit also changes {}, which is not one of the functions whose calls are repeated",
+            f.id
         );
     }
     if !r.additional.is_empty() {
@@ -67,7 +71,7 @@ mod tests {
         let sources = BTreeSet::from(["visitor.py::find".to_owned()]);
         let refused = check(&r, false, &[(&target, &target)], &sources).unwrap_err().to_string();
         assert!(refused.contains("visitor.py::register"), "{refused}");
-        assert!(refused.ends_with("scan again with --whole, then prepare with --focus visitor.py"), "{refused}");
+        assert!(refused.ends_with("which is not one of the functions whose calls are repeated"), "{refused}");
         // The same edit is inside the scope of a whole-command trial.
         assert!(!check(&r, true, &[(&target, &target)], &sources).unwrap());
     }

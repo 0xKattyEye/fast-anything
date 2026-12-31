@@ -62,7 +62,8 @@ export function parseUnit(file: string, text: string): Unit {
     }
     for (const [key, value] of Object.entries(node)) {
       if (key === 'loc' || key.endsWith('Comments')) continue;
-      for (const child of Array.isArray(value) ? value : [value]) if (isNode(child)) open.push([child, node]);
+      for (const child of Array.isArray(value) ? value : [value])
+        if (isNode(child)) open.push([child, node]);
     }
   }
   return { file, text, functions: found.sort((a, b) => a.line - b.line) };

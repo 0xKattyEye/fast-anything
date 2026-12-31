@@ -38,6 +38,8 @@ struct Request {
     target: Option<SymbolRef>,
     runtime_target: Option<SymbolRef>,
     additional: Vec<ExtraTarget>,
+    /// The files an edit touches, for `changes` and for a comparison of the whole command.
+    paths: Vec<String>,
     js_build: Vec<String>,
     js_check: Vec<String>,
     js_imports: Vec<String>,
@@ -85,6 +87,27 @@ impl Progress for Events {
         };
         eprintln!("{}", json!({"step":step}));
     }
+}
+
+/// Which functions differ between two private copies, so the coordinator can choose what to repeat.
+fn changes(r: &Request) -> Result<Value> {
+    let diff = fa_graph::diff_trees(&r.base, &r.candidate, &r.paths)?;
+    let functions: Vec<_> = diff
+        .functions
+        .iter()
+        .map(|f| {
+            let kind = match f.kind {
+                fa_graph::ChangeKind::Added => "added",
+                fa_graph::ChangeKind::Removed => "removed",
+                fa_graph::ChangeKind::Changed => "changed",
+            };
+            json!({"id": f.id, "kind": kind})
+        })
+        .collect();
+    Ok(json!({
+        "functions": functions,
+        "moduleLevel": !diff.module_level.is_empty() || !diff.other_files.is_empty(),
+    }))
 }
 
 fn project(r: &Request) -> Result<Project> {
@@ -423,6 +446,9 @@ fn execute() -> Result<Value> {
         r.base.is_absolute() && r.state.is_absolute() && r.base.join(".git").exists() && r.base.starts_with(&r.state),
         "expected a private checkout"
     );
+    if r.op == "changes" {
+        return changes(&r);
+    }
     let mut p = project(&r)?;
     // Beside the folders of the projects, so that Python's own modules are compiled once and for all.
     let shared = r.state.ancestors().nth(2).unwrap_or(&r.state).join(".pyc");

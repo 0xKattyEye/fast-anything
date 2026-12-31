@@ -357,8 +357,11 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     ensure!(valid_group(r, whole), "additional functions need a same-language replay trial");
     let mut scope = Vec::new();
     if r.op != "guard" {
-        let target = r.target.as_ref().context("missing target")?;
-        scope.push((target, r.runtime_target.as_ref().unwrap_or(target)));
+        // Without a function to replay, the edit is the whole difference between the two copies.
+        ensure!(whole || r.target.is_some(), "missing target");
+        if let Some(target) = &r.target {
+            scope.push((target, r.runtime_target.as_ref().unwrap_or(target)));
+        }
     }
     for extra in &r.additional {
         scope.push((&extra.focus, extra.runtime.as_ref().unwrap_or(&extra.focus)));
