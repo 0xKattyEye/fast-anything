@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::findings::Findings;
 use crate::paths;
@@ -15,14 +18,38 @@ pub fn quote(found: &mut Findings, base: &Path) {
     for finding in &mut found.findings {
         let Some(place) = &finding.place else { continue };
         let text = files.entry(place.file.clone()).or_insert_with(|| read(base, &place.file).unwrap_or_default());
+        if finding.kind == "nested-loop"
+            && let Some((one, other)) = finding.lines.iter().take(2).find_map(|line| matched(line_of(text, line.line)?))
+        {
+            finding.label = "Matching one by one".into();
+            finding.evidence.push(format!("{one} is compared with {other} for every pair"));
+            finding.attempt =
+                "Go through the inner list once and index it by that key. Then look each match up in the index.".into();
+        }
         for line in &mut finding.lines {
-            let code = text.get((line.line as usize).wrapping_sub(1)).map(|code| without_texts(code.trim()));
+            let code = line_of(text, line.line).map(|code| without_texts(code.trim()));
             line.code = code.filter(|code| !code.is_empty()).map(|code| match code.char_indices().nth(LONGEST) {
                 Some((end, _)) => format!("{}…", &code[..end]),
                 None => code,
             });
         }
     }
+}
+
+fn line_of(text: &[String], line: u32) -> Option<&str> {
+    text.get((line as usize).wrapping_sub(1)).map(String::as_str)
+}
+
+/// The two sides of `post.author_id == author.id`, which joins two lists when it stands in a loop inside a
+/// loop. Jaikishan Bagul (ProNoob-Dev) brought this case in pull request 267.
+fn matched(code: &str) -> Option<(String, String)> {
+    static PAIR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        let side = r#"([A-Za-z_$][\w$]*)(?:\??\.|->|\[['"])([A-Za-z_][\w-]*)(?:['"]\])?"#;
+        Regex::new(&format!(r"{side}\s*={{2,3}}\s*{side}")).ok()
+    });
+    let found = PAIR.as_ref()?.captures(code)?;
+    let side = |at: usize| format!("{}.{}", &found[at], &found[at + 1]);
+    (found[1] != found[3]).then(|| (side(1), side(3)))
 }
 
 fn read(base: &Path, file: &str) -> Option<Vec<String>> {
@@ -63,7 +90,12 @@ pub fn without_texts(code: &str) -> String {
         }
         let said = &text[..end.unwrap_or(text.len())];
         out.push_str(mark);
-        out.push_str(if said.chars().count() > 4 { "…" } else { said });
+        // A key between brackets is a name, like the one after a dot.
+        let key = before == Some('[')
+            && end.is_some_and(|end| text[end + mark.len()..].starts_with(']'))
+            && said.len() <= 32
+            && said.chars().all(word);
+        out.push_str(if !key && said.chars().count() > 4 { "…" } else { said });
         match end {
             Some(end) => {
                 out.push_str(mark);
@@ -77,7 +109,7 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::without_texts;
+    use super::{matched, without_texts};
 
     #[test]
     fn texts_are_left_out_and_code_stays() {
@@ -85,11 +117,22 @@ mod tests {
             (r#"db.query("select secret from t", id)"#, r#"db.query("…", id)"#),
             (r#"x = 'ab' + "a\"bcdef" "#, r#"x = 'ab' + "…" "#),
             ("fn a<'a>(x: &'a str) {", "fn a<'a>(x: &'a str) {"),
+            ("if post['author_id'] == x['two words']:", "if post['author_id'] == x['…']:"),
             ("n = 1'000'000;", "n = 1'000'000;"),
             (r#"sql = """select a"#, r#"sql = """…"#),
             ("s = `https://x.y/${key}` + é", "s = `…` + é"),
         ] {
             assert_eq!(without_texts(code), shown);
+        }
+    }
+
+    #[test]
+    fn a_comparison_of_two_keys_is_seen() {
+        let found = |code: &str| matched(code).map(|(one, other)| format!("{one} {other}"));
+        assert_eq!(found("if post['author_id'] == author['id']:").as_deref(), Some("post.author_id author.id"));
+        assert_eq!(found("if (post.authorId === author.id) x()").as_deref(), Some("post.authorId author.id"));
+        for other in ["if a.x == a.y:", "if a[i] == b[j]:", "x.y = z.w", "if a.x == 3:"] {
+            assert_eq!(found(other), None, "{other}");
         }
     }
 }
