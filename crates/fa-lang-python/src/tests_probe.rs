@@ -628,6 +628,10 @@ fast_probe._realpath = original
     let report = run.main();
     assert!(!report.functions.iter().any(|f| f.name == "classifier_work"), "only the probe called it");
     let probe = report.functions.iter().position(|f| f.name == "(probe)").expect("the slow path was sampled");
+    let overhead = &report.functions[probe];
+    assert_eq!(overhead.file, "<fast-anything>");
+    assert!(!overhead.project);
+    assert!(overhead.self_s > 0.0, "{overhead:?}");
     let query = function(report, "query");
     assert!(query.self_s > 0.0, "sleep itself belongs to the program");
     assert_eq!(query.total_s, query.self_s, "the only child was the probe");
