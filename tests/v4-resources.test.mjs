@@ -407,7 +407,7 @@ test(
       assert.ok(direct.before > 0 && direct.after > 0);
       assert.equal(direct.samples, undefined);
       assert.equal(candidate.timing.memoryRatio, candidate.timing.resources.memory.ratio);
-    } else assert.equal(candidate.timing.resources.resident, null);
+    } else assert.equal(candidate.timing.resources.resident, undefined);
     assert.ok(candidate.timing.resources.memory.saving > 0.15);
     assert.equal(candidate.timing.maxSlowdown, 0.5);
     assert.equal(candidate.timing.resources.memory.samples, undefined);

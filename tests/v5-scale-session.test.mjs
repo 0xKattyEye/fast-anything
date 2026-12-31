@@ -13,7 +13,9 @@ test('scale analyzes and saves only the faster largest run, preferring the first
       new URL('../dist/system.js', import.meta.url) +
       '";' +
       'export const worker = r => r.base.measure(r.argv);',
-    './ts/project.js': 'export const execution = (_, options) => options, needsCargo = () => false;',
+    './ts/project.js':
+      'export const execution = (_, options) => options, needsCargo = () => false, configuredCheckCount = () => 0;',
+    './ts/built.js': 'export const useBuilt = () => {}, cargoBuild = () => undefined;',
     './ts/rewrites.js': 'export const catalog = (scan, base) => base.analyze(scan);',
     './studio.js': 'export function record() {}',
   };

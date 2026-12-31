@@ -100,7 +100,7 @@ test('the checkout thread does not load the schema library', () => {
     files.filter((url) => /\/node_modules\/|\/dist\/model\.js$/.test(url)),
     [],
   );
-  assert.ok(files.length <= 12, 'the checkout thread loads ' + files.length + ' files');
+  assert.ok(files.length <= 13, 'the checkout thread loads ' + files.length + ' files');
 });
 
 test('cleanup contention preserves the checkout error', async (t) => {

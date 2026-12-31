@@ -30,6 +30,6 @@ The worker can reuse tracked-file facts after a clean Git check. It runs eligibl
 
 ## Additional commands
 
-- [Scale](scale.md) compares a command over several input sizes.
+- [Scale](scale.md) compares a command over several input sizes, for example `fast scale --sizes 100,200,400 -- node bench.mjs "{n}"`.
 - [Compare](compare.md) reads saved scans. A difference between scans is a lead to investigate.
 - [Noise](noise.md) measures variation in the unchanged workload on the current system.

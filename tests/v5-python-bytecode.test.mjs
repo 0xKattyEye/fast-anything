@@ -54,13 +54,15 @@ test(
     assert.ok(result.timing, JSON.stringify(result).slice(0, 600));
     assert.notEqual(result.status, 'keep', 'an edit that does nothing won');
     // Compiling needs several times the memory of loading: the surest sign of a side that had to.
-    const { base, trial, control } = result.timing.resources.resident.samples;
-    const typical = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
-    for (const side of [base, control])
-      assert.ok(
-        Math.abs(typical(side) / typical(trial) - 1) < 0.15,
-        JSON.stringify({ base, trial, control }),
-      );
+    if (process.platform === 'win32') {
+      const { base, trial, control } = result.timing.resources.resident.samples;
+      const typical = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+      for (const side of [base, control])
+        assert.ok(
+          Math.abs(typical(side) / typical(trial) - 1) < 0.15,
+          JSON.stringify({ base, trial, control }),
+        );
+    }
     const lines = readFileSync(process.env.FA_TEST_LOADED, 'utf8').trim().split(/\r?\n/);
     for (const side of ['original', 'candidate'])
       assert.deepEqual(

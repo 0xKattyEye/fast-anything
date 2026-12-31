@@ -112,8 +112,9 @@ test('compact history distinguishes earlier patches and retains coverage, counte
   assert.equal(history[2].timing.resources.memory.after, 450);
   assert.equal(history[2].timing.runs, 3);
   assert.equal(history[2].warning, warning);
+  assert.deepEqual(history.map((h) => h.patch), ['b'.repeat(64), undefined, current.patch]);
   assert.doesNotMatch(answer.summary, /Limited replay/);
-  assert.doesNotMatch(JSON.stringify(history), /"gpu":null|"samples"|[ab]{64}/);
+  assert.doesNotMatch(JSON.stringify(history), /"gpu":null|"samples"/);
   assert.deepEqual(view, before);
 });
 const terminal = (a) => stripVTControlCharacters(trial(a, a.id, false)).replace(/\s+/g, ' ');

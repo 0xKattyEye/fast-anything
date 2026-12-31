@@ -677,7 +677,8 @@ function unique(n) {
   }
   return seen.length;
 }
-const found = unique(12000);
+let found = 0;
+for (let run = 0; run < 6; run++) found += unique(12000);
 console.log(found);
 "#;
     let p = Project::new(&[("dedupe.cjs", script)]);

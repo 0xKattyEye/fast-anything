@@ -95,11 +95,9 @@ type Match = { id: keyof typeof rules; line: number; lines?: number[] };
 // Windows limits the entire command line to 32,767 characters. Compress
 // only the bundled analyzer. Project source stays on the JSON stdin pipe.
 export const analyzerCommand =
-  process.platform === 'win32'
-    ? "import base64,zlib;exec(zlib.decompress(base64.b64decode('" +
-      deflateSync(analyzer, { level: 9 }).toString('base64') +
-      "')))"
-    : analyzer;
+  "import base64,zlib;exec(zlib.decompress(base64.b64decode('" +
+  deflateSync(analyzer, { level: 9 }).toString('base64') +
+  "')))";
 
 // Use a single bounded stdlib process for a scan. The only program passed
 // to -c is the static analyzer. Source bytes and selections go through stdin.
