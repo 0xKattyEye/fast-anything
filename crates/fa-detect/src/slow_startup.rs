@@ -196,12 +196,101 @@ fn deferrable<'p>(input: &DetectInput<'p>, ran: &HashSet<&str>) -> Vec<Line<'p>>
     out
 }
 
+/// The probe's own files are not the program's.
+fn probes_own(i: &ImportStat) -> bool {
+    let at = |s: &str| s.replace('\\', "/").contains(".fast/rt/");
+    at(&i.module) || i.file.as_deref().is_some_and(at)
+}
+
+fn last_part(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The code of a module's own top level.
+fn top_level(name: &str) -> bool {
+    name.starts_with("<module") || name == "(module)"
+}
+
+/// Seconds sampled while the top level of `file` itself was running: not in a function it called.
+/// A generator or a lambda written there is part of it.
+fn own_top_level(p: &Profile, file: &str) -> f64 {
+    let named = |i: &u32| {
+        p.functions
+            .get(*i as usize)
+            .filter(|f| f.origin == Origin::Project)
+            .filter(|f| !matches!(last_part(&f.symbol.name), "<genexpr>" | "<listcomp>" | "<lambda>" | "(anonymous)"))
+    };
+    p.stacks
+        .iter()
+        .filter(|s| {
+            s.frames.iter().rev().find_map(named).is_some_and(|f| f.symbol.file == file && top_level(&f.symbol.name))
+        })
+        .map(|s| s.self_s)
+        .sum()
+}
+
+/// The profile with only loading left in the import times. A project module's import also runs its
+/// top level, and a script's whole work may happen there: the time in functions it calls and the time it
+/// waits are that work, not loading. A module that only functions use keeps all of it, since deferring
+/// its import does save that time.
+fn loading_only(input: &DetectInput<'_>) -> Profile {
+    let mut p = input.profile.clone();
+    p.imports.retain(|i| !probes_own(i));
+    if p.stacks.is_empty() {
+        return p;
+    }
+    let ran = files_that_ran(input.profile);
+    let can_wait = |i: &ImportStat| match (i.site_file.as_deref(), i.site_line) {
+        (Some(file), Some(line)) => input.graph.file(file).is_some_and(|f| {
+            f.imports.iter().any(|x| x.top_level && x.deferrable && x.line == line)
+        }),
+        _ => import_lines(input, &ran, &i.module).iter().any(|(_, _, marked)| *marked),
+    };
+    // What is taken off each import, which also comes off the totals of those that loaded it.
+    let mut taken: Vec<f64> = p
+        .imports
+        .iter()
+        .map(|i| {
+            let Some(file) = i.file.as_deref().filter(|_| i.origin == Origin::Project) else { return 0.0 };
+            if can_wait(i) {
+                return 0.0;
+            }
+            let waits: f64 = input
+                .profile
+                .io
+                .iter()
+                .filter(|g| g.site.as_ref().is_some_and(|s| s.file == file && top_level(&s.name)))
+                .map(|g| g.total_s)
+                .sum();
+            (i.self_s - (own_top_level(input.profile, file) - waits).max(0.0)).max(0.0)
+        })
+        .collect();
+    let off: Vec<f64> = taken.clone();
+    for (at, seconds) in off.iter().enumerate().filter(|(_, s)| **s > 0.0) {
+        // Walk up the chain of files that loaded this one.
+        let mut seen = HashSet::new();
+        let mut next = p.imports[at].site_file.clone().or_else(|| p.imports[at].imported_by.clone());
+        while let Some(file) = next.filter(|f| seen.insert(f.clone())) {
+            let Some(up) = p.imports.iter().position(|i| i.file.as_deref() == Some(file.as_str())) else { break };
+            taken[up] += if up == at { 0.0 } else { *seconds };
+            next = p.imports[up].site_file.clone().or_else(|| p.imports[up].imported_by.clone());
+        }
+    }
+    for (at, i) in p.imports.iter_mut().enumerate() {
+        i.self_s = (i.self_s - off[at]).max(0.0);
+        i.total_s = (i.total_s - taken[at]).max(0.0);
+    }
+    p
+}
+
 impl Detector for SlowStartup {
     fn id(&self) -> &'static str {
         "slow-startup"
     }
 
     fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let loaded = loading_only(input);
+        let input = &DetectInput { profile: &loaded, graph: input.graph, config: input.config };
         let p = input.profile;
         // Own time never overlaps between imports, so it adds up to the whole cost.
         let all_s: f64 = p.imports.iter().map(|i| i.self_s).sum();
@@ -414,6 +503,52 @@ mod tests {
         let mut w = world(true);
         w.profile.imports.clear();
         assert!(run(&w).is_empty());
+    }
+
+    /// `app` imports `service`, whose top level calls `main`: a run of 2 s, 1.9 s of it inside the import.
+    fn script(language: &str, frame: &str, work: f64, top: f64) -> World {
+        let file = format!("service.{language}");
+        let mut w = World::new(2.0);
+        w.profile.imports = vec![ImportStat {
+            module: "service".into(),
+            origin: Origin::Project,
+            self_s: 1.9,
+            total_s: 1.9,
+            file: Some(file.clone()),
+            ..ImportStat::default()
+        }];
+        let module = w.project(&file, frame, top, 1.9);
+        let main = w.project(&file, "main", work, work);
+        w.stack(&[module, main], work);
+        w.stack(&[module], top);
+        w
+    }
+
+    #[test]
+    fn work_done_while_a_module_is_imported_is_not_loading() {
+        for (language, frame) in [("py", "<module>"), ("mjs", "(module)")] {
+            assert!(run(&script(language, frame, 1.9, 0.0)).is_empty(), "{language}");
+            // A top-level await: nothing of the module ran while the program sat idle.
+            assert!(run(&script(language, frame, 0.0, 0.01)).is_empty(), "{language}");
+        }
+    }
+
+    #[test]
+    fn a_module_that_is_slow_by_its_own_top_level_is_still_loading() {
+        for (language, frame) in [("py", "<module>"), ("mjs", "(module)")] {
+            let found = run(&script(language, frame, 0.0, 1.9));
+            assert_eq!(found.len(), 1, "{language}");
+            close(found[0].share, 0.95);
+        }
+    }
+
+    #[test]
+    fn the_probes_own_files_are_neither_listed_nor_counted() {
+        let mut w = world(true);
+        w.profile.imports.push(import("C:/s/.fast/rt/node/layout.cjs", 0.3, 0.3));
+        let f = &run(&w)[0];
+        assert!(f.evidence.iter().all(|e| !e.label.contains(".fast")), "{f:?}");
+        assert!(f.evidence.iter().any(|e| e.label == "imports counted" && e.value == "4"));
     }
 
     /// What Python tells: the line of a project file that loaded a module.

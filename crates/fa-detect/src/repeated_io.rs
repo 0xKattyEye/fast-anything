@@ -1,6 +1,8 @@
 //! `repeated-io`: queries or requests with recurring parameter sets.
 
-use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, secs, share};
+use crate::attrib::below_project;
+use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, place, secs, share, with_line};
+use crate::serialization::family;
 use crate::io::bundles;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::{IoGroup, IoKind};
@@ -26,6 +28,106 @@ fn repeats(g: &IoGroup) -> bool {
     g.count >= MIN_COUNT && g.distinct.is_some_and(|d| d.max(1) * REPEAT_FACTOR <= g.count)
 }
 
+/// The evidence label of a file that is read again and again.
+pub(crate) const REREAD: &str = "reads of the same file";
+
+/// Calls that turn the text of a file into data.
+const PARSERS: [&str; 12] = [
+    "json.load",
+    "json.loads",
+    "JSON.parse",
+    "pickle.load",
+    "pickle.loads",
+    "yaml.load",
+    "yaml.safe_load",
+    "tomllib.load",
+    "tomllib.loads",
+    "csv.reader",
+    "csv.DictReader",
+    "ElementTree.parse",
+];
+
+/// One file read many times from one function. Reading alone is often cheap: what follows is the cost,
+/// so where the function parses what it read, its measured time is the time that reading once would touch.
+fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
+    let plays = allowed(input, &[PlayKind::Cache]);
+    if plays.is_empty() {
+        return Vec::new();
+    }
+    let p = input.profile;
+    let parsing = below_project(p, |fs| family(fs).map(|_| ()), true);
+    let mut out = Vec::new();
+    for g in p.io.iter().filter(|g| g.kind == IoKind::FileRead && g.count >= MIN_COUNT) {
+        let Some(site) = &g.site else { continue };
+        let id = site.id();
+        let Some((file, symbol)) = input.graph.find(&id) else { continue };
+        // A file written between the reads has to be read again.
+        let written: u64 =
+            p.io.iter().filter(|w| w.kind == IoKind::FileWrite && w.key == g.key).map(|w| w.count).sum();
+        if written * REPEAT_FACTOR >= g.count {
+            continue;
+        }
+        let parses = symbol.calls.iter().any(|c| PARSERS.contains(&c.callee.as_str()));
+        let at = p.functions.iter().position(|f| f.symbol.id() == id);
+        let whole = at.map_or(0.0, |i| p.functions[i].total_s);
+        let seconds = if parses { whole.max(g.total_s) } else { g.total_s };
+        let sh = share(input, seconds);
+        if sh < crate::MIN_SHARE {
+            continue;
+        }
+        let parser_s: f64 = at.map_or(0.0, |i| {
+            parsing.iter().filter(|((o, ()), _)| *o as usize == i).map(|(_, s)| *s).sum()
+        });
+        let name = &symbol.name;
+        let what = one_line(&g.key, 80);
+        let mut evidence = vec![ev(REREAD, num(g.count)), ev("time opening and reading", secs(g.total_s))];
+        if parses {
+            if parser_s > 0.0 {
+                evidence.push(ev("time sampled inside the parser", secs(parser_s)));
+            }
+            evidence.push(ev(&format!("time in `{name}` altogether"), secs(whole)));
+        }
+        evidence.push(ev("share of the run", pct(sh)));
+        let done = if parses { "read and parsed" } else { "read" };
+        out.push(finish(Finding {
+            id: make_id("repeated-io", &id),
+            detector: "repeated-io".into(),
+            title: format!("`{what}` is {done} {} times in `{name}`, {} of the run", num(g.count), pct(sh)),
+            summary: format!(
+                "`{name}` opens the same file, `{what}`, {} times{}. Reading it took {}; the function took {} ({} of the \
+                 run). Reading it once and keeping the result does that work a single time.",
+                num(g.count),
+                if parses { " and parses it again after each" } else { "" },
+                secs(g.total_s),
+                secs(seconds),
+                pct(sh)
+            ),
+            workload: p.workload.clone(),
+            targets: vec![with_line(input.graph, site)],
+            locations: g.site_line.map(|l| place(&file.path, l, l, "reads the same file on every call")).into_iter().collect(),
+            evidence,
+            share: sh,
+            estimate: Estimate {
+                low: SURE_PART * sh,
+                high: sh,
+                confidence: Level::Low,
+                basis: format!(
+                    "{} reads of one file, {} of the run in the function that makes them. What one read and its \
+                     parsing cost by themselves was not measured.",
+                    num(g.count),
+                    pct(sh)
+                ),
+            },
+            effort: Level::Low,
+            risk: Level::Medium,
+            plays: plays.clone(),
+            blockers: Vec::new(),
+            status: FindingStatus::Open,
+        }));
+    }
+    out
+}
+
 impl Detector for RepeatedIo {
     fn id(&self) -> &'static str {
         "repeated-io"
@@ -36,10 +138,10 @@ impl Detector for RepeatedIo {
         if plays.is_empty() {
             return Vec::new();
         }
+        let mut out = reread(input);
         let keep = |g: &IoGroup| {
             matches!(g.kind, IoKind::Sql | IoKind::Http) && repeats(g) && share(input, g.total_s) >= crate::MIN_SHARE
         };
-        let mut out = Vec::new();
         for b in bundles(input, keep) {
             let primary = b.primary();
             let (one, many, waits_on) = b.words();
@@ -213,6 +315,36 @@ mod tests {
         // And with no measured calls at all, the smell alone is nothing.
         w.profile.io.clear();
         assert!(crate::detect(&w.input()).is_empty());
+    }
+
+    /// `rate` opens `rates.json` `count` times (45 ms of reading) and parses it: 3.6 s of 3.65 s.
+    fn rates(count: u64, parses: bool) -> World {
+        let mut w = World::new(3.65);
+        let mut s = sym("rate", 6, 8);
+        if parses {
+            s = s.calls("json.load", 8, 0, None);
+        }
+        w.code(FILE, vec![s]);
+        w.project(FILE, "rate", 3.0, 3.6);
+        w.io(IoKind::FileRead, count, 0.045, (FILE, "rate", 7), None);
+        w
+    }
+
+    #[test]
+    fn a_file_parsed_again_and_again_is_charged_with_the_parsing() {
+        let w = rates(220, true);
+        let found = crate::detect(&w.input());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].detector, "repeated-io");
+        assert!(found[0].title.contains("read and parsed 220 times"), "{}", found[0].title);
+        close(found[0].share, 3.6 / 3.65);
+        assert_readable(&found);
+    }
+
+    #[test]
+    fn a_file_read_again_without_a_parser_counts_only_the_reading() {
+        assert!(run(&rates(220, false)).is_empty());
+        assert!(run(&rates(4, true)).is_empty());
     }
 
     #[test]
