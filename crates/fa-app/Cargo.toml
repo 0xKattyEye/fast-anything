@@ -13,6 +13,7 @@ workspace = true
 anyhow.workspace = true
 fa-core.workspace = true
 fa-graph.workspace = true
+fa-stats.workspace = true
 fa-sys.workspace = true
 fa-worker.workspace = true
 fastrand.workspace = true
