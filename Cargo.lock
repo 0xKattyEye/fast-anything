@@ -269,7 +269,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "fa-core",
- "fa-stats",
  "fa-sys",
  "fastrand",
  "regex",

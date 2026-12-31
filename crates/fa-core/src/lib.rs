@@ -6,16 +6,11 @@
 //! 1. **measure**: a [`config::Workload`] runs under a language probe and becomes a
 //!    [`profile::Profile`] (where time, I/O and memory went).
 //! 2. **map**: the repository is indexed into a [`graph::Graph`] (symbols, calls, imports, effects).
-//! 3. **find**: detectors read both and emit [`finding::Finding`]s, each with an honest estimate and
-//!    the [`finding::PlayKind`]s (cures) that could fix it.
-//! 4. **fix**: a [`task::Task`] gives one or more agents an isolated copy of the project and a brief;
-//!    every [`task::Attempt`] is an ordinary git diff against the base commit.
-//! 5. **prove**: the referee compares the base tree and the candidate tree (checks, replay of
-//!    recorded calls, generated cases, interleaved timing) and writes a [`proof::Proof`].
-//! 6. **deliver / guard**: the kept diff becomes a branch with its proof; budgets keep it fast.
+//! 3. **find**: detectors read both and emit [`finding::Finding`]s, each with an honest estimate.
+//! 4. **check**: after someone edits the code, the two trees are compared (tests, replay of recorded
+//!    calls, generated cases, interleaved timing).
 //!
-//! Rule of the house: everything is a diff between two trees, judged by one referee. No cure
-//! installs itself by patching files behind the user's back.
+//! Rule of the house: fast-anything never edits the user's code.
 
 pub mod capture;
 pub mod config;
@@ -45,8 +40,6 @@ pub use paths::Layout;
 pub use profile::Profile;
 pub use progress::{NoProgress, Progress, ProgressEvent};
 pub use project::{LangSetup, Project};
-pub use proof::{Proof, Verdict};
-pub use task::{Attempt, Task};
 pub use units::{ByteSize, Fraction, Seconds};
 
 /// Milliseconds since the Unix epoch.

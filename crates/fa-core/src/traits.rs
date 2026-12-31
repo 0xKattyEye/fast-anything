@@ -1,16 +1,11 @@
 //! The seams of the system. Each trait is implemented in exactly one layer and used by the layers
-//! above it, so a new language, detector or cure is added without touching anything else.
+//! above it, so a new language or detector is added without touching anything else.
 
 use crate::config::{Cmd, Config, Workload};
 use crate::finding::{Finding, PlayKind};
 use crate::graph::Graph;
 use crate::lang::Language;
 use crate::profile::Profile;
-use crate::progress::Progress;
-use crate::proof::{CheckKind, Proof};
-use crate::protocol::ReplayMode;
-use crate::task::{Attempt, Brief, Scope, Task};
-use crate::units::Fraction;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------ languages
@@ -122,9 +117,9 @@ pub trait Detector: Send + Sync {
     fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding>;
 }
 
-// ------------------------------------------------------------------ plays
+// ------------------------------------------------------------------ source
 
-/// A piece of the project's source, quoted in a brief.
+/// A piece of the project's source, quoted as evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Excerpt {
     pub file: String,
@@ -132,87 +127,4 @@ pub struct Excerpt {
     pub end_line: u32,
     pub language: Option<Language>,
     pub text: String,
-}
-
-/// Everything a play needs to write its brief.
-#[derive(Debug, Clone)]
-pub struct BriefContext<'a> {
-    pub task: &'a Task,
-    pub graph: &'a Graph,
-    pub profile: Option<&'a Profile>,
-    pub config: &'a Config,
-    pub language: Language,
-    /// From [`LanguageAdapter::brief_notes`].
-    pub language_notes: Vec<String>,
-    /// From [`LanguageAdapter::native_recipe`], for the native play.
-    pub native: Option<NativeRecipe>,
-    /// The targets and the code around them.
-    pub excerpts: Vec<Excerpt>,
-    /// The approach this attempt should take, when attempts are given different ones.
-    pub angle: Option<String>,
-    /// The commands the agent can run to check itself, as `fast-anything` invocations.
-    pub self_check: String,
-}
-
-/// What a kept candidate must improve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProofGoal {
-    /// Wall time of the workload must drop by at least the minimum gain.
-    #[default]
-    Time,
-    /// Peak memory of the workload must drop by at least the minimum gain, and wall time must not
-    /// get measurably worse.
-    Memory,
-}
-
-/// How a candidate produced under one play is judged.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProofPlan {
-    pub goal: ProofGoal,
-    /// Checks that must pass for the candidate to be kept. Checks not listed still run when they
-    /// can, and a failure among them still drops the candidate; listing one makes "couldn't run"
-    /// a failure too.
-    pub required: Vec<CheckKind>,
-    pub replay: ReplayMode,
-    /// Whether generated cases make sense (they don't when the function's behaviour depends on
-    /// state the generator can't see).
-    pub fuzz: bool,
-    /// The gain the timing must show; `None` uses `proof.min_gain`.
-    pub min_gain: Option<Fraction>,
-    /// The play trades time for memory on purpose, so the memory ceiling is lifted.
-    pub allow_memory_growth: bool,
-    /// The play may merge or reorder writes to a database on purpose (batching), so the statements
-    /// are not compared one by one: the end state must match instead, and with no end state to
-    /// compare the candidate can't be kept.
-    pub regroups_writes: bool,
-}
-
-/// One cure. A play never edits code: it describes the work, bounds it, and says how the result is
-/// judged. The catalogue lives in `fa-plays`.
-pub trait Play: Send + Sync {
-    fn kind(&self) -> PlayKind;
-
-    /// `Ok` when the play can be tried on `finding`; `Err` with the reason in plain words when not.
-    fn applies(&self, finding: &Finding, graph: &Graph, config: &Config) -> Result<(), String>;
-
-    /// Different ways to go about it, for when several attempts run side by side. The first is the
-    /// default. Each is one sentence an agent can follow.
-    fn angles(&self, finding: &Finding) -> Vec<String>;
-
-    fn scope(&self, finding: &Finding, graph: &Graph, config: &Config) -> Scope;
-
-    fn brief(&self, ctx: &BriefContext<'_>) -> Brief;
-
-    fn proof_plan(&self, finding: &Finding, graph: &Graph, config: &Config) -> ProofPlan;
-}
-
-// ------------------------------------------------------------------ referee
-
-/// The only judge. Implemented by `fa-proof`; the arena and the engine depend on this trait alone.
-pub trait Referee: Send + Sync {
-    /// Judge `attempt` (its worktree holds the candidate) against the task's base commit, following
-    /// `plan`. Never trusts anything the attempt's author says, and never modifies the candidate
-    /// beyond restoring protected files.
-    fn judge(&self, task: &Task, attempt: &Attempt, plan: &ProofPlan, progress: &dyn Progress)
-    -> anyhow::Result<Proof>;
 }
