@@ -17,9 +17,11 @@ async function setup(t, diagnose = false) {
   mkdirSync(root);
   writeFileSync(join(root, 'keys.mjs'), initial);
   writeFileSync(join(root, 'select.mjs'), filter);
+  // Quick diagnosis needs enough samples in select() to suggest an edit.
+  const size = diagnose ? 24000 : 8500;
   writeFileSync(
     join(root, 'bench.mjs'),
-    "import {keys} from './keys.mjs';import {select} from './select.mjs'; const xs=Array.from({length:8500},(_,i)=>i); console.log(select(xs,keys(xs.filter(x=>x%2===0))).length);",
+    `import {keys} from './keys.mjs';import {select} from './select.mjs'; const xs=Array.from({length:${size}},(_,i)=>i); console.log(select(xs,keys(xs.filter(x=>x%2===0))).length);`,
   );
   const client = new Client({ name: 'trial-client', version: '1' });
   t.after(async () => {
@@ -149,6 +151,7 @@ test('diagnose once, then verify multi-file edits without losing source attribut
   assert.ok(d.hot.length <= 3);
   assert.equal(d.level, 'replay');
   const next = d.actions.find((a) => a.tool === 'fast_verify');
+  assert.ok(next, JSON.stringify({ actions: d.actions, hot: d.hot, coach: d.coach }));
   assert.ok(next.args.whole && next.args.budget > 0 && next.args.budget <= 90);
   const edits = [
     { file: 'keys.mjs', oldText: 'return xs;', newText: 'return new Set(xs);' },
