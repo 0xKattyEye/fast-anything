@@ -1,38 +1,21 @@
 import { z } from 'zod';
-import { commands, idPattern, modes } from './meta.js';
-import type { artifactNames, checkNames, searchNames } from './meta.js';
+import { commands, idPattern } from './meta.js';
+import type { planNames } from './meta.js';
 import { noiseLimits } from './noise-report.js';
-export { commands, version, symbolId, modes } from './meta.js';
+export { commands, version, symbolId } from './meta.js';
 export type Command = (typeof commands)[number];
-export const idSchema = z.string().regex(idPattern, 'Use an ID as history or status shows it.');
-// One session ID, or up to 16 separated by commas: scans of one side that compare adds up.
+export const idSchema = z.string().regex(idPattern, 'Use an ID as history shows it.');
+// One session ID, or up to 16 separated by commas: runs of one side that compare adds up.
 const idList = z.string().regex(/^[a-z0-9-]{1,48}(,[a-z0-9-]{1,48}){0,15}$/);
-export const runtimeGoal = z.enum(['speed', 'memory', 'cpu', 'gpu', 'vram', 'balanced']);
-export const rankingAxis = runtimeGoal.exclude(['balanced']);
-export const searchFields = {
-  confirm: z
-    .boolean()
-    .optional()
-    .describe('Recheck every winner in this session with fresh runs and tests.'),
-  autonomous: z.boolean().optional().describe('Try local edits or return a draft. Never applies.'),
-  noMemory: z.boolean().optional().describe('Ignore project history when ranking trials.'),
-  objectives: z
-    .array(rankingAxis)
-    .min(2)
-    .max(5)
-    .refine((items) => new Set(items).size === items.length, 'Choose distinct objectives.')
-    .optional()
-    .describe('Rank verified edits. First goal required.'),
-} satisfies Record<(typeof searchNames)[number], z.ZodType>;
+export const runtimeGoal = z.enum(['speed', 'memory', 'cpu', 'gpu', 'vram']);
 export type RuntimeGoal = z.infer<typeof runtimeGoal>;
-const artifactPath = z
+const path = z
   .string()
   .min(1)
   .max(2048)
   .regex(/^[^\x00-\x1f\x7f]+$/);
-const unitPrice = z.number().finite().min(0).max(1e6);
-const durationLimit = z.string().max(32).optional().describe('Per-run cap in ms or s.');
-const byteLimit = z.string().max(32).optional().describe('Per-run cap, e.g. 512MiB.');
+const durationLimit = z.string().max(32).optional().describe('Limit for every run, in ms or s.');
+const byteLimit = z.string().max(32).optional().describe('Limit for every run, e.g. 512MiB.');
 export const capFields = {
   maxTime: durationLimit,
   maxMemory: byteLimit,
@@ -42,120 +25,42 @@ export const capFields = {
   maxRead: byteLimit,
   maxWrite: byteLimit,
 };
-export const artifactFields = {
-  artifact: artifactPath.optional(),
-  compare: artifactPath.optional(),
-  delivery: z.enum(['gzip', 'brotli']).optional(),
-  baselineDelivery: z
-    .literal('gzip')
-    .optional()
-    .describe('Brotli baseline on the same files, verified on-demand gzip level 9.'),
-  downloads: z.number().int().positive().max(1e12).optional(),
-  pricePerGb: unitPrice.optional(),
-  storagePerGb: unitPrice.optional(),
-  months: z.number().int().positive().max(1200).optional(),
-  currency: z
-    .string()
-    .regex(/^[a-zA-Z]{3}$/)
-    .transform((s) => s.toUpperCase())
-    .optional(),
-  maxBytes: z.number().int().nonnegative().optional(),
-} satisfies Record<(typeof artifactNames)[number], z.ZodType>;
-export const checkFields = {
-  checks: artifactPath.optional().describe('Check plan path (default fast-checks.json).'),
+/** A file of project checks (fast-checks.json) and which of them to run. */
+export const planFields = {
+  plan: path.optional().describe('Project checks file, usually fast-checks.json.'),
   only: z
     .string()
     .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/)
     .optional()
-    .describe('Run just this check ID.'),
-  dryRun: z.boolean().optional().describe('Validate without executing project commands.'),
+    .describe('Run just this check of the file.'),
+  dryRun: z.boolean().optional().describe('Validate the file without running anything.'),
   planHash: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional()
-    .describe('SHA-256 of the reviewed plan.'),
-} satisfies Record<(typeof checkNames)[number], z.ZodType>;
+    .describe('SHA-256 of the reviewed file.'),
+} satisfies Record<(typeof planNames)[number], z.ZodType>;
 export const options = z.strictObject({
-  ...searchFields,
-  ...artifactFields,
   ...capFields,
-  ...checkFields,
-  session: idSchema.optional().describe('Session ID (default latest).'),
-  attempt: idSchema.optional().describe('Trial ID like a1.'),
-  edits: z
-    .array(
-      z.strictObject({
-        file: z.string().min(1).max(4096),
-        oldText: z.string().min(1).max(500000),
-        newText: z.string().max(500000),
-      }),
-    )
-    .min(1)
-    .max(64)
-    .optional()
-    .describe('Each oldText must match exactly once in the private draft.'),
-  lines: z
-    .string()
-    .regex(/^[1-9]\d{0,6}:[1-9]\d{0,6}$/)
-    .optional()
-    .describe(
-      'Draft START:END (1-based, max 100). Requires session and attempt. Focus defaults to main file. Use exact prepared paths.',
-    ),
-  before: idList.optional().describe('Earlier session ID for compare. Commas add up several scans.'),
-  after: idList.optional().describe('Later session ID for compare. Commas add up several scans.'),
+  ...planFields,
+  session: idSchema.optional().describe('Session ID (default: the latest find).'),
+  before: idList.optional().describe('Earlier session ID. Commas add up several runs.'),
+  after: idList.optional().describe('Later session ID. Commas add up several runs.'),
   force: z.boolean().optional().describe('Compare sessions that measured different commands.'),
-  profile: z.enum(['folded', 'speedscope']).optional().describe('Export recorded stacks in this format.'),
+  // What to measure: one of these.
+  argv: z.array(z.string()).optional().describe('Command without a shell, e.g. ["node","bench.mjs"].'),
   workload: z.string().min(1).optional().describe('Name in fast.toml.'),
   script: z.string().min(1).optional().describe('Name in package.json.'),
-  workspace: z.string().min(1).optional().describe('Package or folder for script.'),
-  noInfer: z.boolean().optional().describe('Skip inferred builds, typechecks and tests.'),
-  argv: z.array(z.string()).optional().describe('No shell. Example ["node","bench.mjs"].'),
-  whole: z
-    .boolean()
-    .optional()
-    .describe('Skip function timing and replay. Omit for profiling. Select file with focus.'),
-  calls: z.boolean().optional().describe('Require replay of recorded calls.'),
-  language: z.string().trim().min(1).max(256).optional(),
-  inputs: z.string().min(1).max(1000).optional(),
-  profileCommand: z.array(z.string()).min(1).optional(),
-  test: z.array(z.string()).optional(),
-  mode: z.enum(modes).optional(),
-  target: z
-    .string()
-    .regex(/^[a-z][a-z0-9+-]*$/)
-    .optional(),
-  focus: z.string().min(1).optional().describe('path::function or file if no function was timed.'),
-  also: z
-    .array(z.string().min(1))
-    .min(1)
-    .max(7)
-    .optional()
-    .describe('Other measured functions or, with whole, source files.'),
-  bundle: z.boolean().optional(),
-  runs: z.number().int().min(3).max(100).optional().describe('Exact timed runs per side.'),
-  gain: z.number().min(0).lt(1).optional().describe('Minimum gain (0.05 = 5%).'),
-  agent: z.string().min(1).optional(),
-  rounds: z.number().int().min(1).max(4).optional(),
-  // For noise. A round is three timed runs. (`rounds` counts editing rounds, and tops out at 4.)
-  noiseRounds: z.number().int().min(noiseLimits.minRounds).max(noiseLimits.maxRounds).optional(),
-  strategy: z.string().optional().describe('ID from fast_plan.'),
-  alloc: z.boolean().optional(),
-  quick: z.boolean().optional(),
-  deep: z.boolean().optional(),
-  budget: z.number().int().min(1).max(86400).optional(),
-  goal: z.enum([...runtimeGoal.options, 'size', 'cost']).optional(),
-  scenario: z.string().min(1).optional(),
-  base: z.string().min(1).optional(),
-  head: z.string().min(1).optional(),
-  slowdown: z.number().finite().min(0).optional(),
-  growth: z.number().finite().min(0).optional(),
-  resident: z.boolean().optional(),
-  steps: z.number().int().min(1).max(32).optional(),
-  timeout: z.number().int().min(1).max(3600).optional(),
-  build: z.array(z.string()).optional(),
-  limit: z.number().int().min(1).max(10).optional(),
-  // For scale: 3 to 8 positive whole numbers. The rest (distinct, the largest at least 4 times the
-  // smallest) is checked before anything runs.
+  scenario: z.string().min(1).optional().describe('Local HTTP scenario, usually fast-service.json.'),
+  workspace: z.string().min(1).optional().describe('Package or folder that holds the script.'),
+  noInfer: z.boolean().optional().describe('Skip the builds, type checks and tests found by themselves.'),
+  test: z.array(z.string()).optional().describe('Test command, as argv.'),
+  build: z.array(z.string()).optional().describe('Build command, as argv.'),
+  // How to find.
+  quick: z.boolean().optional().describe('Python, JavaScript and TypeScript: skip counting calls.'),
+  whole: z.boolean().optional().describe('Time the whole command only, without functions.'),
+  memory: z.boolean().optional().describe('Also attribute memory allocations to functions.'),
+  resources: z.boolean().optional().describe('Measure memory, CPU, disk and GPU over several runs.'),
   sizes: z
     .array(
       z
@@ -165,25 +70,43 @@ export const options = z.strictObject({
     )
     .min(3, 'Give at least 3 different sizes with --sizes, e.g. 2000,4000,8000.')
     .max(8, 'Give at most 8 sizes with --sizes.')
-    .optional(),
+    .optional()
+    .describe('3 to 8 input sizes. Write {n} in the command. Shows what grows fastest.'),
+  leaks: z.boolean().optional().describe('Repeat the same work and check whether memory keeps growing.'),
+  resident: z.boolean().optional().describe('With leaks and a scenario: the memory of the server process.'),
+  inputs: path.optional().describe('With leaks: JSON file with 1 to 16 lists of arguments.'),
+  profileCommand: z.array(z.string()).min(1).optional().describe('Own profiler command, as argv.'),
+  focus: z.string().min(1).optional().describe('path::function, or the number of a problem.'),
+  // How to compare and check.
+  base: z.string().min(1).optional().describe('Git revision to compare with.'),
+  head: z.string().min(1).optional().describe('Later Git revision. Default: the files as they are now.'),
+  findCommit: z.boolean().optional().describe('Search the Git history for the commit that slowed it.'),
+  steps: z.number().int().min(1).max(32).optional().describe('Most revisions to measure.'),
+  goal: runtimeGoal.optional().describe('What has to improve. Default: speed.'),
+  gain: z.number().min(0).lt(1).optional().describe('Smallest gain that counts (0.05 = 5%).'),
+  slowdown: z.number().finite().min(0).optional().describe('Allowed slowdown (0.05 = 5%).'),
+  growth: z.number().finite().min(0).optional().describe('Allowed growth of the goal (0.05 = 5%).'),
+  runs: z.number().int().min(3).max(100).optional().describe('Exact timed runs per side.'),
+  budget: z.number().int().min(1).max(86400).optional().describe('Most seconds to spend.'),
+  timeout: z.number().int().min(1).max(3600).optional().describe('Most seconds for one run.'),
+  noise: z.boolean().optional().describe('Measure how small a change can be seen on this machine.'),
+  noiseRounds: z.number().int().min(noiseLimits.minRounds).max(noiseLimits.maxRounds).optional(),
+  // Reports and setup.
+  profile: z.enum(['folded', 'speedscope']).optional().describe('Also export the recorded stacks.'),
+  all: z.boolean().optional().describe('One page with every saved run of the project.'),
+  language: z.string().trim().min(1).max(256).optional(),
 });
 export type Options = z.infer<typeof options>;
-export type Mode = (typeof modes)[number];
 export type SymbolRef = { file: string; name: string; line: number };
-export type Rewrite = { id: string; title: string; strategy: string; line: number; reason: string };
 export type Hot = {
   sampled?: boolean;
-  rewrites?: Rewrite[];
-  // Edits that save memory and may cost time: offered for the memory goal only.
-  lean?: Rewrite[];
   runtime?: SymbolRef;
   mapping?: 'sourcemap' | 'tsconfig';
   symbol: SymbolRef;
   self: number;
   total: number;
   // Seconds in the function and in what it called outside the project (built-ins, the runtime,
-  // libraries), up to the next project function. Absent in scans from before 5.0 and for
-  // languages whose profiler reports own time only.
+  // libraries), up to the next project function. Absent for languages whose profiler reports own time only.
   charged?: number;
   share: number;
   // The lines most of the function's time goes to, heaviest first, with the part of the run spent
@@ -191,7 +114,7 @@ export type Hot = {
   lines?: [line: number, share: number][];
   calls: number | null;
   distinct: number | null;
-  // Fingerprinted calls before a census limit. This subset cannot qualify a cache rewrite.
+  // Fingerprinted calls before a census limit.
   inputPrefix?: { calls: number; distinct: number };
   pure: boolean;
   known: boolean;
@@ -229,6 +152,7 @@ export type HotLine = {
   loopDepth?: number;
   code?: string;
 };
+/** What the measurements say about one function. */
 export type Opportunity = {
   lines?: HotLine[];
   operation?: {
@@ -246,18 +170,6 @@ export type Opportunity = {
   evidence: string;
   suggestion: string;
   caution: string;
-  rewrite?: Rewrite;
-};
-export type FocusContext = {
-  level: Scan['level'];
-  quick: boolean;
-  opportunity: Opportunity;
-  measured: { self: number; total: number; calls: number | null; distinct: number | null } | null;
-  runtime?: SymbolRef;
-  facts?: Facts;
-  checks: string[];
-  constraints: string[];
-  alternatives: Opportunity[];
 };
 export type Issue = {
   blockers?: string[];
@@ -271,9 +183,18 @@ export type Issue = {
   portable: boolean;
   evidence: { label: string; value: string }[];
   risk: string;
+  /** Whether the cause was counted in the run or read from the code. */
+  certainty?: 'measured' | 'inferred';
+};
+/** What the clean run used, next to its time. */
+export type Usage = {
+  peakBytes?: number;
+  cpuSeconds?: number;
+  readBytes?: number;
+  writeBytes?: number;
 };
 export type Scan = {
-  verificationCosts?: import('./engine/verification-budget.js').VerificationCosts;
+  usage?: Usage;
   childProcesses?: {
     command: string;
     seconds: number;
@@ -288,14 +209,6 @@ export type Scan = {
     nativeSamples?: number;
     nativeFunctions?: { name: string; file?: string; line?: number; samples: number }[];
   }[];
-  callReplay?: {
-    target: SymbolRef;
-    adapter: string;
-    recorded: number;
-    provided: number;
-    distinct: number;
-    observedSeconds?: number;
-  };
   index?: {
     parsed: number;
     reused: number;
@@ -309,7 +222,6 @@ export type Scan = {
   stdoutChecks?: Partial<Record<'baseline' | 'profile' | 'census', boolean>>;
   checks?: string[];
   links?: Record<string, Facts>;
-  opportunities?: Opportunity[];
   // Sampled import lines in the private tree. Inclusive shares may overlap.
   importSites?: { file: string; line: number; module: string; inclusiveShare: number }[];
   // Counts belong to each callee's first calls, not to one caller or the whole run.
@@ -354,47 +266,80 @@ export type Scan = {
   libraries?: { name: string; share: number; callers: { symbol: SymbolRef; share: number }[] }[];
   hot: Hot[];
   flame: [string[], number][];
-  ports: boolean;
   tests: boolean;
   runs: number;
   gain: number;
 };
-export type Choice = {
-  rewrite?: Rewrite;
-  strategy: string;
-  language: string;
-  reason: string;
-  available: boolean;
-  tool?: string;
-  kind: 'local' | 'port';
-};
-export type ExtraTarget = { focus: SymbolRef; runtime?: SymbolRef; rewrite?: Rewrite };
-export type Plan = {
-  additional?: ExtraTarget[];
-  mode: Mode;
-  focus: SymbolRef;
-  reason: string;
+/** One thing that costs time, as `find` lists it and `explain` opens it. */
+export type Finding = {
+  /** Its place in the list, 1 for the most expensive. */
+  number: number;
+  kind: string;
+  type:
+    | 'compute'
+    | 'wait'
+    | 'lock'
+    | 'repeat'
+    | 'startup'
+    | 'memory'
+    | 'disk'
+    | 'process'
+    | 'library'
+    | 'runtime';
+  /** The kind in words: "N+1 requests". */
+  label: string;
+  title: string;
+  where?: { file: string; function?: string; line?: number };
   share: number;
-  choices: Choice[];
-  warnings: string[];
-  advice?: { strategy: string; reason: string };
-  // Stay in the language or port. The facts are measured, the choice is for the agent and the user.
-  decision?: Decision;
+  seconds: number;
+  /** The most the whole run could speed up if this cost nothing. */
+  upTo?: number;
+  /**
+   * How sure the cause is. `measured`: counted during the run. `likely`: the time is measured and the
+   * cause is read from the code. `unknown`: only the place is known.
+   */
+  certainty: 'measured' | 'likely' | 'unknown';
+  lines?: HotLine[];
+  places?: { file: string; line: number; note: string }[];
+  evidence: string[];
+  /** What to try, and what must stay the same. */
+  try: string;
+  keep: string;
 };
-export type Decision = {
-  // What the measurements say: 'keep' the language first, or 'open' when a port is worth weighing.
-  favors: 'keep' | 'open';
-  why: string;
-  keep: { language: string; reason: string };
-  // How much faster the whole run would be if the own work of this function cost nothing. The functions it calls are not in it.
-  ceiling?: number;
-  ports: { language: string; strategy: string; reason: string }[];
-  ask: string;
+export type PortQuestion = { function: string; file: string; share: number; from: string; question: string };
+export type Findings = {
+  summary: string;
+  findings: Finding[];
+  /** Findings left out of the list because each costs too little. */
+  smaller: number;
+  /** Where all of the run went, adding up to the whole. */
+  account: { kind: string; title: string; share: number }[];
+  port?: PortQuestion;
+  notes: string[];
+};
+export type Explanation = {
+  finding?: Finding;
+  function?: {
+    id: string;
+    line: number;
+    endLine?: number;
+    self: number;
+    total: number;
+    calls: number | null;
+    distinct: number | null;
+    runtime?: string;
+  };
+  callers: { id: string; line: number; seconds: number }[];
+  callees: { id: string; line: number; seconds: number }[];
+  io: { kind: string; line: number | null; count: number; distinct: number | null; seconds: number }[];
+  watch: string[];
+  checks: string[];
+  others: { number?: number; title: string; share: number }[];
 };
 export type Timing = {
   limits?: import('./limits.js').LimitReport;
   recheck?: import('./calibration.js').Recheck;
-  goal?: RuntimeGoal;
+  goal?: RuntimeGoal | 'balanced';
   resources?: import('./measurements.js').Comparison;
   maxSlowdown?: number;
   before: number;
@@ -434,13 +379,11 @@ export type Timing = {
   };
   samples: { base: number[]; trial: number[]; control: number[] };
 };
+/** The worker's answer about one edit. `verdict` says it for people and agents. */
 export type Result = {
-  budget?: import('./engine/verification-budget.js').VerificationBudget;
-  unchangedFile?: string;
   testCounts?: { runner: string; before: number; after: number | null };
-  suite?: import('./checks/index.js').CheckReport;
   level?: 'replay' | 'workload';
-  // Why the whole command was compared although the scan meant to replay single calls.
+  // Why the whole command was compared although single calls could have been.
   fallback?: string;
   status: 'keep' | 'rejected' | 'inconclusive';
   reason: string;
@@ -462,9 +405,6 @@ export type ReplayCounts = {
       unusable: number;
     }[];
   };
-  adapter?: string;
-  provided?: number;
-  buildFlags?: string[];
   witnesses?: number;
   witnessMix?: { recorded: number; test: number; edge: number; fuzz: number; raised: number };
   mutations?: {
@@ -483,75 +423,33 @@ export type ReplayCounts = {
   caught: number;
   mutants: number;
 };
+export type Verdict = {
+  /** Whether the goal (time unless another was asked for) improved. */
+  speed: 'faster' | 'not-faster' | 'slower' | 'unknown';
+  /** Whether the program still does the same. */
+  result: 'same' | 'changed' | 'unknown';
+  /** Faster, and the same result. */
+  ok: boolean;
+  headline: string;
+  reason: string;
+  next?: string;
+  warnings: string[];
+};
+/** One `check` of the project's files against the copy that `find` measured. */
 export type Attempt = {
-  workloadEdit?: true;
-  reviewPlan?: ReviewPlan;
-  objective?: Objective;
-  implementation?: 'builtin' | 'custom' | 'editor';
-  additional?: ExtraTarget[];
-  runtime?: SymbolRef;
   id: string;
-  focus: SymbolRef;
-  choice: Choice;
-  artifacts?: string[];
-  build?: string[];
-  result?: Result;
-  verifiedAt?: string;
-  previous?: { at?: string; patch?: string; result: Result; implementation?: Attempt['implementation'] }[];
-  patch?: string;
+  /** The changed files, and the functions changed in them where they can be told. */
   paths?: string[];
-  files?: Record<string, [string | null, string | null]>;
-};
-export type Objective = {
-  goal: RuntimeGoal;
-  slowdown?: number;
-  gain?: number;
-} & import('./limits.js').Caps;
-export type ReviewPlan = {
-  checks: string;
-  planHash: string;
-  steps: { id: string; kind: import('./checks/plan.js').CheckKind }[];
-  inputs: { path: string; digest: string }[];
-};
-export type Confirmation = {
-  status: 'pending' | 'passed' | 'inconclusive' | 'rejected' | 'no-winner';
-  runs: number;
-  attempt?: string;
+  functions?: string[];
   patch?: string;
-  evidence?: string;
-  reason?: string;
-};
-export type Search = Objective & {
-  confirm?: boolean;
-  objectives?: z.infer<typeof rankingAxis>[];
-  memory?: import('./performance-memory.js').PerformanceMemory;
-  autonomous?: boolean;
-  splitTrials?: number;
-  coverage?: {
-    plannedFunctions: number;
-    plannedFiles: number;
-    triedFunctions: number;
-    triedFiles: number;
-    replayedFunctions: number;
-  };
-  reviewPlan?: ReviewPlan;
-  budget: number;
-  limit: number;
-  deep: boolean;
-  available: number;
-  tried: number;
-  elapsed: number;
-  stop: 'running' | 'exhausted' | 'budget' | 'limit' | 'needs-edit' | 'cancelled';
+  result?: Result;
+  verdict?: Verdict;
+  verifiedAt?: string;
+  // Sessions of 4.5.0 and earlier name one function and how it was edited.
+  focus?: SymbolRef;
 };
 export type Session = {
-  confirmation?: Confirmation;
   engine?: string;
-  memoryEligible?: boolean;
-  objectives?: Search['objectives'];
-  reviewPlan?: ReviewPlan;
-  objective?: Objective;
-  callDigest?: string;
-  search?: Search;
   execution?: import('./ts/project.js').Execution;
   modules?: string[];
   id: string;
@@ -562,100 +460,44 @@ export type Session = {
   request: Options;
   scan: Scan;
   attempts: Attempt[];
-  // The chosen draft can precede later automatic trials. Preserve chronological order.
-  currentAttempt?: string;
-  comparison?: string[];
-  delivery?: { attempt: string; patch: string; operation: 'apply' | 'undo' };
-  applied?: string;
-  undone?: string;
 };
 export type Progress = (message: string) => void;
-export type Outcome =
-  | 'running'
-  | 'ready'
-  | 'needs-input'
-  | 'measured'
-  | 'planned'
-  | 'needs-edit'
-  | 'verified'
-  | 'rejected'
-  | 'inconclusive'
-  | 'applied'
-  | 'undone'
-  | 'ok';
+export type Outcome = 'found' | 'ready' | 'passed' | 'failed' | 'unclear' | 'needs-input' | 'ok';
 export type Action = {
   command: Command;
   title: string;
-  effect: 'read' | 'run' | 'stage' | 'apply' | 'undo';
-  tool: string;
+  effect: 'read' | 'run' | 'write';
+  tool?: string;
   args: Options;
   argv: string[];
 };
 export type View = {
-  budget?: import('./engine/verification-budget.js').VerificationBudget;
-  coach?: import('./coach.js').Coach;
-  confirmation?: Confirmation;
-  currentAttempt?: string;
-  decision?: import('./decision.js').Decision;
-  architecture?: import('./architecture.js').Architecture;
-  tradeoffs?: import('./tradeoffs.js').Tradeoffs;
-  reviewPlan?: ReviewPlan;
-  check?: import('./checks/index.js').CheckReport;
-  checkPlan?: string;
-  size?: import('./size/index.js').SizeReport;
-  objective?: Objective;
+  action: Command;
+  root?: string;
+  outcome?: Outcome;
+  summary?: string;
+  message?: string;
+  session?: string;
+  busy?: boolean;
+  scan?: Scan;
+  found?: Findings;
+  explanation?: Explanation;
+  check?: Attempt;
   resources?: import('./measurements.js').ResourceReport;
   scale?: import('./scale.js').ScaleReport;
   noise?: import('./noise-report.js').NoiseReport;
   leaks?: import('./leaks/index.js').LeakReport;
-  search?: Search;
   service?: import('./service/index.js').ServiceReport;
   regression?: import('./regression/index.js').RegressionResult;
-  studio?: { path: string; sessions: number; verified: number; checks: number; skipped: number };
-  outcome?: Outcome;
-  busy?: boolean;
-  summary?: string;
-  actions?: Action[];
-  delivery?: Session['delivery'];
-  applied?: string;
-  undone?: string;
+  compare?: import('./compare.js').Comparison;
+  plan?: import('./checks/index.js').CheckReport;
   project?: import('./ts/project.js').Inspection;
   execution?: import('./ts/project.js').Execution;
-  support?: typeof import('./languages.js').coverage;
   languageSupport?: ReturnType<typeof import('./languages.js').languageInfo>;
-  action: string;
-  // The local service scenario the session measured. Commands that time a plain command cannot take it over.
-  scenario?: string;
-  // The command the session measured, when a follow-up needs to measure it again another way.
-  rerun?: Pick<Options, 'argv' | 'workload' | 'script' | 'workspace' | 'noInfer'>;
-  context?: FocusContext;
-  session?: string;
-  root?: string;
-  scan?: Scan;
-  plan?: Plan;
-  attempt?: Attempt;
-  attempts?: Attempt[];
-  winner?: string;
-  workspace?: string;
-  brief?: string;
-  diff?: string;
-  draftChanged?: boolean;
-  draftSource?: {
-    attempt: string;
-    editable: boolean;
-    file: string;
-    start: number;
-    end: number;
-    total: number;
-    text: string;
-  };
-  missingEdit?: { file: string; projectChanged?: boolean };
-  report?: string;
-  message?: string;
   tools?: Record<string, string | null>;
-  // `speedup` is the verified winner's measured ratio, when the session was judged on elapsed time.
-  history?: { id: string; command: string; created: string; verdict: string; speedup?: number }[];
-  compare?: import('./compare.js').Comparison;
+  history?: { id: string; command: string; created: string; seconds: number; verdict: string }[];
+  dashboard?: { path: string; sessions: number; checks: number; skipped: number };
+  report?: string;
   profile?: import('./profile.js').ProfileFile;
-  next?: string;
+  actions?: Action[];
 };

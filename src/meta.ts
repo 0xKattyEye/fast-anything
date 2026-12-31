@@ -1,65 +1,28 @@
-import type { Attempt, Result, SymbolRef, Timing, ReplayCounts } from './model.js';
-export const version = '4.5.0';
+import type { ReplayCounts, Result, SymbolRef, Timing } from './model.js';
+export const version = '4.5.1';
 export const rebuildHint =
-  'Set checks.build in fast.toml and run a project-relative output excluded from the snapshot. Rescan so edits reach the measured program.';
-export const modes = ['auto', 'native', 'port'] as const;
-// A session or trial ID. The schema in model.ts and the plain check in workspace.ts both read it here.
+  'Set build under [checks] in fast.toml, start the program that build writes, and run fast find again.';
+// A session or check ID. The schema in model.ts and the plain check in workspace.ts both read it here.
 export const idPattern = /^[a-z0-9-]{1,48}$/;
-// These two read the machine, never the project's saved data, so a folder that contains that data does not stop them.
-// The worker's words when a function's calls could not be recorded, so verification has nothing to replay.
+// The worker's words when a function's calls could not be recorded, so there is nothing to replay.
 export const unrecorded = /no replayable calls were recorded/i;
+// These read the machine, never the project's saved data, so a folder that contains that data does not stop them.
 export const inventory = (command?: string) => command === 'doctor' || command === 'languages';
+// The four that do the work, then the ones around them.
 export const commands = [
-  'doctor',
-  'languages',
-  'init',
-  'inspect',
+  'find',
+  'explain',
+  'compare',
   'check',
-  'scan',
-  'scale',
-  'context',
-  'plan',
-  'prepare',
-  'verify',
-  'go',
-  'optimize',
-  'size',
-  'resources',
-  'noise',
-  'leaks',
-  'service',
-  'guard',
-  'investigate',
-  'studio',
-  'status',
-  'history',
-  'compare',
-  'diff',
   'report',
-  'apply',
-  'undo',
+  'history',
+  'init',
+  'languages',
+  'doctor',
 ] as const;
-// Options that only some commands take, by group. Their schemas are in model.ts, which the compiler
-// holds to these names; a command that takes none of them does not load it.
-export const searchNames = ['autonomous', 'noMemory', 'objectives', 'confirm'] as const;
-export const checkNames = ['checks', 'only', 'dryRun', 'planHash'] as const;
-export const artifactNames = [
-  'artifact',
-  'compare',
-  'delivery',
-  'baselineDelivery',
-  'downloads',
-  'pricePerGb',
-  'storagePerGb',
-  'months',
-  'currency',
-  'maxBytes',
-] as const;
-export const searchKeys: ReadonlySet<string> = new Set(searchNames);
-export const checkKeys: ReadonlySet<string> = new Set(checkNames);
-export const artifactKeys: ReadonlySet<string> = new Set(artifactNames);
-// A trial can cover a whole file: when no function was timed, or when only its stdin cases are compared.
-// It is saved under one of these names. People read the file.
+// Options that only `check --plan` takes. Their schemas are in model.ts, which the compiler holds to these names.
+export const planNames = ['plan', 'only', 'dryRun', 'planHash'] as const;
+export const planKeys: ReadonlySet<string> = new Set(planNames);
 export const wholeFile = '[workload]';
 const isFile = (s: SymbolRef) => s.name === wholeFile || s.name === '[stdin]';
 const topLevel = /^(<module>|\(module\))$/;
@@ -75,25 +38,7 @@ export const issueTitle = (issue: { title: string; targets: SymbolRef[] }) => {
 // A service scenario runs through our own driver. People chose the scenario, not the driver's path.
 export const commandLabel = (command: string) =>
   command.replace(/^.*[\\/]service[\\/]driver\.js"? (.+) --supervised$/, 'Local service · $1');
-export const scopeId = (s: SymbolRef) => (isFile(s) ? s.file : symbolId(s));
-export function replayTitle(adapter?: string) {
-  return adapter === 'command' ? 'Command replay' : 'Call replay';
-}
-export function replayLabel(p: ReplayCounts) {
-  const n = p.recorded + p.generated + (p.provided ?? 0);
-  if (!p.adapter) return n + ' replayed calls';
-  return (
-    p.adapter +
-    ' · ' +
-    (p.provided ? p.provided + ' provided' : p.recorded + ' distinct recorded') +
-    ' · ' +
-    p.generated +
-    ' generated · ' +
-    p.skipped +
-    ' skipped · ' +
-    (p.adapter === 'command' ? 'stdout for each input' : 'return values and argument mutations')
-  );
-}
+export const replayLabel = (p: ReplayCounts) => p.recorded + p.generated + ' replayed calls';
 
 // A replay keep can still have surviving or inconclusive mutation trials.
 // Use the worker's aggregate once, including for multi-target patches.
@@ -159,12 +104,6 @@ export function sensitivity(p: Result['replay']): string[] {
   });
 }
 
-export function trialName(a: Attempt) {
-  if (a.implementation === 'custom') return 'Custom edit · ' + a.choice.language;
-  if (a.implementation === 'editor') return 'Editor · ' + a.choice.language;
-  if (a.additional?.length) return 'Combined · ' + (a.additional.length + 1) + ' functions';
-  return a.choice.rewrite?.title ?? [a.choice.language, a.choice.strategy].filter(Boolean).join(' / ');
-}
 // Keep the plain timing summaries together. The checkout thread uses this module too.
 // A fixed schedule, a legacy count or a missing draw cannot support odds.
 export function drawnSeed(draw?: { order?: string; orderSeed?: string }) {
@@ -249,24 +188,3 @@ export function uncertainTiming(r?: Result) {
 
 export const symbolId = (t: SymbolRef) => t.file + '::' + t.name;
 
-// The recorder names the executed symbol. The user edits its source, which
-// may be different after a build. Never guess which member failed to record.
-export function missingReplay(a: Attempt, reason: string): SymbolRef | undefined {
-  const missed = 'inconclusive replay. Cases missed every planted bug for ';
-  const incomplete = 'inconclusive replay. Could not complete any planted error checks for ';
-  const mixed = 'inconclusive replay. No planted errors caught for ';
-  let failed: string | undefined;
-  if (reason.startsWith(missed)) failed = reason.slice(missed.length);
-  else if (reason.startsWith(incomplete)) failed = reason.slice(incomplete.length);
-  else if (reason.startsWith(mixed))
-    failed = /^(.+)\. Survived \d+, incomplete checks \d+$/.exec(reason.slice(mixed.length))?.[1];
-  if (!unrecorded.test(reason) && !failed) return;
-  const targets = [a, ...(a.additional ?? [])];
-  if (targets.length === 1 && unrecorded.test(reason)) return a.focus;
-  const matches = targets.filter(
-    (h) =>
-      failed === symbolId(h.runtime ?? h.focus) ||
-      reason.includes('no replayable calls were recorded for ' + symbolId(h.runtime ?? h.focus) + '. '),
-  );
-  if (matches.length === 1) return matches[0]!.focus;
-}

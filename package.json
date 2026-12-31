@@ -89,8 +89,6 @@
   },
   "dependencies": {
     "@babel/parser": "8.1.9",
-    "@babel/traverse": "8.1.8",
-    "@babel/types": "8.1.8",
     "@jridgewell/trace-mapping": "0.3.31",
     "@modelcontextprotocol/sdk": "1.32.3",
     "get-tsconfig": "4.14.8",
@@ -102,7 +100,7 @@
     "@resvg/resvg-js": "2.6.2",
     "@types/node": "26.6.12",
     "prettier": "3.10.3",
-    "tsx": "4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "7.1.2"
   }
 }

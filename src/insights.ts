@@ -3,9 +3,6 @@ import type {
   HotLine,
   Scan,
   Opportunity,
-  FocusContext,
-  Options,
-  Rewrite,
   SymbolRef,
 } from './model.js';
 import { costly, whole } from './hot-lines.js';
@@ -13,7 +10,14 @@ import { subject, symbolId } from './meta.js';
 export { reach } from './hot-lines.js';
 import { applicationSource, protectedSource } from './languages.js';
 
-const waits = new Set(['n-plus-one', 'sequential-waits', 'repeated-io']);
+const waits = new Set([
+  'n-plus-one',
+  'sequential-waits',
+  'repeated-io',
+  'polling',
+  'lock-wait',
+  'idle-wait',
+]);
 const pct = (n: number) => (n * 100).toFixed(1) + '%';
 const label = (n: number) => n.toLocaleString('en-US');
 export const factsFor = (scan: Scan, h: Hot) => scan.links?.[symbolId(h.runtime ?? h.symbol)];
@@ -80,7 +84,7 @@ export function issueFor(scan: Scan, h: Hot) {
 
 // The part of the run in a function and in what it called outside the project. A Python function that
 // only calls built-ins has next to no time of its own, and still it is the one that asked for theirs.
-function chargedShare(scan: Scan, h: Hot) {
+export function chargedShare(scan: Scan, h: Hot) {
   if (!h.charged || h.charged <= h.self) return h.share;
   const known = h.self > 0 && h.share > 0 ? h : scan.hot.find((x) => x.self > 0 && x.share > 0);
   if (known) return Math.min(1, Math.max(h.share, (h.charged * known.share) / known.self));
@@ -102,7 +106,7 @@ function chargedShare(scan: Scan, h: Hot) {
 // Stack totals overlap. Use only a region actually identified by the worker,
 // never a wrapper's raw inclusive time. When the self samples are dispersed
 // across many helpers the enclosing algorithm can be the best place to edit.
-function shareOf(scan: Scan, h: Hot) {
+export function shareOf(scan: Scan, h: Hot) {
   const issue = issueFor(scan, h);
   if (
     issue?.kind === 'hot-compute' &&
@@ -117,124 +121,21 @@ function shareOf(scan: Scan, h: Hot) {
   const own = chargedShare(scan, h);
   return issue && waits.has(issue.kind) ? Math.max(own, issue.share) : own;
 }
-// An allocation can be large even if the operation takes very little time.
-// Prefer edits that remove storage to indexes and caches that add it. This
-// ranks candidates only. A peak reduction still needs the worker's proof.
-const storageEdits = new Set([
-  'token-pass',
-  'stream-sum',
-  'split-count',
-  'split-suffix',
-  'split-prefix',
-  'split-remainder',
-  'parse-pairs',
-  'first-by-sort',
-  'group-bucket',
-  'loop-append',
-  'loop-assign',
-  'reduce-append',
-  'reduce-assign',
-  'python-range',
-  'python-append',
-  'python-split-count',
-  'python-split-edge',
-  'python-stream',
-]);
-export const savesStorage = (rule?: Rewrite) => !!rule && storageEdits.has(rule.id);
-
 export function allocationBytes(scan: Scan, h: Hot) {
   const n = factsFor(scan, h)?.allocation?.bytes;
   return n && Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function storageCandidate(scan: Scan, h: Hot) {
-  return (
-    !!h.rewrites?.some(savesStorage) &&
-    !waits.has(issueFor(scan, h)?.kind ?? '') &&
-    (h.self > 0 || (h.calls ?? 0) > 0 || allocationBytes(scan, h) > 0)
-  );
-}
-
-export function priorities(
-  scan: Scan,
-  options: Pick<Options, 'goal' | 'strategy' | 'target' | 'mode'> = {},
-) {
-  const memory =
-    options.goal === 'memory' && !options.strategy && !options.target && options.mode !== 'port';
-  // When the same address names several functions, memory samples cannot
-  // tell us which one owns the allocation. Never infer a target from it.
-  const counts = new Map<string, number>();
-  if (memory)
-    for (const h of scan.hot) {
-      const key = symbolId(h.symbol);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
+/** The functions of the project by what they cost, the most expensive first. */
+export function priorities(scan: Scan) {
   const ranked = scan.hot.filter(
-    (h) =>
-      h.known &&
-      !/^[<(]/.test(h.symbol.name) &&
-      !protectedSource(h.symbol.file) &&
-      (!memory || counts.get(symbolId(h.symbol)) === 1),
+    (h) => h.known && !/^[<(]/.test(h.symbol.name) && !protectedSource(h.symbol.file),
   );
-  const measured = ranked.filter(
-    (h) => h.self > 0 || h.calls || shareOf(scan, h) > 0 || (memory && allocationBytes(scan, h) > 0),
-  );
+  const measured = ranked.filter((h) => h.self > 0 || h.calls || shareOf(scan, h) > 0);
   return (measured.length ? measured : ranked)
-    .map((h) => ({
-      h,
-      share: shareOf(scan, h),
-      storage: Number(memory && storageCandidate(scan, h)),
-      bytes: memory ? allocationBytes(scan, h) : 0,
-    }))
-    .sort((a, b) => b.storage - a.storage || b.bytes - a.bytes || b.share - a.share || b.h.self - a.h.self)
+    .map((h) => ({ h, share: shareOf(scan, h) }))
+    .sort((a, b) => b.share - a.share || b.h.self - a.h.self)
     .map((row) => row.h);
-}
-// A runtime may inline a function into its caller: the samples then land on the caller, often the
-// module's own top-level code. A CPU cost that the scan located inside this function counts for it.
-function locatedShare(scan: Scan, h: Hot) {
-  let share = chargedShare(scan, h);
-  for (const issue of scan.issues) {
-    if (issue.kind !== 'hot-compute') continue;
-    for (const at of issue.locations ?? []) {
-      if (at.file !== h.symbol.file || at.line < h.symbol.line) continue;
-      const nearer = scan.hot.some(
-        (o) =>
-          o !== h && o.symbol.file === at.file && o.symbol.line > h.symbol.line && o.symbol.line <= at.line,
-      );
-      if (!nearer) share = Math.max(share, issue.share);
-    }
-  }
-  return share;
-}
-// Time sampled in code that is no function of the map: a module's own top-level lines, an anonymous
-// frame. When a runtime inlines the functions called from there, their time is counted here.
-function unplacedShare(scan: Scan) {
-  let share = 0;
-  for (const h of scan.hot) if (!h.known && /^[<(]/.test(h.symbol.name)) share += h.share;
-  return share;
-}
-export function builtIn(scan: Scan, ranked: Hot[], o: Options = {}) {
-  const lead = ranked[0];
-  if (!lead || o.focus || o.mode === 'port' || o.target || (o.agent && !o.bundle)) return;
-  if (o.goal === 'memory' && !o.strategy) {
-    const lean = ranked.find((h) => storageCandidate(scan, h));
-    if (lean) return lean;
-  }
-  const local = ranked.find((h) => h.rewrites?.some((r) => !o.strategy || r.strategy === o.strategy));
-  if (!local || o.bundle || o.strategy) return local;
-  if (waits.has(issueFor(scan, lead)?.kind ?? '')) return;
-  if (local === lead) return local;
-  // A local edit needs enough measured headroom to warrant a trial. Keep
-  // explicit selections available regardless of estimated impact.
-  const goal = o.gain ?? scan.gain ?? 0.03;
-  const share = locatedShare(scan, local);
-  if (share >= goal && share * 2 >= shareOf(scan, lead)) return local;
-  // More of the run sits in unplaced code than in any function: the ranking cannot tell which function
-  // costs the most. A function that ran and has a concrete edit is then the better thing to try, and
-  // the trial's own timing decides.
-  const unplaced = unplacedShare(scan);
-  if (unplaced >= goal && unplaced > shareOf(scan, lead) && (local.self > 0 || local.calls)) return local;
-  return;
 }
 
 export function costName(kind: string) {
@@ -256,7 +157,7 @@ export function costName(kind: string) {
   return names[kind] ?? (kind.charAt(0).toUpperCase() + kind.slice(1)).replaceAll('-', ' ');
 }
 
-const guidance: Record<string, [string, string]> = {
+export const guidance: Record<string, [string, string]> = {
   'n-plus-one': [
     'Collect the lookup keys, fetch a batch and map results back to the original order.',
     'Check duplicate keys, missing rows, transaction boundaries and query counts.',
@@ -530,7 +431,7 @@ function measuredCallers(scan: Scan, h: Hot) {
 // two examples at most, without adding shares or assuming identical inputs
 // across helpers. These observations never participate in rewrite selection.
 export function repeatedInputs(scan: Scan): Scan['repeatedInputs'] {
-  if (!scan.links || scan.level === 'workload' || scan.callReplay || scan.quick || scan.prebuilt) return;
+  if (!scan.links || scan.level === 'workload' || scan.quick || scan.prebuilt) return;
   const allowed = applicationSource([scan.profileArgv]);
   const leads = [];
   for (const h of scan.hot) {
@@ -754,7 +655,6 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
   const pattern = costly(h, facts?.patterns ?? []).find(
     (p) => Object.hasOwn(guidance, p.kind) && said(p.kind),
   );
-  const rewrite = !waits.has(issue?.kind ?? '') ? h.rewrites?.[0] : undefined;
   const specific =
     issue && !['hot-compute', 'repeated-call'].includes(issue.kind) && said(issue.kind) ? issue : undefined;
   const kind = specific?.kind ?? pattern?.kind ?? (issue && said(issue.kind) ? issue.kind : 'hot-compute');
@@ -777,11 +677,9 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
     share > charged &&
     share > scan.gain &&
     charged < scan.gain &&
-    !rewrite &&
     scan.level === 'replay' &&
     !scan.quick &&
     !scan.prebuilt &&
-    !scan.callReplay &&
     scan.stdoutChecks?.profile === true &&
     !Object.values(scan.stdoutChecks).includes(false) &&
     h.sampled &&
@@ -863,18 +761,15 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
         : deed
           ? 'Check how much data each call handles.'
           : undefined;
-    // A targeted rewrite may still be safe, but it does not license skipping
-    // a separate call shown by the measured edge in the agent's diagnosis.
     const advice =
       [deed && 'It ' + deed + '.', trace, often?.text].filter(Boolean).join(' ') ||
       'Reduce the work within each call.';
-    const suggestion = rewrite?.reason ?? location + advice;
+    const suggestion = location + advice;
     const caution = 'Preserve the number and order of calls, state changes and errors.';
     return {
       ...measured,
       suggestion,
       caution,
-      rewrite,
       operation: operation && { ...operation, experiment: suggestion, validation: caution },
     };
   }
@@ -921,205 +816,16 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
     ...measured,
     operation,
     suggestion:
-      !specific && rewrite
-        ? rewrite.reason
-        : operation
-          ? operation.experiment
-          : inLibrary
-            ? inLibrary
-            : issue?.kind === 'hot-compute' && share > charged && !often?.text
+      operation
+        ? operation.experiment
+        : inLibrary
+          ? inLibrary
+          : issue?.kind === 'hot-compute' && share > charged && !often?.text
               ? (start ? start + ' ' : '') +
                 'Trace the work below ' +
                 subject(h.symbol) +
                 '. Look for repeated passes over the same data before changing a single helper.'
               : suggestion,
     caution: operation && !specific && !pattern ? operation.validation : caution,
-    rewrite,
   };
-}
-/**
- * What to say when no measured function can be edited here. "Use a longer command" is wrong advice when
- * the time is known and lies in a library or in files a build writes.
- */
-export function nothingToEdit(scan: Scan) {
-  if (scan.level === 'workload' && !scan.hot.length && scan.files === 0)
-    return 'Only the whole command was measured. No editable source files were found. Scan from the project that contains the source.';
-  const sampled = scan.hot.filter(
-    (h) => h.sampled !== false && h.share > 0 && !/^[<(]/.test(h.symbol.name),
-  );
-  const output = sampled.filter((h) => !h.known && /(?:^|\/)(?:dist|build|out|lib)\//.test(h.symbol.file));
-  const share = output.reduce((sum, h) => sum + h.share, 0);
-  if (share >= 0.05) {
-    const file = output[0]!.symbol.file;
-    const folder = /^(?:.*?\/)?(?:dist|build|out|lib)(?=\/)/.exec(file)![0];
-    return (
-      'The measured functions are in ' +
-      folder +
-      ', which is build output. The list shows where the time goes. To test a change, scan the project that holds their source, with its build under [checks] in fast.toml.'
-    );
-  }
-  const library = scan.issues.find((issue) => issue.kind === 'library-hotspot');
-  if (library)
-    return (
-      library.title.replaceAll('`', '') +
-      '. No function of your own takes time worth an edit. Look at how often the library is called and with what.'
-    );
-  // The worker groups waits across call sites, even when a caller has no CPU samples.
-  const child = scan.notes?.find((note) =>
-    note.startsWith('Time goes to programs that were not seen from inside:'),
-  );
-  if (child) return child;
-  const unmapped = sampled.filter((h) => !h.known).sort((a, b) => b.share - a.share)[0];
-  if (unmapped)
-    return (
-      'The profiler sampled ' +
-      symbolId(unmapped.symbol) +
-      ' but could not match it to editable source. Check whether the command runs a bundle or generated code. Try scanning the original source or use --whole to compare the entire command.'
-    );
-  return 'This scan measured no function that can be edited. Try a longer command that exercises application code.';
-}
-/**
- * Why a function could not be chosen, with the names the scan did measure. A person who mistyped a name
- * reads the right spelling here and does not have to run the scan again to find it.
- */
-export function focusProblem(scan: Scan, focus: string | undefined, found: number) {
-  const names = [
-    ...new Set(
-      priorities(scan)
-        .filter((h) => h.known && !protectedSource(h.symbol.file))
-        .map((h) => symbolId(h.symbol)),
-    ),
-  ];
-  const measured = names.length
-    ? ' Measured here: ' +
-      names.slice(0, 5).join(', ') +
-      (names.length > 5 ? ' and ' + (names.length - 5) + ' more.' : '.')
-    : ' ' + nothingToEdit(scan);
-  if (!focus) return 'No measured function can be chosen from this scan.' + measured;
-  if (found > 1)
-    return (
-      '--focus ' +
-      focus +
-      ' matches ' +
-      found +
-      ' measured functions. Write one as path::function.' +
-      measured
-    );
-  if (found === 1)
-    return '--focus ' + focus + ' is a measured function that cannot be edited here.' + measured;
-  return 'No measured function matches --focus ' + focus + '. Write it as path::function.' + measured;
-}
-export function focusContext(scan: Scan, focus?: string): FocusContext {
-  const ranked = priorities(scan);
-  const rows = focus
-    ? scan.hot.filter(
-        (h) =>
-          symbolId(h.symbol) === focus ||
-          h.symbol.name === focus ||
-          (scan.level === 'workload' && h.symbol.file === focus),
-      )
-    : ranked.slice(0, 1);
-  const h = rows[0];
-  if (rows.length !== 1 || !h?.known || protectedSource(h.symbol.file))
-    throw new Error(focusProblem(scan, focus, rows.length));
-  const facts = factsFor(scan, h);
-  const constraints = outputWarnings(scan);
-  if (scan.quick)
-    constraints.push(
-      'Quick scan. Only sampled files were mapped. Run a full scan for argument counts and wider dependencies.',
-    );
-  if (scan.callReplay && symbolId(scan.callReplay.target) === symbolId(h.symbol))
-    constraints.push(
-      scan.callReplay.adapter === 'command'
-        ? 'Command replay compares stdout for each input. Check external effects with project tests.'
-        : 'Function replay checks return values and arguments after each call. Check external effects and exceptions with project tests.',
-    );
-  else if (scan.level !== 'replay')
-    constraints.push(
-      'Only the complete workload can be verified here. Check individual cases with project tests.',
-    );
-  if (h.runtime)
-    constraints.push(
-      'Edit the original source. Line numbers in the dependency evidence refer to the rebuilt runtime module.',
-    );
-  if (facts?.effects.length)
-    constraints.push('Preserve observed behavior around ' + facts.effects.join(', ') + '.');
-  if (scan.level === 'replay' && h.calls && h.distinct == null && !scan.quick)
-    constraints.push(
-      countedPrefix(scan, h)
-        ? reusable(scan, h)
-          ? 'Input counts cover only the first calls. Check later inputs, state and side effects before reusing work.'
-          : 'Input counts cover only the first calls. Preserve each call and its effects.'
-        : 'Only the call count is available. Input diversity could not be estimated.',
-    );
-  if (h.distinct && h.calls && h.calls > h.distinct * 3 && !cacheable(scan, h))
-    constraints.push(
-      'Repeated arguments alone do not justify caching. Check receiver state, shared data and side effects.',
-    );
-  const checks = scan.checks ?? [scan.built ? 'build' : '', scan.tests ? 'test' : ''].filter(Boolean);
-  if (!checks.includes('test'))
-    constraints.push(
-      'No project test command is configured. Add a representative check before relying on this result.',
-    );
-  const scope = scan.level === 'workload';
-  const selected = opportunity(scan, h);
-  if (scope)
-    Object.assign(selected, {
-      kind: 'workload',
-      evidence: 'File selected for a whole-command comparison.',
-      suggestion: 'Locate the cost inside this file before changing it.',
-    });
-  return {
-    level: scan.level,
-    quick: !!scan.quick,
-    opportunity: selected,
-    measured:
-      scope || h.sampled === false
-        ? null
-        : { self: h.self, total: h.total, calls: h.calls, distinct: h.distinct },
-    runtime: h.runtime,
-    facts,
-    checks,
-    constraints,
-    alternatives: scope
-      ? []
-      : ranked
-          .filter((x) => x !== h)
-          .slice(0, 3)
-          .map((x) => opportunity(scan, x)),
-  };
-}
-export function briefContext(scan: Scan, focus: SymbolRef) {
-  const h = scan.hot.find((h) => matches(h, focus));
-  if (!h || !h.known || protectedSource(focus.file) || scan.level === 'workload') return [];
-  const c = focusContext(scan, symbolId(focus)),
-    f = c.facts;
-  const list = (key: 'callers' | 'callees') =>
-    f?.[key]
-      .slice(0, 3)
-      .map((x) => symbolId(x.symbol))
-      .join(', ');
-  const deps = f?.sites
-    .filter((s) => s.target)
-    .slice(0, 5)
-    .map((s) => s.target)
-    .join(', ');
-  return [
-    c.opportunity.evidence,
-    c.opportunity.suggestion,
-    c.opportunity.caution,
-    ...(c.opportunity.operation
-      ? [
-          'Use the measured call path to choose the scale of this edit. The percentages overlap and do not predict savings.',
-          ...[c.opportunity.operation.experiment, c.opportunity.operation.validation].filter(
-            (note) => note !== c.opportunity.suggestion && note !== c.opportunity.caution,
-          ),
-        ]
-      : []),
-    ...(list('callers') ? ['Sampled callers · ' + list('callers')] : []),
-    ...(list('callees') ? ['Sampled callees · ' + list('callees')] : []),
-    ...(deps ? ['Resolved source calls · ' + deps] : []),
-    ...(c.checks.length ? ['Project checks · ' + c.checks.join(', ')] : []),
-    ...c.constraints,
-  ];
 }
