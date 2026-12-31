@@ -159,15 +159,19 @@ name = "fa-app"
 version = "4.5.1"
 dependencies = [
  "anyhow",
+ "fa-core",
+ "fa-graph",
  "fa-sys",
  "fa-worker",
  "fastrand",
+ "globset",
  "rayon",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -191,7 +191,10 @@ type Target = (Symbol, Option<Symbol>);
 /// `find` saw. Then the whole command decides.
 fn targets(scan: &Scan, whole: bool, changed: Option<&Changed>) -> Option<Vec<Target>> {
     let changed = changed.filter(|changed| {
-        !changed.module_level && scan.level == Level::Replay && !whole && changed.functions.iter().all(|f| f.kind != "removed")
+        !changed.module_level
+            && scan.level == Level::Replay
+            && !whole
+            && changed.functions.iter().all(|f| f.kind != "removed")
     })?;
     let edited: Vec<_> = changed.functions.iter().filter(|f| f.kind == "changed").collect();
     let repeats = |file: &str| {
@@ -209,7 +212,8 @@ fn targets(scan: &Scan, whole: bool, changed: Option<&Changed>) -> Option<Vec<Ta
 
 pub fn check(vault: &Vault, session: &mut Session, options: &Options, progress: Progress) -> Result<Attempt> {
     let state = vault.dir(&session.id)?;
-    let scan: Scan = serde_json::from_value(session.scan.clone()).context("Cannot read this session. Run find again.")?;
+    let scan: Scan =
+        serde_json::from_value(session.scan.clone()).context("Cannot read this session. Run find again.")?;
     let prebuilt = session.execution.as_ref().and_then(|run| run["prebuilt"].as_str());
     if let Some(program) = prebuilt.or(scan.prebuilt.then_some("The program")) {
         return Err(Problem::rebuild(&format!(
@@ -219,7 +223,7 @@ pub fn check(vault: &Vault, session: &mut Session, options: &Options, progress: 
     progress("Reading what changed");
     let changes = vault.changes(session)?;
     if changes.paths.is_empty() {
-        return Err(Problem::new(
+        return Err(Problem::error(
             "nothing_changed",
             "The files are the same as when find measured them. Edit the code, then run check again.",
             "",
@@ -446,7 +450,9 @@ pub fn verdict(result: &Value) -> Verdict {
     let over = timing.as_ref().and_then(|t| t.limits.as_ref()).is_some_and(|limits| limits.status == Status::Exceeded);
     let headline = match (same, speed) {
         _ if ok => match &metric {
-            Some(metric) => format!("Better: {} went down{by}, and the result is the same.", limits::label(metric).to_lowercase()),
+            Some(metric) => {
+                format!("Better: {} went down{by}, and the result is the same.", limits::label(metric).to_lowercase())
+            }
             None => format!("Faster:{by}, and the result is the same."),
         },
         (Same::Changed, _) => match step {
@@ -465,7 +471,15 @@ pub fn verdict(result: &Value) -> Verdict {
         _ if timing.is_some() => Some("Close other programs, give the command more work or use more --runs."),
         _ => Some("See the reason, then run check again."),
     };
-    Verdict { speed, result: same, ok, headline, reason, next: next.map(String::from), warnings: warnings(result, timing.as_ref()) }
+    Verdict {
+        speed,
+        result: same,
+        ok,
+        headline,
+        reason,
+        next: next.map(String::from),
+        warnings: warnings(result, timing.as_ref()),
+    }
 }
 
 fn warnings(result: &Value, timing: Option<&Timing>) -> Vec<String> {
@@ -493,7 +507,8 @@ fn warnings(result: &Value, timing: Option<&Timing>) -> Vec<String> {
 /// Whether `file` is a benchmark that loads the measured code: it decides how much work is done, so an
 /// edit there can do less and print the same.
 fn decides_the_work(base: &Path, file: &str) -> bool {
-    let stem = |path: &str| Path::new(path).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem =
+        |path: &str| Path::new(path).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let name = |path: &str| match stem(path).as_str() {
         "index" | "__init__" => Path::new(path).parent().map(|dir| stem(&dir.to_string_lossy())).unwrap_or_default(),
         name => name.to_string(),
@@ -529,13 +544,55 @@ mod tests {
     #[test]
     fn a_verdict_answers_both_questions() {
         let rows = [
-            (json!({"status": "keep", "reason": "", "timing": timing(1.8, 2.2)}), true, Speed::Faster, Same::Same, "Faster: 2.00×, and the result is the same."),
-            (json!({"status": "rejected", "reason": "slower", "timing": timing(0.5, 0.7)}), false, Speed::Slower, Same::Same, "Slower than before."),
-            (json!({"status": "rejected", "reason": "no", "timing": timing(0.99, 1.02)}), false, Speed::NotFaster, Same::Same, "Not faster by enough to count."),
-            (json!({"status": "inconclusive", "reason": "no", "timing": timing(0.8, 1.4)}), false, Speed::Unknown, Same::Same, "I cannot tell."),
-            (json!({"status": "rejected", "reason": "test failed. 1 of 3"}), false, Speed::Unknown, Same::Changed, "It no longer passes: test failed."),
-            (json!({"status": "rejected", "reason": "stdout differs from original"}), false, Speed::Unknown, Same::Changed, "The result changed."),
-            (json!({"status": "inconclusive", "reason": "incomplete observation"}), false, Speed::Unknown, Same::Unknown, "I cannot tell."),
+            (
+                json!({"status": "keep", "reason": "", "timing": timing(1.8, 2.2)}),
+                true,
+                Speed::Faster,
+                Same::Same,
+                "Faster: 2.00×, and the result is the same.",
+            ),
+            (
+                json!({"status": "rejected", "reason": "slower", "timing": timing(0.5, 0.7)}),
+                false,
+                Speed::Slower,
+                Same::Same,
+                "Slower than before.",
+            ),
+            (
+                json!({"status": "rejected", "reason": "no", "timing": timing(0.99, 1.02)}),
+                false,
+                Speed::NotFaster,
+                Same::Same,
+                "Not faster by enough to count.",
+            ),
+            (
+                json!({"status": "inconclusive", "reason": "no", "timing": timing(0.8, 1.4)}),
+                false,
+                Speed::Unknown,
+                Same::Same,
+                "I cannot tell.",
+            ),
+            (
+                json!({"status": "rejected", "reason": "test failed. 1 of 3"}),
+                false,
+                Speed::Unknown,
+                Same::Changed,
+                "It no longer passes: test failed.",
+            ),
+            (
+                json!({"status": "rejected", "reason": "stdout differs from original"}),
+                false,
+                Speed::Unknown,
+                Same::Changed,
+                "The result changed.",
+            ),
+            (
+                json!({"status": "inconclusive", "reason": "incomplete observation"}),
+                false,
+                Speed::Unknown,
+                Same::Unknown,
+                "I cannot tell.",
+            ),
         ];
         for (result, ok, speed, same, headline) in rows {
             let v = verdict(&result);
@@ -557,10 +614,14 @@ mod tests {
     #[test]
     fn single_calls_are_repeated_only_for_functions_find_saw() {
         let symbol = |name: &str| Symbol { file: "a.py".into(), name: name.into(), line: 1 };
-        let hot = |name: &str, calls| crate::scan::Hot { symbol: symbol(name), known: true, calls, ..Default::default() };
+        let hot =
+            |name: &str, calls| crate::scan::Hot { symbol: symbol(name), known: true, calls, ..Default::default() };
         let scan = Scan { level: Level::Replay, hot: vec![hot("f", Some(3)), hot("g", None)], ..Scan::default() };
         let changed = |rows: &[(&str, &str)], module_level| Changed {
-            functions: rows.iter().map(|(id, kind)| ChangedFunction { id: format!("a.py::{id}"), kind: (*kind).into() }).collect(),
+            functions: rows
+                .iter()
+                .map(|(id, kind)| ChangedFunction { id: format!("a.py::{id}"), kind: (*kind).into() })
+                .collect(),
             module_level,
         };
         let seen = |changed: Changed| targets(&scan, false, Some(&changed)).map(|rows| rows.len());

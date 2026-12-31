@@ -93,12 +93,14 @@ impl Engine<'_> {
             return Err(Problem::input("Give a workload name or a command after --, not both."));
         }
         if options.has("whole") && options.any(&["profileCommand", "quick", "memory"]) {
-            return Err(Problem::input("--whole times no function, so it does not go with --quick, --memory or --profile-command."));
+            return Err(Problem::input(
+                "--whole times no function, so it does not go with --quick, --memory or --profile-command.",
+            ));
         }
         if !options.any(WORKLOAD) && !options.has("scenario") {
             // Without a command, run the obvious one. When there is none, or more than one, say what there is.
             let project = project::inspect(&self.vault.root)?;
-            if !project.has_one_command() {
+            if project.workloads.is_empty() && project.benchmark.is_none() && project.suggestion.is_none() {
                 return Ok(Answer {
                     outcome: Outcome::NeedsInput,
                     summary: "Say which command to measure.".into(),
@@ -450,7 +452,8 @@ fn doctor() -> Answer {
                 "lua" => "-v",
                 _ => "--version",
             };
-            let done = fa_sys::proc::Command::new(program, &here).args([flag]).timeout(Duration::from_secs(5)).run().ok()?;
+            let done =
+                fa_sys::proc::Command::new(program, &here).args([flag]).timeout(Duration::from_secs(5)).run().ok()?;
             let said = if done.stdout.trim().is_empty() { &done.stderr } else { &done.stdout };
             let mut lines = said.lines().map(str::trim).filter(|line| !line.is_empty());
             let line = if *name == "nvcc" { lines.find(|line| line.contains("release")) } else { lines.next() };

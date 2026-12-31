@@ -17,17 +17,17 @@ pub struct Problem {
 }
 
 impl Problem {
-    pub fn new(code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+    pub fn error(code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         Problem { code, message: message.into(), hint: hint.into() }.into()
     }
 
     pub fn rebuild(message: &str) -> anyhow::Error {
-        Problem::new("rebuild_required", message, BUILD_HINT)
+        Problem::error("rebuild_required", message, BUILD_HINT)
     }
 
     /// An option or a command that cannot be used like this.
     pub fn input(message: impl Into<String>) -> anyhow::Error {
-        Problem::new("invalid_input", message, "")
+        Problem::error("invalid_input", message, "")
     }
 }
 
@@ -59,15 +59,15 @@ const REMOVED: &[&str] = &["optimize", "go", "prepare", "apply", "undo", "diff",
 
 pub fn unknown_command(name: &str) -> anyhow::Error {
     if let Some((_, now)) = RENAMED.iter().find(|(old, _)| *old == name) {
-        return Problem::new("command_moved", format!("fast {name} is now fast {now}."), "");
+        return Problem::error("command_moved", format!("fast {name} is now fast {now}."), "");
     }
     if REMOVED.contains(&name) {
         let message = format!(
             "fast {name} was removed in 4.5.1. Fast Anything no longer edits code: fast find shows what is slow, you or your agent edit it, and fast check tells whether it worked."
         );
-        return Problem::new("command_moved", message, "");
+        return Problem::error("command_moved", message, "");
     }
-    Problem::new("invalid_input", format!("Unknown command {name}."), "Run fast --help to list the commands.")
+    Problem::error("invalid_input", format!("Unknown command {name}."), "Run fast --help to list the commands.")
 }
 
 /// Failures known by their words, most of them from the worker or from the program that was measured: the
@@ -150,15 +150,13 @@ pub fn read(error: &anyhow::Error, agent: bool) -> Problem {
     };
     let printed = message.starts_with("The command failed");
     let lower = raw.to_lowercase();
-    let known = KNOWN
-        .iter()
-        .find(|(says, code, _)| says.iter().any(|words| lower.contains(words)) && (!printed || BY_PROGRAM.contains(code)));
+    let known = KNOWN.iter().find(|(says, code, _)| {
+        says.iter().any(|words| lower.contains(words)) && (!printed || BY_PROGRAM.contains(code))
+    });
     let (code, hint) = known.map_or(("operation_failed", ""), |(_, code, hint)| (*code, *hint));
     // Windows does not look for `name.cmd` in the current folder when this variable is set.
-    let hidden = cfg!(windows)
-        && printed
-        && known.is_none()
-        && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some();
+    let hidden =
+        cfg!(windows) && printed && known.is_none() && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some();
     let hint = if hidden {
         "This Windows does not look for programs in the current folder. If the command runs a script by name, write .\\name.cmd, not name.cmd."
     } else {
@@ -209,7 +207,11 @@ mod tests {
     fn failures_get_a_code_and_a_hint() {
         for (text, code, message) in [
             ("baseline build failed. exit 1", "build_failed", "The build failed: exit 1"),
-            ("baseline failed. Error: Cannot find module 'x'", "dependency_missing", "The command failed: Error: Cannot find module 'x'"),
+            (
+                "baseline failed. Error: Cannot find module 'x'",
+                "dependency_missing",
+                "The command failed: Error: Cannot find module 'x'",
+            ),
             ("baseline failed. no session for you", "operation_failed", "The command failed: no session for you"),
             ("No session yet.", "session_missing", "No session yet."),
             ("cannot find the program nope", "program_missing", "Cannot find the program nope"),

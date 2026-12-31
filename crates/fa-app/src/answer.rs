@@ -91,7 +91,12 @@ fn short(value: Value) -> Value {
         Value::Number(number) if number.is_f64() => {
             let exact = number.as_f64().unwrap_or_default();
             let short = format!("{exact:.3e}").parse::<f64>().unwrap_or(exact);
-            if short.fract() == 0.0 && short.abs() < 1e15 { json!(short as i64) } else { json!(short) }
+            // `3`, not `3.0`.
+            if short.fract() == 0.0 && short.abs() < 1e15 {
+                format!("{short:.0}").parse::<i64>().map_or(json!(short), Value::from)
+            } else {
+                json!(short)
+            }
         }
         Value::Array(list) => list.into_iter().map(short).collect(),
         Value::Object(map) => map.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k, short(v))).collect(),
@@ -149,7 +154,10 @@ impl Answer {
             if self.explanation.is_none() {
                 put("findings", found.findings.iter().enumerate().map(|(at, f)| finding(f, at < 3)).collect());
                 put("smaller", if found.smaller > 0 { json!(found.smaller) } else { Value::Null });
-                put("account", found.account.iter().map(|part| json!({"title": part.title, "share": part.share})).collect());
+                put(
+                    "account",
+                    found.account.iter().map(|part| json!({"title": part.title, "share": part.share})).collect(),
+                );
                 put("notes", if found.notes.is_empty() { Value::Null } else { json!(found.notes) });
             }
             put("port", json!(found.port));
@@ -185,6 +193,9 @@ mod tests {
 
     #[test]
     fn numbers_are_short_and_whole_ones_stay() {
-        assert_eq!(short(json!({"a": 0.123_456_789, "b": 12_345_678, "c": 3.0, "d": null})), json!({"a": 0.1235, "b": 12_345_678, "c": 3}));
+        assert_eq!(
+            short(json!({"a": 0.123_456_789, "b": 12_345_678, "c": 3.0, "d": null})),
+            json!({"a": 0.1235, "b": 12_345_678, "c": 3})
+        );
     }
 }

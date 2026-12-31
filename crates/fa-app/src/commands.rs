@@ -140,9 +140,16 @@ mod tests {
 
     #[test]
     fn an_option_of_another_command_is_refused_by_name() {
-        let refused = |name: &str, options: Options| find(name).and_then(|c| c.accept(&options).err()).map(|e| e.to_string());
-        assert_eq!(refused("explain", Options::default().with("runs", 5)).as_deref(), Some("explain does not take --runs."));
-        assert_eq!(refused("history", Options::default().with("argv", ["x"].as_slice())).as_deref(), Some("history does not take a command after --."));
+        let refused =
+            |name: &str, options: Options| find(name).and_then(|c| c.accept(&options).err()).map(|e| e.to_string());
+        assert_eq!(
+            refused("explain", Options::default().with("runs", 5)).as_deref(),
+            Some("explain does not take --runs.")
+        );
+        assert_eq!(
+            refused("history", Options::default().with("argv", ["x"].as_slice())).as_deref(),
+            Some("history does not take a command after --.")
+        );
         assert_eq!(refused("find", Options::default().with("runs", 5)), None);
     }
 }
