@@ -221,7 +221,13 @@ test('the command line names the option, the accepted values and its own help', 
   for (const [args, message] of cases) {
     const result = run(args, { cwd: where.root, home: where.home });
     assert.equal(result.status, 1, args.join(' ') + '\n' + result.stderr);
-    const lines = result.stderr.split('\n').filter((line) => line.trim());
+    const lines = result.stderr
+      .replace(
+        /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n(?:\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n)?/gm,
+        '',
+      )
+      .split('\n')
+      .filter((line) => line.trim());
     assert.equal(lines.length, 2, args.join(' ') + '\n' + result.stderr);
     assert.match(lines[0], message, args.join(' '));
     assert.match(lines[1], new RegExp('fast ' + args[0] + ' --help'), args.join(' '));
