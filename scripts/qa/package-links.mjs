@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { posix, resolve } from 'node:path';
+import { basename, dirname, posix, resolve } from 'node:path';
 
 export function brokenLinks(files, text) {
   const missing = new Set();
@@ -21,7 +21,8 @@ export function brokenLinks(files, text) {
 if (import.meta.main) {
   const archive = resolve(process.argv[2]);
   const tar = (mode, ...files) =>
-    execFileSync('tar', [mode, archive, ...files], {
+    execFileSync('tar', [mode, basename(archive), ...files], {
+      cwd: dirname(archive),
       encoding: 'utf8',
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -17,6 +17,16 @@ function tree(t, files) {
   return root;
 }
 const manifest = (name, more = '') => '[package]\nname = "' + name + '"\nversion = "0.1.0"\n' + more;
+
+test('a symlink in the snapshot directory path does not mark its JavaScript as prebuilt', (t) => {
+  const root = tree(t, { 'app.mjs': 'console.log(1)' });
+  const box = tree(t, { 'actual/app.mjs': 'console.log(1)' });
+  const alias = join(box, 'alias');
+  symlinkSync(join(box, 'actual'), alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const selected = { argv: ['node', 'app.mjs'] };
+  useBuilt(root, alias, selected);
+  assert.equal(selected.prebuilt, undefined);
+});
 
 test('a program in target/ brings the cargo command that builds it', (t) => {
   const root = tree(t, { 'Cargo.toml': manifest('app') });

@@ -362,7 +362,6 @@ export function compact(view: View) {
             previous: attempt.previous?.map((p) => ({
               at: p.at,
               status: p.result.status,
-              patch: p.patch,
               // A valid result for an earlier edit cannot confirm a different patch.
               samePatch: p.patch && attempt.patch ? p.patch === attempt.patch : undefined,
               warning: verificationWarning(p.result),

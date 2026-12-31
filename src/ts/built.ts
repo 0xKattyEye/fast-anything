@@ -71,7 +71,11 @@ export function useBuilt(root: string, base: string, selected: Execution, worklo
   const program = js ? entry : runner;
   // Node's entry is a file. A bare executable name is looked up on PATH.
   if (!js && !/[\\/]/.test(program)) return;
-  const local = projectPath(root, resolve(root, command?.cwd ?? '.', program));
+  const resolved = resolve(root, command?.cwd ?? '.', program);
+  const absoluteFile = isAbsolute(program) ? programFile(resolved) : undefined;
+  const local =
+    projectPath(root, resolved) ??
+    (absoluteFile && projectPath(realpathSync(root), realpathSync(absoluteFile)));
   if (!local) return;
   const own = programFile(join(root, local));
   const path = parts(local).join('/');
@@ -81,7 +85,7 @@ export function useBuilt(root: string, base: string, selected: Execution, worklo
     return;
   }
   const copied = programFile(join(base, local));
-  if (copied && !projectPath(base, realpathSync(copied))) {
+  if (copied && !projectPath(realpathSync(base), realpathSync(copied))) {
     selected.prebuilt = path;
     return;
   }

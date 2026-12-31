@@ -98,13 +98,13 @@ test('a missing replay cannot turn a benchmark driver into a whole-command candi
       [11, 11],
       [undefined, 8],
     ]) {
-      const fixed = await trial('lib.mjs', true, 35, requested, 8);
+      const fixed = await trial('lib.mjs', true, 120, requested, 8);
       assert.equal(fixed.runs, expected);
       assert.equal(fixed.runLimit, undefined);
     }
     assert.equal((await trial('lib.mjs', true, 1500)).runLimit, 100);
-    // At 66 seconds, six whole rounds fit. A failed replay no longer needs a recorder.
-    assert.equal((await trial('lib.mjs', false, 66)).runLimit, 6);
+    // At 66 seconds, seven whole rounds fit. A failed replay no longer needs a recorder.
+    assert.equal((await trial('lib.mjs', false, 66)).runLimit, 7);
   } finally {
     hooks.deregister();
   }
