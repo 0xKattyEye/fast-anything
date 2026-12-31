@@ -151,13 +151,19 @@ impl Vault {
         fa_sys::fs::remove_dir_all(&dir)
     }
 
-    /// Copies the project as it is now. A failed copy leaves nothing behind.
-    pub fn snapshot(&self, progress: Progress) -> Result<Taken> {
+    /// A new empty folder, whose name sorts after the ones before it.
+    pub fn reserve(&self) -> Result<(String, PathBuf)> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let id = format!("{}-{}", base36(now), nonce());
         let state = self.dir(&id)?;
         private_dir(self.home()?)?;
         std::fs::create_dir(&state).with_context(|| format!("Cannot create {}", state.display()))?;
+        Ok((id, state))
+    }
+
+    /// Copies the project as it is now. A failed copy leaves nothing behind.
+    pub fn snapshot(&self, progress: Progress) -> Result<Taken> {
+        let (id, state) = self.reserve()?;
         self.fill(&id, &state, progress).inspect_err(|_| {
             // What went wrong matters more than a file that cannot be removed right now.
             let _ = self.discard(&id);
@@ -260,7 +266,7 @@ impl Vault {
 }
 
 /// Writes the files of the branch. Large projects can take minutes on Windows.
-fn check_out(tree: &Path) -> Result<()> {
+pub fn check_out(tree: &Path) -> Result<()> {
     let args = ["-c", "checkout.workers=8", "read-tree", "--reset", "-u", "HEAD"];
     let limit = Duration::from_secs(if cfg!(windows) { 600 } else { 120 });
     git::output(tree, git::command(tree, &args)?.timeout(limit).run()?).map(drop)
@@ -286,7 +292,7 @@ fn share(base: &Path, to: &Path) -> Result<String> {
 
 /// Marks a copy as exactly what Git wrote, before anything of the project runs in it. The worker then
 /// knows an untouched file by its times alone (`fa_sys::git::Sealed`).
-fn seal(tree: &Path) -> Result<()> {
+pub fn seal(tree: &Path) -> Result<()> {
     let git = tree.join(".git");
     let mark = git.join(fa_sys::git::SEAL);
     let changed = |path: &Path| Stamp::of(path).map(|stamp| stamp.changed);

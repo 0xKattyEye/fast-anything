@@ -17,13 +17,13 @@ use crate::project::{self, Execution, Request};
 use crate::scan::{Phases, Scan};
 use crate::session::Session;
 use crate::vault::{Taken, Vault};
-use crate::{Progress, built, code, commands, emitted, ignored, libraries, paths, profile, words, worker};
+use crate::{Progress, built, code, commands, emitted, ignored, libraries, paths, plan, profile, pull, words, worker};
 
 const AFTER_EDIT: &str = "After your edit: is it faster, and still right?";
 
 pub struct Engine<'a> {
     pub vault: Vault,
-    progress: Progress<'a>,
+    pub progress: Progress<'a>,
 }
 
 impl std::fmt::Debug for Engine<'_> {
@@ -40,6 +40,9 @@ pub fn run(root: &Path, command: &str, options: &Options, progress: Progress) ->
     match command.name {
         "languages" => return languages(options.text("language")),
         "doctor" => return Ok(doctor()),
+        // These have the whole command, or a place of their own for what they save.
+        "check" if options.has("plan") => return plan::run(&paths::project(root)?, options, progress),
+        "pr" => return pull::run(root, options, progress),
         _ => {}
     }
     let engine = Engine { vault: Vault::open(root, None)?, progress };
@@ -47,6 +50,7 @@ pub fn run(root: &Path, command: &str, options: &Options, progress: Progress) ->
         "find" => engine.find(options),
         "explain" => engine.explain(options),
         "check" => engine.check(options),
+        "compare" => engine.compare(options),
         "history" => engine.history(),
         "init" => engine.init(options),
         name => bail!("{name} is not there yet."),
@@ -62,7 +66,7 @@ pub fn run(root: &Path, command: &str, options: &Options, progress: Progress) ->
 }
 
 /// The request of a person, as the project module reads it.
-fn selected(root: &Path, options: &Options, init: bool) -> Result<Execution> {
+pub fn selected(root: &Path, options: &Options, init: bool) -> Result<Execution> {
     project::execution(
         root,
         &Request {
@@ -377,13 +381,14 @@ pub fn read(session: &Session) -> Result<Scan> {
 }
 
 /// Stops this process's work after some seconds.
-struct Timer {
+#[derive(Debug)]
+pub struct Timer {
     end: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     due: Instant,
 }
 
 impl Timer {
-    fn start(seconds: u64) -> Timer {
+    pub fn start(seconds: u64) -> Timer {
         let end = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let limit = Duration::from_secs(seconds);
         let watched = end.clone();
@@ -399,7 +404,7 @@ impl Timer {
         Timer { end, due: Instant::now() + limit }
     }
 
-    fn rang(&self) -> bool {
+    pub fn rang(&self) -> bool {
         Instant::now() >= self.due
     }
 }

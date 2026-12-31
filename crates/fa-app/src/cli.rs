@@ -13,7 +13,7 @@ use crate::page::Tone;
 use crate::problems::{self, Problem};
 use crate::progress::{Spinner, job};
 use crate::terminal::{Ink, draw, look, width};
-use crate::{commands, engine, help, mcp, views};
+use crate::{commands, engine, help, mcp, pull, views};
 
 /// What was typed, before it means anything.
 #[derive(Debug, Default)]
@@ -198,8 +198,19 @@ fn start(args: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
-    let mut answer = invoke(&folder, command.name, &typed.options, typed.json)?;
-    if typed.json {
+    if typed.github {
+        if !typed.options.0.is_empty() {
+            return Err(Problem::input("--github takes the commits from the pull request. Remove the other options."));
+        }
+        typed.options = pull::from_github(&pull::event()?, |name| std::env::var(name).ok())?;
+    }
+    if typed.markdown && typed.json {
+        return Err(Problem::input("Choose --markdown or --json."));
+    }
+    let mut answer = invoke(&folder, command.name, &typed.options, typed.json || typed.markdown)?;
+    if typed.markdown {
+        print(&views::page(&answer, "", typed.details, false).markdown());
+    } else if typed.json {
         let mut out = answer.json(false);
         if let (true, Some(scan)) = (typed.details, &answer.scan) {
             out["scan"] = json!(scan);
