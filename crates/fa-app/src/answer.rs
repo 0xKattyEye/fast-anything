@@ -28,11 +28,13 @@ pub struct Action {
     pub command: &'static str,
     pub title: String,
     pub options: Options,
+    /// The project, when the person is in another folder.
+    pub folder: Option<String>,
 }
 
 impl Action {
     pub fn new(command: &'static str, title: impl Into<String>, options: Options) -> Action {
-        Action { command, title: title.into(), options }
+        Action { command, title: title.into(), options, folder: None }
     }
 }
 
@@ -80,6 +82,9 @@ pub struct Answer {
     pub history: Option<Vec<Past>>,
     pub tools: Option<Vec<Tool>>,
     pub languages: Option<Vec<Support>>,
+    /// Answers that need no more than words and tables, ready to show, with the same as data by its name.
+    pub pages: Vec<crate::page::Page>,
+    pub data: Vec<(&'static str, Value)>,
     /// Files that were written: what each is, and its path.
     pub files: Vec<(&'static str, String)>,
     pub next: Vec<Action>,
@@ -164,7 +169,9 @@ impl Answer {
         }
         if let Some(explanation) = &self.explanation {
             for (key, value) in json!(explanation).as_object().into_iter().flatten() {
-                put(key, value.clone());
+                if value.as_array().is_none_or(|rows| !rows.is_empty()) {
+                    put(key, value.clone());
+                }
             }
             put("finding", explanation.finding.as_ref().map_or(Value::Null, |f| finding(f, true)));
         }
@@ -175,6 +182,9 @@ impl Answer {
         put("history", json!(self.history));
         put("tools", json!(self.tools));
         put("languages", json!(self.languages));
+        for (key, value) in &self.data {
+            put(key, value.clone());
+        }
         for (key, path) in &self.files {
             put(key, json!(path));
         }

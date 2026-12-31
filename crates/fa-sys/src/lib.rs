@@ -4,6 +4,7 @@
 //!   peak memory.
 //! - [`git`]: everything through the `git` command line, never touching the user's branch, index
 //!   or files unless a function says so.
+//! - [`term`]: the size of the terminal, single keys and Ctrl+C.
 //! - [`fs`]: atomic writes, hashes, links, locks and glob matching.
 //!
 //! This is the only crate that uses `unsafe`: the Job Object, junction, file time, processor time, memory and stack
@@ -24,3 +25,4 @@ mod junction;
 #[cfg(windows)]
 pub mod sample;
 mod stamp;
+pub mod term;

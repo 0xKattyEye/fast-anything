@@ -35,6 +35,14 @@ pub fn slashes(path: &Path) -> String {
     if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
 }
 
+/// A path to show: `~` stands for the home folder.
+pub fn short(path: &str) -> String {
+    match std::env::home_dir().and_then(|home| Some(path.strip_prefix(home.to_str()?)?.to_string())) {
+        Some(rest) if rest.starts_with(['/', '\\']) => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 pub fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
 }

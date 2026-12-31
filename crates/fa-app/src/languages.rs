@@ -20,6 +20,14 @@ pub enum Level {
 }
 
 impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Complete => "Complete",
+            Level::Functions => "Functions",
+            Level::Command => "Command",
+        }
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
             Level::Complete => "function, line, cause and waits",

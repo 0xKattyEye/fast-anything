@@ -27,3 +27,7 @@ toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[bin]]
+name = "fast"
+path = "src/main.rs"

@@ -95,3 +95,11 @@ codegen-units = 1
 strip = true
 # No folder of the machine that built it ends up in a published program.
 trim-paths = "object"
+
+# For trying things out: nearly as fast to run, much faster to build.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = "debuginfo"

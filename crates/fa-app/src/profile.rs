@@ -31,9 +31,35 @@ fn plain(file: &str) -> String {
     file.strip_prefix("./").map(String::from).unwrap_or(file)
 }
 
+/// Python lets go of a line only at the next call or jump, so a sample taken during `v not in seen` shows the
+/// line after it, `seen.append(v)`. Gives that time back to the slow line, where the line after it only
+/// touches a container.
+fn settle(scan: &mut Scan) {
+    const LIGHT: &[&str] =
+        &["append", "add", "extend", "pop", "get", "setdefault", "discard", "remove", "insert", "len"];
+    for hot in scan.hot.iter_mut().filter(|hot| hot.symbol.file.ends_with(".py")) {
+        let (Some(lines), Some(facts)) = (&mut hot.lines, scan.links.get(&hot.symbol.id())) else { continue };
+        for pattern in facts.patterns.iter().filter(|p| p.kind == "linear-search-in-loop") {
+            if lines.iter().any(|(line, _)| *line == pattern.line) {
+                continue;
+            }
+            let after = pattern.line + 1..=pattern.line + 2;
+            let Some(row) = lines.iter_mut().filter(|(line, _)| after.contains(line)).min_by_key(|(line, _)| *line)
+            else {
+                continue;
+            };
+            let light = |name: &str| LIGHT.contains(&name.rsplit('.').next().unwrap_or(name));
+            if facts.sites.iter().filter(|site| site.line == row.0).all(|site| light(&site.name)) {
+                row.0 = pattern.line;
+            }
+        }
+    }
+}
+
 /// `scenario` is a file of ours that describes the workload, so it is not a source of the project.
 pub fn integrate(scan: &mut Scan, base: &Path, scenario: Option<&str>) -> Result<()> {
     if scan.level == Level::Replay {
+        settle(scan);
         return Ok(());
     }
     for note in &mut scan.notes {
@@ -171,5 +197,21 @@ mod tests {
         assert_eq!(scan.issues[0].locations[0].line, 7);
         assert_eq!((scan.languages, scan.files), (vec!["go".to_string()], 2));
         assert_eq!(scan.notes, ["No function was timed: no profiler"]);
+    }
+
+    #[test]
+    fn a_slow_search_gets_back_the_time_of_the_line_after_it() {
+        let scan = |call: &str| {
+            let site = crate::scan::Site { name: call.into(), line: 7, ..Default::default() };
+            let pattern = Pattern { kind: "linear-search-in-loop".into(), line: 6, ..Pattern::default() };
+            let facts = crate::scan::Facts { patterns: vec![pattern], sites: vec![site], ..Default::default() };
+            let symbol = Symbol { file: "a.py".into(), name: "dedupe".into(), line: 2 };
+            let hot = Hot { symbol: symbol.clone(), lines: Some(vec![(7, 0.4), (5, 0.1)]), ..Hot::default() };
+            let mut scan = Scan { hot: vec![hot], links: HashMap::from([(symbol.id(), facts)]), ..Scan::default() };
+            settle(&mut scan);
+            scan.hot[0].lines.clone()
+        };
+        assert_eq!(scan("seen.append"), Some(vec![(6, 0.4), (5, 0.1)]));
+        assert_eq!(scan("hashlib.sha256"), Some(vec![(7, 0.4), (5, 0.1)]));
     }
 }

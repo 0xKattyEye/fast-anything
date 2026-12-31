@@ -51,6 +51,31 @@ pub fn times(ratio: f64) -> String {
     if ratio >= 10.0 { format!("{ratio:.0}×") } else { format!("{ratio:.2}×") }
 }
 
+/// `1 problem`, `3 problems`
+pub fn plural(number: usize, name: &str) -> String {
+    format!("{} {name}{}", count(number as u64), if number == 1 { "" } else { "s" })
+}
+
+/// How long ago a run was saved, or its date when that is more than a month.
+pub fn age(created: &str) -> String {
+    let parts: Vec<i64> = created.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse().ok()).collect();
+    let [year, month, day, hour, minute, second, ..] = parts[..] else { return String::new() };
+    // Days since 1970, with years that start in March so that a leap day comes last.
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 719_469;
+    let then = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let past = i64::try_from(now).unwrap_or(i64::MAX) - then;
+    match past {
+        ..60 => "just now".into(),
+        60..3600 => format!("{} min ago", past / 60),
+        3600..86_400 => format!("{} h ago", past / 3600),
+        86_400..172_800 => "1 day ago".into(),
+        172_800..2_678_400 => format!("{} days ago", past / 86_400),
+        _ => created.chars().take(10).collect(),
+    }
+}
+
 /// Now, as `2027-01-31T09:05:07.123Z`.
 pub fn now() -> String {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

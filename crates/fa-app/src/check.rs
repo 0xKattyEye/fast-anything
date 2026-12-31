@@ -354,15 +354,16 @@ fn compare(
             "graphics": graphics,
         }))
     };
-    let mut result = match judge(single.as_deref()) {
-        Err(error) if single.is_some() && is_unrecorded(&error) && shared().is_none() => {
-            progress("Single calls cannot be repeated. Comparing the whole command instead");
-            let mut result = judge(None)?;
-            result["fallback"] = json!("Single calls could not be repeated, so the whole command was compared.");
+    let mut result = judge(single.as_deref());
+    // What single calls cannot tell, the whole command often can.
+    if single.is_some() && says_nothing(&result) && shared().is_none() {
+        progress("Single calls say too little. Comparing the whole command instead");
+        result = judge(None).map(|mut result| {
+            result["fallback"] = json!("Repeating single calls said too little, so the whole command was compared.");
             result
-        }
-        other => other?,
-    };
+        });
+    }
+    let mut result = result?;
     apply_limits(&mut result, options);
     Ok(result)
 }
@@ -386,8 +387,14 @@ pub fn apply_limits(result: &mut Value, options: &Options) {
     result["reason"] = json!(report.summary());
 }
 
-fn is_unrecorded(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("no replayable calls were recorded")
+/// Whether repeating single calls gave no answer: none was recorded, or errors planted on purpose went by.
+fn says_nothing(result: &Result<Value>) -> bool {
+    let reason = match result {
+        Ok(result) if result["status"] == "inconclusive" => result["reason"].as_str().unwrap_or_default().to_string(),
+        Ok(_) => return false,
+        Err(error) => format!("{error:#}"),
+    };
+    ["no replayable calls were recorded", "inconclusive replay"].iter().any(|words| reason.contains(words))
 }
 
 /// The run says nothing about the edit, good or bad.

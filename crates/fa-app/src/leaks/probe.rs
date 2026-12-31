@@ -153,8 +153,11 @@ fn unavailable() -> anyhow::Error {
 
 impl Monitor {
     fn start(worker: &Path, cwd: &Path, pid: u32) -> Result<Monitor> {
-        let mut worker =
-            Command::new(worker, cwd).args(["--engine", "--resident", &pid.to_string()]).pipe_stdin().pipe_stdout().spawn()?;
+        let mut worker = Command::new(worker, cwd)
+            .args(["--engine", "--resident", &pid.to_string()])
+            .pipe_stdin()
+            .pipe_stdout()
+            .spawn()?;
         let ask = worker.take_stdin().ok_or_else(unavailable)?;
         let output = worker.take_stdout().ok_or_else(unavailable)?;
         let (send, replies) = channel();
