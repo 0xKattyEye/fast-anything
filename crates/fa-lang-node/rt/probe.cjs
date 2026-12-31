@@ -486,7 +486,7 @@ function start() {
   const draw = lcg(0x51ed);
 
   /** The innermost project frame of the current stack: file, name, definition line, calling line. */
-  function captureSite() {
+  function captureSite(direct) {
     const oldPrepare = Error.prepareStackTrace;
     const oldLimit = Error.stackTraceLimit;
     let frames = null;
@@ -512,7 +512,11 @@ function start() {
       }
       if (!file) continue;
       const d = project.describe(file);
-      if (!d.project) continue;
+      if (!d.project) {
+        // `direct`: only a call the project's own code made. The probe's frames stand between.
+        if (direct && path.dirname(file) !== __dirname && !file.startsWith("node:")) return null;
+        continue;
+      }
       const current = frame.getLineNumber() || 0;
       const definition = typeof frame.getEnclosingLineNumber === "function" ? frame.getEnclosingLineNumber() || 0 : 0;
       const fname = frame.getFunctionName();
@@ -555,7 +559,8 @@ function start() {
       let weight = 0;
       if (e.n <= EXACT_CALLS || e.sites.size > 1) weight = 1;
       else if (draw(SAMPLE_ONE_IN) === 0) weight = SAMPLE_ONE_IN;
-      return { e, weight, site: weight ? captureSite() : null };
+      // A library's own timer is part of the call it serves (a database driver), not a sleep of the program.
+      return { e, weight, site: weight ? captureSite(key === "setTimeout") : null };
     },
     end(token, durS, sample, fp) {
       const e = token.e;
@@ -602,8 +607,10 @@ function start() {
         sample: e.sample,
         distinct: known && values.size ? values.size : null,
       });
+      // A timer nobody in the project set is not reported.
+      const own = e.key === "setTimeout";
       if (!sites.length) {
-        out.push(make(null, e.count, e.total_s));
+        if (!own) out.push(make(null, e.count, e.total_s));
         continue;
       }
       let left = e.count;
@@ -612,7 +619,7 @@ function start() {
         const count = i === sites.length - 1 ? left : Math.min(left, Math.round((e.count * x.wc) / wc));
         left -= count;
         const share = wt > 0 ? x.wt / wt : x.wc / wc;
-        if (count > 0) out.push(make(x.site, count, e.total_s * share, x.fps));
+        if (count > 0 && (x.site || !own)) out.push(make(x.site, count, e.total_s * share, x.fps));
       });
     }
     return out.sort((a, b) => b.total_s - a.total_s).slice(0, 2000);
