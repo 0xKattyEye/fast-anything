@@ -5,8 +5,8 @@
 //! nothing depends on a system sampler or on debug symbols. The sources are put back as soon as
 //! the build ends, and the project's own `target/` is never touched.
 
+use crate::measurement::Ctx;
 use crate::native::Patches;
-use crate::state::Ctx;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -640,7 +640,7 @@ fn timed_run(
 ) -> Result<(Value, BTreeSet<Place>)> {
     let plan = &build.plan;
     let target = build.target.path();
-    let ctx = Ctx::measurement(root)?;
+    let ctx = Ctx::new(root)?;
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let scratch = tempfile::Builder::new().prefix("fa-rt-").tempdir()?;
     let scratch = scratch.path();
