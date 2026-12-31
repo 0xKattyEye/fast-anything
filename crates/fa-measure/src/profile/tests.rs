@@ -59,6 +59,7 @@ fn meta(wall_s: f64, clean: Option<f64>) -> ProfileMeta {
         started_ms: 42,
         sample: RunSample { wall_s, ..RunSample::default() },
         clean_wall_s: clean,
+        clean_usage: None,
     }
 }
 
@@ -519,6 +520,29 @@ fn the_summary_fields_come_from_the_reports_and_the_run() {
 // ------------------------------------------------------------------ small pieces
 
 #[test]
+fn the_resources_of_the_clean_runs_keep_only_what_was_read() {
+    let run = |cpu_s, peak_rss_bytes, io: Option<(u64, u64)>| {
+        let sample = RunSample { wall_s: 1.0, cpu_s, peak_rss_bytes, ..RunSample::default() };
+        (sample, io.map(|(read_bytes, write_bytes)| fa_sys::proc::Io { read_bytes, write_bytes }))
+    };
+    let runs = [
+        run(Some(3.0), Some(10), Some((100, 0))),
+        run(Some(1.0), Some(30), None),
+        run(Some(2.0), Some(20), Some((300, 0))),
+    ];
+    let usage = clean_usage(&runs).unwrap();
+    assert_eq!((usage.cpu_s, usage.peak_rss_bytes), (Some(2.0), Some(30)), "median CPU, highest peak");
+    assert_eq!((usage.read_bytes, usage.write_bytes), (Some(200), Some(0)), "a real zero is a reading");
+
+    assert_eq!(clean_usage(&[]), None);
+    assert_eq!(clean_usage(&[run(None, None, None)]), None);
+    let partial = clean_usage(&[run(None, Some(5), None)]).unwrap();
+    assert_eq!(partial, CleanUsage { peak_rss_bytes: Some(5), ..CleanUsage::default() });
+    assert_eq!(serde_json::to_string(&partial).unwrap(), r#"{"peak_rss_bytes":5}"#);
+    assert!(!serde_json::to_string(&Profile::default()).unwrap().contains("clean_usage"));
+}
+
+#[test]
 fn run_ids_are_base_36_and_medians_ignore_outliers() {
     assert_eq!((base36(0).as_str(), base36(35).as_str(), base36(36).as_str()), ("0", "z", "10"));
     for n in [1_700_000_000_000_u64, u64::MAX, 12_345] {
@@ -697,6 +721,8 @@ fn measuring_runs_clean_runs_a_profile_run_and_a_census() {
     assert_eq!(profile.commit.as_deref(), Some(sandbox.git(&["rev-parse", "HEAD"]).as_str()));
     assert!(!profile.dirty);
     assert!(profile.clean_wall_s.is_some_and(|w| w > 0.0));
+    let usage = profile.clean_usage.expect("the clean runs were read");
+    assert!(usage.peak_rss_bytes.is_some_and(|bytes| bytes > 0));
     assert!(profile.sample.wall_s > 0.0 && profile.sample.exit_code == Some(0));
     assert_eq!(profile.processes, 1);
     assert_eq!(profile.languages, [Language::Python]);

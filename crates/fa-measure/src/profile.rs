@@ -4,10 +4,11 @@
 use crate::run::{self, Hygiene, RunSpec};
 use fa_core::graph::{Graph, SymbolRef};
 use fa_core::profile::{
-    AllocStat, Edge, FunctionStat, ImportStat, IoGroup, IoKind, Origin, Profile, RunSample, Stack, TestStat,
+    AllocStat, CleanUsage, Edge, FunctionStat, ImportStat, IoGroup, IoKind, Origin, Profile, RunSample, Stack, TestStat,
 };
 use fa_core::protocol::{ProbeMode, ProbeReport, ProbeSpec};
 use fa_core::{Language, Progress, Project, Workload};
+use fa_sys::proc::Io;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -77,6 +78,8 @@ pub struct ProfileMeta {
     pub sample: RunSample,
     /// The median of the clean runs, when there were any.
     pub clean_wall_s: Option<f64>,
+    /// What the clean runs used besides time.
+    pub clean_usage: Option<CleanUsage>,
 }
 
 /// Measures `workload` in `tree`: warm-up runs, `clean_runs` runs without the probe, one run under
@@ -132,6 +135,7 @@ pub fn measure_with_observation<'g>(
     let mut clean = None;
     let mut stdout_checks = std::collections::BTreeMap::new();
     let mut walls: Vec<f64> = Vec::new();
+    let mut used: Vec<(RunSample, Option<Io>)> = Vec::new();
     for n in 1..=opts.clean_runs {
         progress.detail(&format!("clean run {n} of {}", opts.clean_runs));
         progress.tick(u64::from(n - 1), u64::from(opts.clean_runs));
@@ -149,6 +153,7 @@ pub fn measure_with_observation<'g>(
             }
         }
         walls.push(result.sample.wall_s);
+        used.push((result.sample, result.io));
     }
     let clean_wall_s = median(&walls);
 
@@ -176,6 +181,7 @@ pub fn measure_with_observation<'g>(
         started_ms,
         sample: profiled.sample.clone(),
         clean_wall_s,
+        clean_usage: clean_usage(&used),
     };
     let mut problems = profiled.problems.clone();
     if clean.is_some() {
@@ -274,6 +280,28 @@ fn median(values: &[f64]) -> Option<f64> {
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
     Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
+}
+
+/// The readings of the clean runs, see [`CleanUsage`]. Nothing when no run gave any.
+fn clean_usage(runs: &[(RunSample, Option<Io>)]) -> Option<CleanUsage> {
+    let middle = |values: Vec<u64>| {
+        let mut sorted = values;
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        match sorted.len() {
+            0 => None,
+            n if n % 2 == 1 => Some(sorted[mid]),
+            _ => Some(sorted[mid - 1].midpoint(sorted[mid])),
+        }
+    };
+    let cpu: Vec<f64> = runs.iter().filter_map(|(sample, _)| sample.cpu_s).collect();
+    let usage = CleanUsage {
+        cpu_s: median(&cpu),
+        peak_rss_bytes: runs.iter().filter_map(|(sample, _)| sample.peak_rss_bytes).max(),
+        read_bytes: middle(runs.iter().filter_map(|(_, io)| io.map(|io| io.read_bytes)).collect()),
+        write_bytes: middle(runs.iter().filter_map(|(_, io)| io.map(|io| io.write_bytes)).collect()),
+    };
+    (usage != CleanUsage::default()).then_some(usage)
 }
 
 /// The commit of `tree` and whether it has changes that are not committed (what fast-anything
@@ -803,6 +831,7 @@ impl Merge<'_> {
             languages: languages.into_iter().collect(),
             sample,
             clean_wall_s: meta.clean_wall_s,
+            clean_usage: meta.clean_usage,
             stdout_checks: Default::default(),
             interval_s,
             processes: u32::try_from(reports.len()).unwrap_or(u32::MAX),

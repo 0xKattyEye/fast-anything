@@ -19,6 +19,26 @@ pub struct RunSample {
     pub timed_out: bool,
 }
 
+/// The resources the runs without the probe used. Each value is over the runs that gave a reading,
+/// and nothing when none did.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanUsage {
+    /// Median CPU time, counted as in [`RunSample::cpu_s`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_s: Option<f64>,
+    /// The highest of the peaks, counted as in [`RunSample::peak_rss_bytes`] (on Windows the memory
+    /// committed by the whole job).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    /// Median bytes charged to reads by the operating system, whose scope differs between systems.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    /// Median bytes charged to writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
+}
+
 /// Where a function comes from: only project code can be changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", tag = "kind", content = "name")]
@@ -198,6 +218,9 @@ pub struct Profile {
     pub sample: RunSample,
     /// The same workload without the probe (median of a few runs), when it was calibrated.
     pub clean_wall_s: Option<f64>,
+    /// What those same runs used besides time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_usage: Option<CleanUsage>,
     /// Whether stdout in each measured phase matched a clean run. Omitted
     /// for unobserved phases or workloads that explicitly ignore stdout.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
