@@ -1,7 +1,7 @@
 //! PowerShell backend: apps run as  pwsh app.ps1  (PowerShell 7+) or  powershell -File app.ps1
-//! (Windows PowerShell 5.1). Read with PowerShell's own parser; profiled and recorded through a line
-//! put after each function for one run, which swaps in a wrapper with the same parameters; bridged
-//! with a small C# class that Add-Type compiles once (see powershell/Bridge.cs).
+//! (Windows PowerShell 5.1). Read with PowerShell's own parser; profiled through a line put after
+//! each function for one run, which swaps in a wrapper with the same parameters (see
+//! powershell/Bridge.cs).
 
 use crate::backend::Profile;
 use crate::hotspot::Hotspot;
@@ -341,10 +341,6 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
     }
     Ok(Profile { wall, functions, notes, called: None })
 }
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the shim
 
 #[cfg(test)]
 mod tests {

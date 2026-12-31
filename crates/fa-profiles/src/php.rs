@@ -1,5 +1,5 @@
 //! PHP backend: apps run as  php app.php. Profiled by a one-line timer put into every function
-//! for one run, read with PHP's own tokenizer, and bridged with PHP's FFI extension.
+//! for one run, and read with PHP's own tokenizer.
 
 use crate::backend::Profile;
 use crate::hotspot::Hotspot;
@@ -234,10 +234,6 @@ pub fn profile(ctx: &Ctx, php: &str, args: &[String], duration: Option<f64>) -> 
     }
     Ok(Profile { wall, functions, notes: Vec::new(), called: None })
 }
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the bridge
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,6 @@
 //! C and C++ backend: apps built with gcc or clang, e.g.  clang -O2 main.c fuzzy.c  (app arguments
 //! after a second --). fast-anything builds the binary itself into .fast/bin. Profiled with a
-//! one-line timer per function for one run, read with a small declaration parser, and bridged with
-//! a block appended to the source file that loads the port with LoadLibrary or dlopen.
+//! one-line timer per function for one run and read with a small declaration parser.
 
 use crate::backend::{Lang, Profile};
 use crate::hotspot::Hotspot;
@@ -214,10 +213,7 @@ fn binary(ctx: &Ctx) -> PathBuf {
 fn runtime_dir(ctx: &Ctx) -> Result<PathBuf> {
     let dir = ctx.fast.join("cfa");
     fs::create_dir_all(&dir)?;
-    for (name, text) in [
-        ("fa_prof.h", PROF_H.to_string()),
-        ("fa_clock.h", CLOCK_H.to_string()),
-    ] {
+    for (name, text) in [("fa_prof.h", PROF_H.to_string()), ("fa_clock.h", CLOCK_H.to_string())] {
         fs::write(dir.join(name), text)?;
     }
     Ok(dir)
@@ -852,7 +848,7 @@ fn scalar_rust(s: Scalar) -> &'static str {
 fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, Vec<String>) {
     let mut blockers = Vec::new();
     if f.class.is_some() && !f.is_static {
-        blockers.push("instance method (static methods and free functions only for now)".into());
+        blockers.push("instance method".into());
     }
     if f.name.contains("::") {
         blockers.push("method defined outside its class".into());
@@ -887,7 +883,7 @@ fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, 
         if f.ret == "void" {
             blockers.push("returns nothing (void)".into());
         } else if scalar(&f.ret).is_none() {
-            blockers.push(format!("returns a {} (C ports return numbers or bools for now)", f.ret));
+            blockers.push(format!("returns a {}", f.ret));
         }
     }
     let b = body.as_bytes();
@@ -1142,13 +1138,7 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
     Ok(Profile { wall, functions, notes, called: None })
 }
 
-// ------------------------------------------------------------------ recording
-
-// ------------------------------------------------------------------ the crate
-
 // ------------------------------------------------------------------ the typed entry point
-
-// ------------------------------------------------------------------ the bridge
 
 #[cfg(test)]
 mod tests {

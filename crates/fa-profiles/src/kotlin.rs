@@ -1,9 +1,6 @@
 //! Kotlin backend (Kotlin/JVM): Gradle projects with sources in src/main/kotlin, run as
-//! gradle run. The JVM side is the Java backend's: Flight Recorder profiles the
-//! run and the same generated Java classes record calls and call the port through the FFM API;
-//! they go in src/main/java, where the build compiles them. Kotlin's own part is reading the
-//! sources (top-level functions, object and companion members, extension functions) and the
-//! Kotlin prologues that hand a call to those classes.
+//! gradle run. The JVM side is the Java backend's. Kotlin's own part is reading the sources
+//! (top-level functions, object and companion members, extension functions).
 
 use crate::backend::{Lang, Profile};
 use crate::java::{self, Method, Runner};
@@ -355,7 +352,7 @@ fn describe_file(path: &Path) -> Vec<Method> {
             }
             b';' => boundary = i + 1,
             b'f' if word_at(c, i, "fun") => {
-                // A method of a class needs an object: it is named in the profile, not ported.
+                // A method of a class needs an object: it is named in the profile and blocked.
                 let collect = match stack.last() {
                     Some(Scope::Top) => Some((qualify(&file_class), file_class.clone(), false)),
                     Some(Scope::Type { jvm, name, object }) => {
@@ -464,15 +461,13 @@ fn describe_file(path: &Path) -> Vec<Method> {
                 blockers.push("suspend function".to_string());
             }
             if modifiers.contains(&"inline") {
-                blockers.push(
-                    "inline function (the recording and the switch to Rust call it from inside itself)".to_string(),
-                );
+                blockers.push("inline function".to_string());
             }
             if f.generic {
                 blockers.push("generic".to_string());
             }
             if f.instance {
-                blockers.push("method of a class (it needs an object to run on)".to_string());
+                blockers.push("instance method".to_string());
             }
             if f.body.is_none() {
                 blockers.push("no body".to_string());
@@ -533,10 +528,6 @@ pub fn profile(ctx: &Ctx, program: &str, args: &[String], duration: Option<f64>)
 
 // ------------------------------------------------------------------ editing the source
 
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the bridge
-
 #[cfg(test)]
 mod tests {
 
@@ -574,7 +565,7 @@ mod tests {
         assert!(!names.contains(&"commented") && !names.contains(&"inString"), "{names:?}");
         // A method of a class is named, so a profile can point at it, and marked as using its object.
         assert_eq!(by("get").class, "demo.Box");
-        assert!(by("get").blockers.iter().any(|b| b.starts_with("method of a class")));
+        assert!(by("get").blockers.iter().any(|b| b.starts_with("instance method")));
         assert!(by("make").blockers.is_empty(), "{:?}", by("make").blockers);
         let lev = by("levenshtein");
         assert_eq!((lev.class.as_str(), lev.line), ("demo.FuzzyKt", 6));

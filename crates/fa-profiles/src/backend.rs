@@ -1,5 +1,5 @@
-//! What every language backend does, and the parts they share: building the crate and
-//! the marked blocks appended to source files.
+//! What the language backends share: telling which one a command needs, and the marked blocks
+//! appended to source files for one run.
 
 use crate::hotspot::Hotspot;
 use crate::measurement::Ctx;

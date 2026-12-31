@@ -1,6 +1,4 @@
-//! Ruby backend. No Ruby headers or libclang needed: the port is a plain Rust library with a
-//! C entry point that takes and returns JSON, called through Ruby's built-in Fiddle.
-//! The same bridge works for any language that can call C.
+//! Ruby backend: profiles the run and reads the functions with Prism.
 
 use crate::backend::Profile;
 use crate::measurement::Ctx;
@@ -74,10 +72,6 @@ pub fn profile(ctx: &Ctx, ruby: &str, args: &[String], duration: Option<f64>) ->
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&result)?).context("reading the profile")?;
     Ok(profile)
 }
-
-// ------------------------------------------------------------------ the crate (C ABI, JSON in/out)
-
-// ------------------------------------------------------------------ the shim
 
 #[cfg(test)]
 mod tests {

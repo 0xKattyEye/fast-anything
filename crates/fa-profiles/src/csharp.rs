@@ -1,7 +1,7 @@
 //! C# / .NET backend: apps run as  dotnet run  (an SDK-style project). fast-anything builds the
 //! project once and runs the built app itself, profiled with the runtime's own EventPipe sampler
-//! (no tools to install), reads the sources with Roslyn, and calls the port through the C bridge
-//! with NativeLibrary. A small helper (src/csharp/Program.cs) is built once per machine.
+//! (no tools to install), and reads the sources with Roslyn. A small helper
+//! (src/csharp/Program.cs) is built once per machine.
 
 use crate::backend::Profile;
 use crate::called::Called;
@@ -642,7 +642,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         let top: Vec<String> =
             libs.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", *n as f64 / total as f64 * 100.0)).collect();
         notes.push(format!(
-            "{:.0}% of the app's time is spent inside libraries ({}), called from code that can't move to Rust",
+            "{:.0}% of the app's time is spent inside libraries ({}): look at how your code calls them",
             in_libs as f64 / total as f64 * 100.0,
             top.join(", ")
         ));
@@ -698,10 +698,6 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
 }
 
 // ------------------------------------------------------------------ editing the source
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the bridge
 
 #[cfg(test)]
 mod tests {

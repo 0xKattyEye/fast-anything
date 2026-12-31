@@ -1,5 +1,5 @@
-//! Node.js backend (JavaScript and TypeScript): V8 CPU profile, call recording through a temporary
-//! block appended to the module, a napi-rs crate, and a reversible shim that rebinds the function.
+//! Node.js backend (JavaScript and TypeScript, also Bun and Deno): a V8 CPU profile of the run,
+//! matched to the functions read from the sources.
 
 use crate::backend::Profile;
 use crate::measurement::Ctx;
@@ -170,10 +170,6 @@ pub fn profile(ctx: &Ctx, node: &str, args: &[String], duration: Option<f64>) ->
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&result)?).context("reading the profile")?;
     Ok(profile)
 }
-
-// ------------------------------------------------------------------ the napi-rs crate
-
-// ------------------------------------------------------------------ the shim
 
 #[cfg(test)]
 mod tests {

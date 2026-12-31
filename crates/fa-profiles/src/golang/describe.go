@@ -206,7 +206,7 @@ func describe(fset *token.FileSet, src []byte, path, pkg, pkgName string, fd *as
 		} else {
 			fn.Symbol = pkg + "." + recv + "." + name
 		}
-		fn.Blockers = append(fn.Blockers, "method (plain functions only for now)")
+		fn.Blockers = append(fn.Blockers, "method")
 		for _, n := range fd.Recv.List[0].Names {
 			locals[n.Name] = true
 		}

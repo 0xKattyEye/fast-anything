@@ -1,5 +1,4 @@
-//! Python backend: profile with cProfile, record real calls, scaffold a PyO3 crate, build it,
-//! replay the recordings against it, and swap it in with a small reversible shim.
+//! Python backend: profiles the run with cProfile and reads the functions with ast.
 
 use crate::backend::Profile;
 use crate::measurement::Ctx;
@@ -228,12 +227,6 @@ pub fn profile(
     Ok(profile)
 }
 
-// ------------------------------------------------------------------ the Rust crate
-
-// ------------------------------------------------------------------ verify
-
-// ------------------------------------------------------------------ the shim
-
 #[cfg(test)]
 mod tests {
 
@@ -447,7 +440,7 @@ mod tests {
                      assert info['owner'] == 'Text' and info['blockers'] == [], info\n\
                      assert [(p['name'], p['default']) for p in info['params']] == [('a', None), ('b', \"'x'\")], info['params']\n\
                      info = describe(f, 9, 'capped', None, d)\n\
-                     assert info['blockers'] == ['classmethod that uses cls (one that doesn\\'t can move)'], info\n";
+                     assert info['blockers'] == ['classmethod that uses cls'], info\n";
         let out = Command::new(python).args(["-I", "-c", check]).arg(&dir).output().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1192,7 +1185,7 @@ sys.exit(1 if fails else 0)
                      describe, Recorder = ns['describe'], ns['Recorder']\n\
                      f = os.path.join(d, 'deco.py')\n\
                      lines = {n.name: n.lineno for n in ast.walk(ast.parse(open(f).read())) if isinstance(n, ast.FunctionDef)}\n\
-                     why = ': the port would replace the decorator too'\n\
+                     why = ''\n\
                      for name, deco in (('cached', 'lru_cache(maxsize=None)'), ('cached2', 'functools.cache'), ('logged', 'timed')):\n\
                      \x20   info = describe(f, lines[name], name, None, d)\n\
                      \x20   assert info['blockers'] == ['decorated with @' + deco + why] and info['portability'] == 0.0, (name, info['blockers'])\n\

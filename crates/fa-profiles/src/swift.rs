@@ -344,7 +344,7 @@ fn read_functions(source: &str, file: &str) -> Result<Vec<Function>> {
         }
         let ret = node.child_by_field_name("return_type").map(|n| text_at(n, source).trim()).unwrap_or("Void");
         if rust_type(ret).is_none() {
-            blockers.push(format!("return type {ret} cannot cross the Swift bridge"));
+            blockers.push(format!("returns a {ret}"));
         }
         let params: Vec<_> = node
             .named_children(&mut cursor)
@@ -361,7 +361,7 @@ fn read_functions(source: &str, file: &str) -> Result<Vec<Function>> {
                 || p.name.starts_with('\x60')
                 || p.annotation.as_deref().and_then(rust_type).is_none()
         }) {
-            blockers.push("has an unsupported Swift parameter type or name".into());
+            blockers.push("has a parameter that is not a plain value".into());
         }
         let line = node.start_position().row as u32 + 1;
         let qualname = owner.as_ref().map_or_else(|| name.into(), |o| format!("{o}.{name}"));

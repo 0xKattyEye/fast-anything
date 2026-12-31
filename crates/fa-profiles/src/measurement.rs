@@ -1,5 +1,5 @@
 //! Measurement boundary shared by the external language adapters.
-//! The worker owns planning, recording and verification. A profile has no port state.
+//! The worker plans the runs; this only profiles them.
 
 use crate::backend::{Lang, Profile};
 use crate::hotspot::{self, Hotspot};
@@ -82,7 +82,7 @@ pub(super) fn collect(
             let module =
                 if module.as_os_str().is_empty() { "this project".into() } else { module.display().to_string() };
             e.context(format!(
-                "{module} is an Android module, and Android apps run on ART, which this scan can't profile: it scans Java and Kotlin on a desktop JVM ({})",
+                "{module} is an Android module, and Android apps run on ART, which this scan can't profile: it scans Java and Kotlin on a desktop JVM; {}",
                 "rank its methods on the device with simpleperf"
             ))
         }
@@ -107,7 +107,7 @@ pub(super) fn attribution_notes(lang: Lang, hotspots: &[Hotspot]) -> Vec<String>
     let top = hotspots.iter().map(|h| h.share).fold(0.0, f64::max);
     if top < 0.5 {
         notes.push(format!(
-            "your biggest function takes only {:.0}% of the run: the rest is outside your functions (top-level code, the runtime, libraries, startup), which a port can't speed up",
+            "your biggest function takes only {:.0}% of the run: the rest is outside your functions (top-level code, the runtime, libraries, startup): changing your functions alone won't remove that time",
             top * 100.0
         ));
     }

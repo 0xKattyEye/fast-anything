@@ -1,6 +1,6 @@
 //! Go backend: apps run as  go run .  (or a package path, or a list of files). fast-anything builds
-//! the binary itself, so timing never includes the compiler. Profiled with runtime/pprof, read with
-//! go/parser, and bridged with the Windows loader or dlopen through cgo elsewhere.
+//! the binary itself, so timing never includes the compiler. Profiled with runtime/pprof and read
+//! with go/parser.
 
 use crate::backend::{self, Profile};
 use crate::called::{COLLECTOR, Called, IDLE};
@@ -623,10 +623,6 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let notes = outside_notes(&times, wall);
     Ok(Profile { wall, functions, notes, called })
 }
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the bridge
 
 #[cfg(test)]
 mod tests {

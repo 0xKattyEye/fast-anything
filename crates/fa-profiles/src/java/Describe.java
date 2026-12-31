@@ -67,7 +67,7 @@ public class Describe {
             String name = mt.getName().toString();
             List<String> blockers = new ArrayList<>(), warnings = new ArrayList<>();
             var flags = mt.getModifiers().getFlags();
-            if (!flags.contains(Modifier.STATIC)) blockers.add("instance method (static methods only for now)");
+            if (!flags.contains(Modifier.STATIC)) blockers.add("instance method");
             if (name.equals("main")) blockers.add("the entry point");
             if (!mt.getTypeParameters().isEmpty()) blockers.add("generic method");
             if (!mt.getThrows().isEmpty()) blockers.add("declares checked exceptions");

@@ -109,7 +109,7 @@ function describe_file(string $path): array {
             'close' => $close, 'returns' => $returns, 'k2' => $brace, 'bodyEnd' => $bodyEnd] = $f;
         $blockers = [];
         $warnings = [];
-        if ($class !== null && !$static) $blockers[] = 'instance method (static methods and functions only for now)';
+        if ($class !== null && !$static) $blockers[] = 'instance method';
         if ($byRef) $blockers[] = 'returns by reference';
         // parameters
         $params = [];

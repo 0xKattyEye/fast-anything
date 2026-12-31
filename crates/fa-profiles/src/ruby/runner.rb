@@ -114,7 +114,7 @@ def describe(path, line, name, entry, root)
   elsif is_entry && node.location.start_line > info[:guard]
     blockers << "defined inside the if __FILE__ == $0 block"
   end
-  blockers << "instance method (module functions and top-level methods only for now)" if d[:kind] == "method"
+  blockers << "instance method" if d[:kind] == "method"
   blockers << "nested method" if d[:kind] == "nested"
 
   params = []

@@ -1,19 +1,11 @@
-//! The bridge shared by every language that calls its port through a C entry point (Ruby, Go,
-//! PHP, Java, C#): the crate (JSON in, JSON out), the replay check, temporary edits that always get
-//! undone, and the blocks fast-anything puts inside a function's body.
-//!
-//! Go, PHP and Java record differently from Python and Node: a few lines at the top of the hot
-//! function hand each call to a recorder, which also answers the shrunk "derived" inputs at exit.
-//! Verifying then needs no interpreter at all: fast-anything loads the port itself and replays
-//! the file, in a child process so a crashing port can't take it down.
+//! What the profilers that edit source for one run share: the edits that always get undone, and the
+//! blocks fast-anything puts inside a function's body.
 
 use crate::backend::{self};
 use crate::measurement::Ctx;
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-// ------------------------------------------------------------------ the crate
 
 // ------------------------------------------------------------------ replay
 

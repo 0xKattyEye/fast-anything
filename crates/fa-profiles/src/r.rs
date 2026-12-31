@@ -1,7 +1,5 @@
-//! R backend: apps run as  Rscript app.R. Base R only, no R headers or libR to link: the port is
-//! the same C entry point + JSON crate as Ruby's, with two extra functions R's .C() can call, and
-//! its reply comes back as R source that R's own parser reads. Profiled with Rprof, recorded and
-//! verified by R scripts that R loads through R_PROFILE_USER, so the app keeps its command line.
+//! R backend: apps run as  Rscript app.R. Base R only. Profiled with Rprof by R scripts that R
+//! loads through R_PROFILE_USER, so the app keeps its command line.
 
 use crate::backend::Profile;
 use crate::measurement::Ctx;
@@ -158,10 +156,6 @@ pub fn profile(ctx: &Ctx, rscript: &str, args: &[String], duration: Option<f64>)
     let profile: Profile = serde_json::from_str(&fs::read_to_string(&result)?).context("reading the profile")?;
     Ok(profile)
 }
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the shim
 
 #[cfg(test)]
 mod tests {

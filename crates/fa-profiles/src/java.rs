@@ -1,6 +1,6 @@
-//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22).
-//! Profiled with Java Flight Recorder, read with javac's own parser, and bridged to the port with
-//! the Foreign Function & Memory API: nothing to install beyond a JDK 22+.
+//! Java backend: apps run as  java App.java  (source-file mode, multi-file since Java 22) or through
+//! their build. Profiled with Java Flight Recorder and read with javac's own parser: nothing to
+//! install beyond a JDK 22+.
 
 use crate::backend::Profile;
 use crate::hotspot::{Hotspot, credit, hottest};
@@ -427,10 +427,6 @@ pub(crate) fn profile_with(
 }
 
 // ------------------------------------------------------------------ editing the source
-
-// ------------------------------------------------------------------ the crate
-
-// ------------------------------------------------------------------ the bridge
 
 #[cfg(test)]
 mod tests {
