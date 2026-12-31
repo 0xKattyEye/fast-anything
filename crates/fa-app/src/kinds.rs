@@ -38,7 +38,14 @@ pub fn type_of(kind: &str) -> Type {
 pub fn is_counted(kind: &str) -> bool {
     matches!(
         kind,
-        "n-plus-one" | "repeated-io" | "repeated-call" | "sequential-waits" | "slow-startup" | "memory-churn"
+        "n-plus-one"
+            | "repeated-io"
+            | "repeated-call"
+            | "sequential-waits"
+            | "lock-wait"
+            | "idle-wait"
+            | "slow-startup"
+            | "memory-churn"
     )
 }
 
@@ -63,6 +70,7 @@ pub fn on_its_line(kind: &str) -> bool {
             | "serialize-in-loop"
             | "queue-on-array-in-loop"
             | "string-concat-in-loop"
+            | "array-append-in-loop"
     )
 }
 
@@ -78,6 +86,7 @@ pub fn name(kind: &str) -> String {
         "library-hotspot" => "Library call",
         "linear-search-in-loop" => "Repeated search",
         "string-concat-in-loop" => "String building",
+        "array-append-in-loop" => "Growing an array",
         "await-in-loop" => "Await inside a loop",
         "io-in-loop" => "I/O inside a loop",
         "workload" => "Whole command",
@@ -198,6 +207,10 @@ pub fn advice(kind: &str) -> Option<(&'static str, &'static str)> {
         "string-concat-in-loop" => (
             "Compare accumulating pieces and joining once for large inputs.",
             "Measure short and long inputs and check coercion and empty output.",
+        ),
+        "array-append-in-loop" => (
+            "Collect the items in a list that can grow, or let the loop return them all at once.",
+            "Check that nothing else holds the array, and that one item or none still gives an array.",
         ),
         "recursion-without-memo" => (
             "Check for overlapping subproblems and test a local table or iterative solution.",

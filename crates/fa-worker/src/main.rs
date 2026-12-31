@@ -349,7 +349,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         }
         // A live request or statement can contain user data. Counts and durations
         // suffice to rank a change and generate the shared agent response.
-        f.evidence.retain(|entry| entry.label != "example");
+        f.evidence.retain(|entry| entry.label != "example" && !entry.label.ends_with(": example"));
         // Detectors supply observations. Cost estimates and target choices belong to the planner.
         let mut strategies: Vec<_> =
             f.plays.iter().filter(|k| **k != fa_core::PlayKind::NativePort).map(|k| k.id()).collect();
@@ -357,7 +357,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         let portable = f.plays.contains(&fa_core::PlayKind::NativePort);
         issues.push(json!({"id":f.id,"kind":f.detector,"title":f.title,"targets":f.targets,
          "share":f.share,"strategies":strategies,"portable":portable,"locations":f.locations,
-         "evidence":f.evidence,"risk":f.risk,"blockers":f.blockers,"certainty":"measured"}));
+         "evidence":f.evidence,"risk":f.risk,"blockers":f.blockers}));
     }
     issues.sort_by(|a, b| b["share"].as_f64().partial_cmp(&a["share"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
     let started = children::Children::of(&m, seen, &r.base).with_observation(observed, reporting_pids);
@@ -381,8 +381,11 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         })
         .collect();
     let config = &p.config;
+    let usage = m.clean_usage.as_ref().map(
+        |u| json!({"peakBytes":u.peak_rss_bytes,"cpuSeconds":u.cpu_s,"readBytes":u.read_bytes,"writeBytes":u.write_bytes}),
+    );
     Ok(
-        json!({"level":"replay","files":report.files_total,"symbols":report.symbols,"parseErrors":report.parse_errors,"languages":m.languages,
+        json!({"level":"replay","usage":usage,"files":report.files_total,"symbols":report.symbols,"parseErrors":report.parse_errors,"languages":m.languages,
        "index":{"parsed":report.files_parsed,"reused":report.files_reused,"removed":report.files_removed,"seconds":report.seconds,"cache":cache},
        "seconds":m.clean_wall_s,"profileSeconds":m.wall(),"command":w.run.display(),"workload":w.name,
        "probes":m.processes,"notes":notes,"childProcesses":started.evidence(m.wall(), &r.base),

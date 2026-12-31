@@ -817,7 +817,8 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         _ => Vec::new(),
     };
     notes.push("Whole-workload verification compares checks, exit, output, declared files, state and timing. No per-call replay or write trace.".into());
-    let mut out = json!({"level":"workload","functions":functions,"profileArgv":args,"seconds":sample.sample.wall_s,"workload":w.name,
+    let usage = json!({"peakBytes":sample.sample.peak_rss_bytes,"cpuSeconds":sample.sample.cpu_s});
+    let mut out = json!({"level":"workload","usage":usage,"functions":functions,"profileArgv":args,"seconds":sample.sample.wall_s,"workload":w.name,
       "command":w.run.display(),"files":0,"symbols":0,"languages":[],"probes":0,"notes":notes,
       "issues":issues,"hot":[],"flame":flame(&data),"account":crate::account::of(&stacked(&data), &Default::default()),"ports":p.config.play_enabled(fa_core::PlayKind::NativePort),
       "checks":crate::context::checks(&p.config),"built":p.config.checks.build.is_some(),
