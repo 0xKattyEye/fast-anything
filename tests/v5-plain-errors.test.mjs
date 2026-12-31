@@ -49,7 +49,14 @@ const lines = (result) =>
   result.stderr
     .split('\n')
     .map((line) => line.trim())
-    .filter(Boolean);
+    .filter(
+      (line) =>
+        line &&
+        !/^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time$/.test(
+          line,
+        ) &&
+        line !== '(Use `node --trace-warnings ...` to show where the warning was created)',
+    );
 const internal = /ENOENT|lstat|spawnSync|Git failed in|rev-parse|fatal:|adhoc|Unsupported option/;
 
 test('a project folder that is missing, is a file or is empty is named as such', (t) => {
