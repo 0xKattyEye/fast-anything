@@ -820,7 +820,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // macOS's temp folder is behind a symlink; the profile has the real paths
         let root = if cfg!(windows) { dir.path().to_path_buf() } else { dir.path().canonicalize().unwrap() };
-        let main = "package main\n\nimport (\n\t\"os\"\n\t\"time\"\n)\n\nfunc fetch() {\n\ttime.Sleep(40 * time.Millisecond)\n}\n\nfunc load() {\n\tfor i := 0; i < 2000; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t}\n}\n\nfunc main() {\n\tfor i := 0; i < 10; i++ {\n\t\tfetch()\n\t}\n\tload()\n}\n";
+        let main = "package main\n\nimport (\n\t\"os\"\n\t\"time\"\n)\n\nfunc fetch() {\n\ttime.Sleep(40 * time.Millisecond)\n}\n\nfunc load() {\n\tfor i := 0; i < 20000; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t}\n}\n\nfunc main() {\n\tfor i := 0; i < 10; i++ {\n\t\tfetch()\n\t}\n\tload()\n}\n";
         fs::write(root.join("go.mod"), "module demo\n\ngo 1.22\n").unwrap();
         fs::write(root.join("main.go"), main).unwrap();
         let ctx = Ctx::new(&root).unwrap();
@@ -830,7 +830,7 @@ mod tests {
         let row = p.functions.iter().find(|f| f.name == "fetch").expect("fetch");
         assert!(row.cumtime > 0.25 && row.lines.first().is_some_and(|l| l.0 == 9), "{row:?}");
         let read = p.waits.iter().find(|w| w.kind == WaitKind::Read).expect("read");
-        assert_eq!((read.line, read.count, read.distinct), (14, Some(2000), Some(1)), "{read:?}");
+        assert_eq!((read.line, read.count, read.distinct), (14, Some(20000), Some(1)), "{read:?}");
         assert_eq!(fs::read_to_string(root.join("main.go")).unwrap(), main);
     }
 
