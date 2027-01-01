@@ -1,5 +1,6 @@
 # fast-anything's PowerShell reader: every top-level function of the files listed in $args[0],
-# with what stops it from moving to Rust, as JSON in $args[1]. Uses PowerShell's own parser.
+# with what stops it from moving to Rust, as JSON in $args[1]. With a script in $args[2], the
+# statements whose time is measured go to $args[3] (see below). Uses PowerShell's own parser.
 # Not meant to be run by hand.
 $ErrorActionPreference = 'Stop'
 $Ast = [System.Management.Automation.Language.Ast]
@@ -194,3 +195,117 @@ foreach ($file in $files) {
 }
 $json = if ($all.Count) { ConvertTo-Json -InputObject $all.ToArray() -Depth 6 -Compress } else { '[]' }
 [IO.File]::WriteAllText($args[1], $json)
+
+# The statements whose time is measured: those of the functions and of the script in $args[2], with
+# what each one calls. The text is read as one character a byte, so that every offset is a byte.
+if ($args.Count -lt 4) { return }
+$L = 'System.Management.Automation.Language'
+$EACH = @('ForEach-Object', 'foreach', '%', 'Where-Object', 'where', '?')
+$script:commands = @{}
+$entry = [IO.Path]::GetFullPath($args[2])
+
+# A command's name with aliases resolved, and whether it is a program.
+function Get-Called($name) {
+    if (-not $script:commands.ContainsKey($name)) {
+        $real = $name; $app = $false
+        # Verb-Noun names are cmdlets and functions: looking them up would load modules
+        if ($script:ALL -notcontains $name -and $name -notmatch '^[A-Za-z]+-[A-Za-z]+$') {
+            $found = @(Get-Command -Name $name -ErrorAction SilentlyContinue)[0]
+            if ($found -and $found.CommandType -eq 'Alias') { $real = $found.Definition }
+            elseif ($found -and $found.CommandType -eq 'Application') { $app = $true }
+        }
+        $script:commands[$name] = @($real, $app)
+    }
+    $script:commands[$name]
+}
+
+# A script block that runs right where it is written, in the same session.
+function Test-Inline($block) {
+    $p = $block.Parent
+    if ($p -isnot "$L.CommandAst") { return $false }
+    if ($p.InvocationOperator -ne 'Unknown' -and $p.CommandElements[0] -eq $block) { return $true }
+    $parallel = @($p.CommandElements | Where-Object { $_ -is "$L.CommandParameterAst" -and 'Parallel' -like ($_.ParameterName + '*') })
+    ($EACH -contains $p.GetCommandName()) -and -not $parallel.Count
+}
+
+# The arguments as an expression that can be read again without doing anything, or $null.
+function Get-Readable($items) {
+    $out = @()
+    foreach ($a in $items) {
+        if ($a -is "$L.CommandParameterAst") {
+            $out += "'-" + $a.ParameterName + "'"
+            $a = $a.Argument
+            if (-not $a) { continue }
+        }
+        if ($a -is "$L.StringConstantExpressionAst") { $out += "'" + $a.Value.Replace("'", "''") + "'" }
+        elseif ($a -is "$L.ConstantExpressionAst") { $out += $a.Extent.Text }
+        elseif ($a -is "$L.VariableExpressionAst" -and -not $a.Splatted) { $out += $a.Extent.Text }
+        else { return $null }
+    }
+    '@(' + ($out -join ',') + ')'
+}
+
+# The commands and .NET methods a plain statement calls. Statements with blocks of their own have none:
+# their inner statements are measured instead.
+function Get-Calls($statement) {
+    $value = $statement
+    if ($statement -is "$L.AssignmentStatementAst") { $value = $statement.Right }
+    if ($statement -is "$L.ReturnStatementAst") { $value = $statement.Pipeline }
+    if ($value -isnot "$L.PipelineBaseAst" -and $value -isnot "$L.CommandExpressionAst") { return }
+    # the script waits for parallel blocks, which run in other sessions and are not measured themselves
+    $parallel = $value.Find({ param($n) $n -is "$L.CommandAst" -and $EACH -contains $n.GetCommandName() -and
+            @($n.CommandElements | Where-Object { $_ -is "$L.CommandParameterAst" -and 'Parallel' -like ($_.ParameterName + '*') }).Count }, $false)
+    if ($parallel) { return @{ name = 'ForEach-Object -Parallel'; app = $false; wait = $false; program = $null; args = $null } }
+    if ($value.Find({ param($n) $n -is "$L.ScriptBlockExpressionAst" }, $true)) { return }
+    foreach ($c in $value.FindAll({ param($n) $n -is "$L.CommandAst" -or $n -is "$L.InvokeMemberExpressionAst" }, $true)) {
+        if ($c -is "$L.CommandAst") {
+            $name = $c.GetCommandName()
+            if (-not $name) { continue }
+            $real, $app = Get-Called $name
+            $rest = @($c.CommandElements | Select-Object -Skip 1)
+            $wait = @($rest | Where-Object { $_ -is "$L.CommandParameterAst" -and $_.ParameterName -eq 'Wait' }).Count -gt 0
+            $program = $null
+            if ($real -eq 'Start-Process') {
+                $first = @($rest | Where-Object { $_ -is "$L.StringConstantExpressionAst" })[0]
+                if ($first) { $program = $first.Value }
+            }
+            @{ name = $real; app = $app; wait = $wait; program = $program; args = (Get-Readable $rest) }
+        } elseif ($c.Member -is "$L.StringConstantExpressionAst") {
+            $name = '.' + $c.Member.Value
+            if ($c.Static -and $c.Expression -is "$L.TypeExpressionAst") { $name = '[' + $c.Expression.TypeName.FullName + ']::' + $c.Member.Value }
+            @{ name = $name; app = $false; wait = $false; program = $null; args = (Get-Readable @($c.Arguments | Where-Object { $_ })) }
+        }
+    }
+}
+
+$marks = New-Object System.Collections.Generic.List[object]
+foreach ($file in $files) {
+    $bytes = [IO.File]::ReadAllBytes($file)
+    $bom = if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { 3 } else { 0 }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes, $bom, $bytes.Length - $bom)
+    $tokens = $null; $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { continue }
+    $isEntry = [IO.Path]::GetFullPath($file) -eq $entry
+    $statements = $tree.FindAll({ param($n) $n -is "$L.StatementAst" -and ($n.Parent -is "$L.NamedBlockAst" -or $n.Parent -is "$L.StatementBlockAst") }, $true)
+    foreach ($s in $statements) {
+        if ($s -is "$L.FunctionDefinitionAst" -or $s -is "$L.TypeDefinitionAst" -or $s -is "$L.TrapStatementAst") { continue }
+        # a marker sets $?, so none goes where the script reads it
+        $reads = @($s.Parent.Statements | Where-Object { $_ -isnot "$L.FunctionDefinitionAst" -and $_.Extent.Text.Contains('$?') })
+        if ($reads.Count) { continue }
+        $function = ''; $usable = $true
+        for ($up = $s.Parent; $up -and $usable; $up = $up.Parent) {
+            if ($up -is "$L.ArrayExpressionAst" -or $up -is "$L.SubExpressionAst" -or $up -is "$L.ExpandableStringExpressionAst" -or
+                $up -is "$L.TypeDefinitionAst" -or $up -is "$L.DataStatementAst" -or $up -is "$L.AttributeAst" -or $up -is "$L.ParameterAst") { $usable = $false }
+            elseif ($up -is "$L.ScriptBlockExpressionAst") { $usable = Test-Inline $up }
+            elseif ($up -is "$L.FunctionDefinitionAst") {
+                if ($up.Parent.Parent -eq $tree) { $function = $up.Name } else { $usable = $false }
+            }
+        }
+        if (-not $usable -or (-not $function -and -not $isEntry)) { continue }
+        $marks.Add(@{ path = $file; function = $function; line = $s.Extent.StartLineNumber
+            start = $bom + $s.Extent.StartOffset; end = $bom + $s.Extent.EndOffset; calls = @(Get-Calls $s) })
+    }
+}
+$json = if ($marks.Count) { ConvertTo-Json -InputObject $marks.ToArray() -Depth 6 -Compress } else { '[]' }
+[IO.File]::WriteAllText($args[3], $json)
