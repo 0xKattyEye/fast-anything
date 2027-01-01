@@ -104,7 +104,7 @@ try {
   assert.notEqual(fast('no-such-command').status, 0, 'a wrong command must fail');
 
   // Find the slow line, make the edit, check it.
-  const slow = 'const seen = [];\nfor (let i = 0; i < 24000; i++) if (!seen.includes(i)) seen.push(i);\nconsole.log(seen.length);\n';
+  const slow = 'const seen = [];\nfor (let i = 0; i < 60000; i++) if (!seen.includes(i)) seen.push(i);\nconsole.log(seen.length);\n';
   writeFileSync(join(project, 'app.mjs'), slow);
   const found = JSON.parse(fast('find', '--json', '--', 'node', 'app.mjs').stdout);
   assert.equal(found.findings?.[0]?.where?.file, 'app.mjs', JSON.stringify(found).slice(0, 2000));

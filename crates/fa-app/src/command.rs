@@ -86,10 +86,7 @@ mod tests {
     #[test]
     fn a_typed_command_is_split_like_a_shell_does() {
         assert_eq!(split(r#"node -e "a b" 'c d' e\"f """#).unwrap(), ["node", "-e", "a b", "c d", "e\"f", ""]);
-        assert_eq!(
-            split(r"C:\tools\x.exe a").unwrap()[0],
-            if cfg!(windows) { r"C:\tools\x.exe" } else { "C:toolsx.exe" }
-        );
+        assert_eq!(split(r"C:\tools\x.exe a").unwrap()[0], r"C:\tools\x.exe");
         assert!(split("node 'x").is_err() && split("  ").is_err());
     }
 

@@ -157,11 +157,24 @@ fn app_command(dotnet: &str, dll: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(argv);
     // the launcher looks for the runtime here first, so it runs on the same .NET as  dotnet
-    let dir = Path::new(dotnet).parent().filter(|d| Path::new(dotnet).is_absolute() && d.is_dir());
-    if let (Some(dir), None) = (dir, std::env::var_os("DOTNET_ROOT")) {
+    if let (Some(dir), None) = (runtime_folder(dotnet), std::env::var_os("DOTNET_ROOT")) {
         cmd.env("DOTNET_ROOT", dir);
     }
     cmd
+}
+
+/// The folder .NET is installed in. On Linux and macOS the command on the PATH is often a link to it.
+fn runtime_folder(dotnet: &str) -> Option<PathBuf> {
+    let installed = |file: PathBuf| {
+        let file = if cfg!(windows) { file } else { file.canonicalize().ok()? };
+        file.parent().filter(|dir| dir.join("host").is_dir()).map(Path::to_path_buf)
+    };
+    if Path::new(dotnet).is_absolute() {
+        return installed(dotnet.into());
+    }
+    let name = if cfg!(windows) { format!("{}.exe", dotnet.trim_end_matches(".exe")) } else { dotnet.to_owned() };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file()).and_then(installed)
 }
 
 // ------------------------------------------------------------------ the helper (Roslyn + TraceEvent)
@@ -734,6 +747,8 @@ fn read_stacks(trace: &Trace, methods: &[Method], resolve: impl Fn(&str) -> Opti
                     None => out.app.push((method, line)),
                 }
             }
+            // without symbols the wait is still one of the method
+            out.at = out.at.or_else(|| out.app.first().map(|&(method, _)| (method, methods[method].line)));
             out.idle = !stack.awaited && idle(&stack.frames);
             out.wait = match (stack.awaited, out.at) {
                 (true, Some((method, line))) => {

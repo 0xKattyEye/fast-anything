@@ -178,16 +178,28 @@ sealed class Lines : IDisposable
         return found[address.Address] = line;
     }
 
+    // TraceLog tells every path in small letters. Linux has the file only under its own name.
+    static string? Real(string path)
+    {
+        if (File.Exists(path)) return path;
+        var any = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, IgnoreInaccessible = true };
+        IEnumerable<string> found = [Path.GetPathRoot(path) ?? ""];
+        foreach (var part in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            found = found.Where(Directory.Exists).SelectMany(dir =>
+                Directory.EnumerateFileSystemEntries(dir, part, any).Append(Path.Combine(dir, part)).Distinct());
+        return OperatingSystem.IsWindows() ? null : found.FirstOrDefault(File.Exists);
+    }
+
     int LineOf(string? dll, int token, int il)
     {
         if (dll == null || token == 0) return 0;
         if (!modules.TryGetValue(dll, out var module))
         {
             module = null;
-            if (File.Exists(dll))
+            if (Real(dll) is { } file)
             {
-                using var pe = new PEReader(File.OpenRead(dll));
-                if (pe.TryOpenAssociatedPortablePdb(dll, p => File.Exists(p) ? File.OpenRead(p) : null, out var pdb, out _))
+                using var pe = new PEReader(File.OpenRead(file));
+                if (pe.TryOpenAssociatedPortablePdb(file, p => File.Exists(p) ? File.OpenRead(p) : null, out var pdb, out _))
                     module = (pdb!, pdb!.GetMetadataReader());
             }
             modules[dll] = module;

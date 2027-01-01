@@ -702,7 +702,7 @@ console.log(found);
 /// The same for code outside any function: its caller is the loader of Node, and it has no name to be called by.
 #[test]
 fn time_in_a_built_in_goes_to_the_file_that_called_it_not_to_the_loader() {
-    let script = "const seen = [];\nfor (let i = 0; i < 20000; i++) if (!seen.includes(i)) seen.push(i);\n";
+    let script = "const seen = [];\nfor (let i = 0; i < 60000; i++) if (!seen.includes(i)) seen.push(i);\n";
     for file in ["top.cjs", "top.mjs"] {
         let p = Project::new(&[(file, script)]);
         let spec = p.spec(ProbeMode::Profile);

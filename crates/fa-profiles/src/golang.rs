@@ -842,13 +842,13 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let root = if cfg!(windows) { dir.path().to_path_buf() } else { dir.path().canonicalize().unwrap() };
-        let main = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc load() {\n\tfor i := 0; i < 300; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t\tif f, err := os.Open(\"go.mod\"); err == nil {\n\t\t\tf.Close()\n\t\t}\n\t}\n\texec.Command(\"go\", \"version\").Output()\n\thttp.Get(\"http://127.0.0.1:1/\")\n}\n\nfunc main() {\n\tload()\n}\n";
+        let main = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc load() {\n\tfor i := 0; i < 300; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t\tif f, err := os.Open(\"go.mod\"); err == nil {\n\t\t\tf.Close()\n\t\t}\n\t}\n\tfor i := 0; i < 20; i++ { exec.Command(\"go\", \"version\").Output() }\n\thttp.Get(\"http://127.0.0.1:1/\")\n}\n\nfunc main() {\n\tload()\n}\n";
         fs::write(root.join("go.mod"), "module demo\n\ngo 1.16\n").unwrap();
         fs::write(root.join("main.go"), main).unwrap();
         let ctx = Ctx::new(&root).unwrap();
         let p = profile(&ctx, "go", &["run".into(), ".".into()], None).unwrap();
         let run = p.waits.iter().find(|w| w.kind == WaitKind::Process).expect("process");
-        assert_eq!((run.line, run.count, run.what.as_deref()), (16, Some(1), Some("go")), "{run:?}");
+        assert_eq!((run.line, run.count, run.what.as_deref()), (16, Some(20), Some("go")), "{run:?}");
         assert!(!root.join("fast_anything_hooks_exec.go").exists());
         assert_eq!(fs::read_to_string(root.join("main.go")).unwrap(), main);
     }
