@@ -240,13 +240,16 @@ fn note(kind: &str) -> &'static str {
     }
 }
 
-fn issue(told: &Told) -> Value {
+/// `row` is what the profiler says of the same function. Both are told by its name, as one problem.
+fn issue(told: &Told, row: Option<&Value>) -> Value {
     let Told { kind, body, line, share, seconds, measured, evidence } = told;
+    let name = row.and_then(|row| row["name"].as_str()).unwrap_or(&body.name);
+    let start = row.and_then(|row| row["line"].as_u64()).filter(|&line| line > 0).unwrap_or(body.line.into());
     let mut rows = vec![json!({"label": "time waiting", "value": format!("{seconds:.3}s")})];
     rows.extend(evidence.iter().map(|(label, value)| json!({"label": label, "value": value})));
-    json!({"id": format!("{kind}:{}::{}", body.file, body.name), "kind": kind,
-        "title": format!("{} · {:.1}% of the run", body.name, share.min(1.0) * 100.0),
-        "targets": [{"file": body.file, "name": body.name, "line": body.line}], "share": share.clamp(0.0, 1.0),
+    json!({"id": format!("{kind}:{}::{name}", body.file), "kind": kind,
+        "title": format!("{name} · {:.1}% of the run", share.min(1.0) * 100.0),
+        "targets": [{"file": body.file, "name": name, "line": start}], "share": share.clamp(0.0, 1.0),
         "strategies": ["concurrency"], "portable": false,
         "locations": [{"file": body.file, "line": line, "end_line": line, "note": note(kind)}],
         "evidence": rows, "risk": "medium", "blockers": [],
@@ -433,7 +436,7 @@ pub(super) fn find(
             candidates.push((body, *line));
         }
     }
-    let mut out: Vec<Value> = told.iter().map(issue).collect();
+    let mut out: Vec<Value> = told.iter().map(|told| issue(told, row(rows, told.body))).collect();
     // A sampler of the processor sees nothing while the program sleeps: what the plain run spent off the
     // processor is waiting, and the functions with a wait in them are where it can come from.
     let waiting = cpu.map_or(0.0, |cpu| (wall - cpu).max(0.0));
