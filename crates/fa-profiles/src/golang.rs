@@ -2,7 +2,9 @@
 //! the binary itself, so timing never includes the compiler. Profiled with runtime/pprof and read
 //! with go/parser.
 
-use crate::backend::{self, Profile};
+mod waits;
+
+use crate::backend::{self, Profile, Wait, WaitKind};
 use crate::called::{COLLECTOR, Called, IDLE};
 use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
@@ -269,44 +271,65 @@ fn instrument(
         patches.write(&path, &text)?;
     }
     created.retain(|p| p.parent() == Some(main_dir.as_path()));
-    // os.Exit ends the program without the deferred call: say it through the hook, which saves first.
+    // os.Exit ends the program without the deferred call, and some calls are counted: both go through the hooks.
     for file in fs::read_dir(&main_dir)?.filter_map(|e| Some(e.ok()?.path())) {
         let name = file.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
         if !name.ends_with(".go") || name.ends_with("_test.go") || name == "fast_anything_hooks.go" {
             continue;
         }
-        if let Some(text) = fs::read_to_string(&file).ok().and_then(|text| saved_exits(&text)) {
+        if let Some(text) = fs::read_to_string(&file).ok().and_then(|text| hooked_calls(&text)) {
             patches.write(&file, &text)?;
         }
     }
     Ok((patches, created))
 }
 
-/// The text with `os.Exit` going through the hook, or None when it has none. Lines stay where they are.
-fn saved_exits(text: &str) -> Option<String> {
+/// The text with `os.Exit` going through the hook, and the calls that are counted, or None when it has none.
+/// Lines stay where they are.
+fn hooked_calls(text: &str) -> Option<String> {
+    const CALLS: [(&str, &str, &str); 5] = [
+        ("os", "os.Exit", "fastAnythingExit"),
+        ("os", "os.ReadFile", "fastAnythingRead(os.ReadFile)"),
+        ("os", "os.Open", "fastAnythingRead(os.Open)"),
+        ("net/http", "http.Get", "fastAnythingNet(http.Get)"),
+        ("os/exec", "exec.Command", "fastAnythingRun(exec.Command)"),
+    ];
     let code = code_only(text);
     code.lines().any(|line| line.split("//").next().unwrap_or("").trim_end() == "package main").then_some(())?;
-    // The name of an import is a text, so it is read from the source. Under another name it is not `os`.
-    text.lines().any(|line| matches!(line.trim(), "\"os\"" | "import \"os\"")).then_some(())?;
     let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut done = 0;
-    for (at, found) in code.match_indices("os.Exit") {
-        let before = code.as_bytes()[..at].last();
-        let after = code.as_bytes().get(at + found.len());
-        if before.is_some_and(|b| part(*b) || *b == b'.') || after.is_some_and(|b| part(*b)) {
+    let mut found: Vec<(usize, &str, &str)> = Vec::new();
+    for (package, call, hook) in CALLS {
+        // The name of an import is a text, so it is read from the source. Under another name it is not this one.
+        let quoted = format!("\"{package}\"");
+        if !text.lines().any(|line| line.trim().strip_prefix("import ").unwrap_or(line.trim()) == quoted) {
             continue;
         }
-        out.push_str(&text[done..at]);
-        out.push_str("fastAnythingExit");
-        done = at + found.len();
+        for (at, _) in code.match_indices(call) {
+            let before = code.as_bytes()[..at].last();
+            let after = code.as_bytes().get(at + call.len());
+            let apart = !before.is_some_and(|b| part(*b) || *b == b'.') && !after.is_some_and(|b| part(*b));
+            // Only a call is counted: as a value the function stays what it is.
+            if apart && (call == "os.Exit" || after == Some(&b'(')) {
+                found.push((at, call, hook));
+            }
+        }
     }
-    if done == 0 {
+    if found.is_empty() {
         return None;
+    }
+    found.sort_unstable();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut done = 0;
+    for &(at, call, hook) in &found {
+        out.push_str(&text[done..at]);
+        out.push_str(hook);
+        done = at + call.len();
     }
     out.push_str(&text[done..]);
     // Go refuses an import that nothing uses.
-    out.push_str("\nvar _ = os.Exit\n");
+    if found.iter().any(|f| f.1 == "os.Exit") {
+        out.push_str("\nvar _ = os.Exit\n");
+    }
     Some(out)
 }
 
@@ -445,6 +468,27 @@ fn cpu_interval(text: &str, stacks: &[(f64, Vec<Frame>)]) -> Option<f64> {
     (singles >= 2).then_some(PERIOD)
 }
 
+/// The samples without those of the hooks: the goroutine that watches the waits, and the calls that are counted.
+fn without_hooks(stacks: Vec<(f64, Vec<Frame>)>) -> Vec<(f64, Vec<Frame>)> {
+    stacks
+        .into_iter()
+        .filter(|(_, frames)| !frames.iter().any(|f| f.0.starts_with("main.fastAnythingSample")))
+        .map(|(seconds, mut frames)| {
+            frames.retain(|f| !f.0.starts_with("main.fastAnything"));
+            (seconds, frames)
+        })
+        .collect()
+}
+
+/// What a sample says the system held the thread for, in a call that waits. Windows profiles those too.
+fn blocked(frames: &[Frame], known: &HashSet<&str>) -> Option<WaitKind> {
+    let system = |name: &str| name == "runtime.cgocall" || name.starts_with("internal/runtime/syscall");
+    frames.first().filter(|f| system(&f.0))?;
+    let below = frames.iter().take_while(|f| !known.contains(declared(&f.0).as_str()));
+    let call = below.clone().find(|f| f.0.starts_with("os/exec.")).or(below.last())?;
+    waits::classify("syscall", &call.0)
+}
+
 /// The declared function a sampled name belongs to: a closure (`Load.func1`, `Load.gowrap2`) is part of
 /// the function it is written in, and an instance (`Max[...]`) of the generic one.
 fn declared(name: &str) -> String {
@@ -565,6 +609,8 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let bin = bin?;
     let pprof = ctx.fast.join("cpu.pprof");
     let _ = fs::remove_file(&pprof);
+    let waits_file = ctx.fast.join("go-waits.txt");
+    let _ = fs::remove_file(&waits_file);
     let started = Instant::now();
     let mut cmd = Command::new(&bin);
     if let Some(d) = duration {
@@ -574,6 +620,8 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
         cmd.args(&run.args)
             .current_dir(&ctx.root)
             .env("FAST_ANYTHING_PPROF", &pprof)
+            .env("FAST_ANYTHING_WAITS", &waits_file)
+            .env("FAST_ANYTHING_ROOT", &ctx.root)
             .env(DISABLE_ENV, "1")
             .stdin(Stdio::null()),
         "the app",
@@ -600,24 +648,45 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let traces = String::from_utf8_lossy(&traces.stdout);
     // The profile begins with the program. Before that the system starts it, and an antivirus reads it.
     let wall = profiled(&traces).map_or(wall, |seconds| seconds.min(wall));
-    let stacks = parse_traces(&traces);
+    let stacks = without_hooks(parse_traces(&traces));
     let times = spent(&stacks, &known);
+    let watched = fs::read_to_string(&waits_file).ok().map(|text| waits::parse(&text, declared)).unwrap_or_default();
+    // Without the samples of threads that only waited, so that they don't add to what the watching saw.
+    let ran: Vec<(f64, Vec<Frame>)> = stacks.iter().filter(|s| blocked(&s.1, &known).is_none()).cloned().collect();
+    let ran = spent(&ran, &known);
     let called = called_by_sampled(&funcs, &times);
     let mut functions: Vec<Hotspot> = Vec::new();
     let mut rows: HashMap<&str, usize> = HashMap::new();
     for f in &funcs {
+        // Two measures of the same run: all that was profiled, and the computing with the waiting that was
+        // watched. A short call that waits is easy to miss by watching, and a sleep is not profiled.
         let sampled = times.get(&f.symbol);
+        let computed = ran.get(&f.symbol);
+        let waited = watched.total.get(&f.symbol);
         let helper = called.contains(&(f.path.parent(), f.name.as_str()));
-        if sampled.is_some() || helper {
-            let (own, total) = sampled.map(|s| (s.own, s.total)).unwrap_or_default();
+        if sampled.is_some() || waited.is_some() || helper {
+            let total = computed.map_or(0.0, |s| s.total) + waited.copied().unwrap_or(0.0);
+            let total = total.max(sampled.map_or(0.0, |s| s.total)).min(wall);
+            // What another goroutine does meanwhile is that one's own work, not this function's.
+            let own_waits = watched.waits.iter().filter(|w| w.function == f.symbol && w.kind != WaitKind::Join);
+            let own = computed.map_or(0.0, |s| s.own) + own_waits.map(|w| w.seconds).sum::<f64>();
+            let own = own.max(sampled.map_or(0.0, |s| s.own)).min(total);
             let mut row = hotspot(ctx, f, own, total);
+            let mut lines = watched.lines.get(&f.symbol).cloned().unwrap_or_default();
+            for (line, seconds) in computed.into_iter().flat_map(|s| &s.lines) {
+                *lines.entry(*line).or_default() += seconds;
+            }
+            for (line, seconds) in sampled.into_iter().flat_map(|s| &s.lines) {
+                let at = lines.entry(*line).or_default();
+                *at = at.max(*seconds);
+            }
             // A method the compiler wrote for the function sits at no line of it.
-            let lines = sampled.into_iter().flat_map(|s| &s.lines).map(|(line, spent)| (*line, *spent));
-            row.lines = hottest(lines.filter(|(line, _)| (f.line..=f.end_line).contains(line)), total, wall);
+            row.lines = hottest(lines.into_iter().filter(|(l, _)| (f.line..=f.end_line).contains(l)), total, wall);
             rows.insert(&f.symbol, functions.len());
             functions.push(row);
         }
     }
+    let waits = told(ctx, &funcs, &watched, profiled_waits(&stacks, &known), wall);
     let packages: HashSet<&str> = funcs.iter().map(|f| f.package.as_str()).collect();
     let mut called = Called::new(
         stacks.iter().map(|(seconds, frames)| (*seconds, read_stack(frames))),
@@ -630,7 +699,60 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     called.add(IDLE, wall - stacks.iter().map(|(seconds, _)| seconds).sum::<f64>());
     let called = Some(called);
     let notes = outside_notes(&times, wall);
-    Ok(Profile { wall, functions, notes, called, waits: Vec::new() })
+    Ok(Profile { wall, functions, notes, called, waits })
+}
+
+/// A kind of wait at a line of a function of the project.
+type At = (WaitKind, String, u32);
+
+/// The waits in system calls that the profile of the processor holds, by the line of the project. Threads add
+/// up there, so together they are cut down to the run.
+fn profiled_waits(stacks: &[(f64, Vec<Frame>)], known: &HashSet<&str>) -> BTreeMap<At, f64> {
+    let mut out: BTreeMap<At, f64> = BTreeMap::new();
+    for (seconds, frames) in stacks {
+        let Some(kind) = blocked(frames, known) else { continue };
+        let own = frames.iter().map(|f| (declared(&f.0), f.1)).find(|f| known.contains(f.0.as_str()));
+        if let Some((function, line)) = own.filter(|f| f.1 > 0) {
+            *out.entry((kind, function, line)).or_default() += seconds;
+        }
+    }
+    out
+}
+
+/// The waits at the lines of the project, named as the rows are, with what was counted there. Of the two
+/// measures of a call that waits, the watching and the profile, the larger one is told.
+fn told(ctx: &Ctx, funcs: &[Func], seen: &waits::Seen, profiled: BTreeMap<At, f64>, wall: f64) -> Vec<Wait> {
+    let mut at: BTreeMap<At, f64> = BTreeMap::new();
+    for w in &seen.waits {
+        *at.entry((w.kind, w.function.clone(), w.line)).or_default() += w.seconds;
+    }
+    let all: f64 = profiled.values().sum();
+    let scale = if all > wall { wall / all } else { 1.0 };
+    for (key, seconds) in profiled {
+        let known = at.entry(key).or_default();
+        *known = known.max(seconds * scale);
+    }
+    at.into_iter()
+        .filter_map(|((kind, symbol, line), seconds)| {
+            let f = funcs.iter().find(|f| f.symbol == symbol)?;
+            let path = util::forward_slashes(&f.path);
+            let here = |s: &&waits::Site| s.kind == kind && s.file.eq_ignore_ascii_case(&path);
+            // A command can be made on one line and waited for on another: then the only one of the function.
+            let mut inside = seen.sites.iter().filter(here).filter(|s| (f.line..=f.end_line).contains(&s.line));
+            let only = inside.next().filter(|_| inside.next().is_none());
+            let site = seen.sites.iter().filter(here).find(|s| s.line == line).or(only);
+            Some(Wait {
+                kind,
+                file: util::forward_slashes(f.path.strip_prefix(&ctx.root).unwrap_or(&f.path)),
+                name: f.name.clone(),
+                line,
+                seconds: seconds.min(wall),
+                count: site.map(|s| s.count),
+                distinct: site.map(|s| s.distinct),
+                what: site.and_then(|s| s.what.clone()),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -658,9 +780,9 @@ mod tests {
     }
 
     #[test]
-    fn an_exit_of_the_program_saves_first() {
+    fn calls_of_the_program_go_through_the_hooks() {
         let text = "package main\n\nimport (\n\t\"os\"\n)\n\n// os.Exit(9)\nfunc main() {\n\ts := `os.Exit(1)` + \"é \\\" os.Exit(2)\"\n\t_ = s\n\tend := os.Exit\n\t/* os.Exit(3) */ os.Exit(4)\n\tend(my.os.Exit, os.Exiting)\n}\n";
-        let got = saved_exits(text).unwrap();
+        let got = hooked_calls(text).unwrap();
         assert_eq!(got.matches("fastAnythingExit").count(), 2, "{got}");
         assert!(got.contains("end := fastAnythingExit\n") && got.contains("/* os.Exit(3) */ fastAnythingExit(4)"));
         assert!(
@@ -668,9 +790,31 @@ mod tests {
         );
         assert!(got.ends_with("\nvar _ = os.Exit\n"));
         assert_eq!(got.lines().count(), text.lines().count() + 2);
-        assert!(saved_exits(&text.replace("\"os\"", "os \"example.com/os\"")).is_none());
-        assert!(saved_exits(&text.replace("package main", "package other")).is_none());
-        assert!(saved_exits("package main\n\nimport \"os\"\n\nfunc main() { os.Getenv(\"A\") }\n").is_none());
+        assert!(hooked_calls(&text.replace("\"os\"", "os \"example.com/os\"")).is_none());
+        assert!(hooked_calls(&text.replace("package main", "package other")).is_none());
+        assert!(hooked_calls("package main\n\nimport \"os\"\n\nfunc main() { os.Getenv(\"A\") }\n").is_none());
+    }
+
+    #[test]
+    fn a_real_run_tells_what_it_waited_for() {
+        if !have_go() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let root = if cfg!(windows) { dir.path().to_path_buf() } else { dir.path().canonicalize().unwrap() };
+        let main = "package main\n\nimport (\n\t\"os\"\n\t\"time\"\n)\n\nfunc fetch() {\n\ttime.Sleep(40 * time.Millisecond)\n}\n\nfunc load() {\n\tfor i := 0; i < 2000; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t}\n}\n\nfunc main() {\n\tfor i := 0; i < 10; i++ {\n\t\tfetch()\n\t}\n\tload()\n}\n";
+        fs::write(root.join("go.mod"), "module demo\n\ngo 1.22\n").unwrap();
+        fs::write(root.join("main.go"), main).unwrap();
+        let ctx = Ctx::new(&root).unwrap();
+        let p = profile(&ctx, "go", &["run".into(), ".".into()], None).unwrap();
+        let sleep = p.waits.iter().find(|w| w.kind == WaitKind::Sleep).expect("sleep");
+        assert!(sleep.name == "fetch" && sleep.line == 9 && sleep.seconds > 0.25, "{sleep:?}");
+        let row = p.functions.iter().find(|f| f.name == "fetch").expect("fetch");
+        assert!(row.cumtime > 0.25 && row.lines.first().is_some_and(|l| l.0 == 9), "{row:?}");
+        let read = p.waits.iter().find(|w| w.kind == WaitKind::Read).expect("read");
+        assert_eq!((read.line, read.count, read.distinct), (14, Some(2000), Some(1)), "{read:?}");
+        assert_eq!(fs::read_to_string(root.join("main.go")).unwrap(), main);
     }
 
     #[test]

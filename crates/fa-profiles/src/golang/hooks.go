@@ -3,9 +3,12 @@ package main
 
 import (
 	"expvar"
+	"hash/maphash"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +24,9 @@ func init() {
 			fastAnythingProfFile = f
 		}
 	}
+	if os.Getenv("FAST_ANYTHING_WAITS") != "" {
+		go fastAnythingSample(strings.ReplaceAll(os.Getenv("FAST_ANYTHING_ROOT"), "\\", "/") + "/")
+	}
 	// scan --duration: a server or GUI runs until closed, so end it after that long, profile saved
 	if ms, err := strconv.Atoi(os.Getenv("FAST_ANYTHING_STOP_AFTER_MS")); err == nil && ms > 0 {
 		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
@@ -32,6 +38,8 @@ func init() {
 // Deferred at the top of main: stops the profile and saves recordings when main returns.
 func fastAnythingDone() {
 	fastAnythingDoneOnce.Do(func() {
+		// before the profile is stopped, which main waits for
+		fastAnythingSave()
 		if fastAnythingProfFile != nil {
 			pprof.StopCPUProfile()
 			fastAnythingProfFile.Close()
@@ -47,4 +55,177 @@ func fastAnythingDone() {
 func fastAnythingExit(code int) {
 	fastAnythingDone()
 	os.Exit(code)
+}
+
+var (
+	fastAnythingLock sync.Mutex
+	// Time by what was seen: a wait at a line, a function or a line of it on a waiting stack.
+	fastAnythingSpent = map[string]time.Duration{}
+	// The calls that are counted have a lock of their own, so that none waits while the goroutines are read.
+	fastAnythingCounting sync.Mutex
+	fastAnythingSites    = map[fastAnythingSite]*fastAnythingAsked{}
+	fastAnythingSeed     = maphash.MakeSeed()
+	fastAnythingSaved    bool
+)
+
+// Looks at what every goroutine waits for, each 10 ms, and less often when looking takes long (many
+// goroutines), so that it stays within 2% of the run.
+func fastAnythingSample(root string) {
+	buf := make([]byte, 1<<16)
+	pause, last := 10*time.Millisecond, time.Now()
+	for {
+		time.Sleep(pause)
+		start := time.Now()
+		fastAnythingLock.Lock()
+		if fastAnythingSaved {
+			fastAnythingLock.Unlock()
+			return
+		}
+		n := runtime.Stack(buf, true)
+		for n == len(buf) && len(buf) < 64<<20 {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		now := time.Now()
+		fastAnythingTick(string(buf[:n]), root, now.Sub(last))
+		last = now
+		fastAnythingLock.Unlock()
+		pause = max(10*time.Millisecond, 50*time.Since(start))
+	}
+}
+
+// Adds one look at the goroutines. Those that wait together at a line count once.
+func fastAnythingTick(dump, root string, took time.Duration) {
+	seen := map[string]bool{}
+	for _, goroutine := range strings.Split(dump, "\n\n") {
+		header, stack, _ := strings.Cut(goroutine, "\n")
+		_, state, _ := strings.Cut(header, "[")
+		state, _, _ = strings.Cut(state, "]")
+		state, _, _ = strings.Cut(state, ",")
+		if state == "running" || state == "runnable" ||
+			strings.Contains(stack, "main.fastAnythingSample(") || strings.Contains(stack, "main.fastAnythingNote(") {
+			continue
+		}
+		name, via, special, waits := "", "", "", false
+		for _, line := range strings.Split(stack, "\n") {
+			if strings.HasPrefix(line, "created by ") {
+				break
+			}
+			if !strings.HasPrefix(line, "\t") {
+				name = line
+				if at := strings.LastIndexByte(name, '('); at > 0 {
+					name = name[:at]
+				}
+				continue
+			}
+			place, _, _ := strings.Cut(line[1:], " +0x")
+			colon := strings.LastIndexByte(place, ':')
+			if colon < 0 || strings.HasSuffix(place[:colon], "/fast_anything_hooks.go") {
+				continue
+			}
+			file, number := place[:colon], place[colon+1:]
+			own := len(file) > len(root) && strings.EqualFold(file[:len(root)], root) && !strings.Contains(file, "/vendor/")
+			if !own {
+				if !waits {
+					via = name
+					if strings.HasPrefix(name, "os/exec.") || strings.HasPrefix(name, "database/sql.") {
+						special = name
+					}
+				}
+				continue
+			}
+			if !waits {
+				waits = true
+				if special != "" {
+					via = special
+				}
+				seen["W\t"+state+"\t"+name+"\t"+file+"\t"+number+"\t"+via] = true
+			}
+			seen["F\t"+name] = true
+			seen["L\t"+name+"\t"+number] = true
+		}
+	}
+	for key := range seen {
+		fastAnythingSpent[key] += took
+	}
+}
+
+type fastAnythingSite struct {
+	file, kind string
+	line       int
+}
+
+// What was asked for at a call: how often, and how many different things. Only counts are kept.
+type fastAnythingAsked struct {
+	count    int
+	distinct map[uint64]bool
+	program  string
+}
+
+func fastAnythingNote(kind, program string, args ...string) {
+	_, file, line, ok := runtime.Caller(2)
+	if !ok {
+		return
+	}
+	fastAnythingCounting.Lock()
+	defer fastAnythingCounting.Unlock()
+	site := fastAnythingSite{file, kind, line}
+	asked := fastAnythingSites[site]
+	if asked == nil {
+		asked = &fastAnythingAsked{distinct: map[uint64]bool{}, program: program}
+		fastAnythingSites[site] = asked
+	}
+	asked.count++
+	if asked.program != program {
+		asked.program = ""
+	}
+	if len(asked.distinct) < 10000 {
+		asked.distinct[maphash.String(fastAnythingSeed, strings.Join(args, "\x00"))] = true
+	}
+}
+
+// Stand in for the calls that take a name: os.ReadFile, os.Open, http.Get.
+func fastAnythingRead[R any](call func(string) (R, error)) func(string) (R, error) {
+	return func(name string) (R, error) {
+		fastAnythingNote("read", "", name)
+		return call(name)
+	}
+}
+
+func fastAnythingNet[R any](call func(string) (R, error)) func(string) (R, error) {
+	return func(url string) (R, error) {
+		fastAnythingNote("net", "", url)
+		return call(url)
+	}
+}
+
+// Stands in for exec.Command. Of the command only the program's name is kept.
+func fastAnythingRun[R any](call func(string, ...string) R) func(string, ...string) R {
+	return func(name string, args ...string) R {
+		program := name[strings.LastIndexAny(name, "/\\")+1:]
+		fastAnythingNote("process", program, append([]string{name}, args...)...)
+		return call(name, args...)
+	}
+}
+
+func fastAnythingSave() {
+	path := os.Getenv("FAST_ANYTHING_WAITS")
+	if path == "" {
+		return
+	}
+	fastAnythingLock.Lock()
+	defer fastAnythingLock.Unlock()
+	fastAnythingSaved = true
+	fastAnythingCounting.Lock()
+	defer fastAnythingCounting.Unlock()
+	var out strings.Builder
+	for key, spent := range fastAnythingSpent {
+		kind, rest, _ := strings.Cut(key, "\t")
+		out.WriteString(kind + "\t" + strconv.FormatInt(int64(spent), 10) + "\t" + rest + "\n")
+	}
+	for site, asked := range fastAnythingSites {
+		out.WriteString("S\t" + site.file + "\t" + strconv.Itoa(site.line) + "\t" + site.kind + "\t" +
+			strconv.Itoa(asked.count) + "\t" + strconv.Itoa(len(asked.distinct)) + "\t" + asked.program + "\n")
+	}
+	os.WriteFile(path, []byte(out.String()), 0o600)
 }
