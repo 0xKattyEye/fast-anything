@@ -65,11 +65,19 @@ fn words(file: &str) -> Option<Words> {
             &["shell_exec(", "exec(", "proc_open("],
             "//",
         ),
-        "c" | "cpp" | "cc" | "h" | "hpp" => w(
-            &["sleep(", "usleep(", "Sleep(", "sleep_for("],
-            &[".lock()", "_lock(", "lock_guard", "unique_lock"],
+        "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "cu" => w(
+            &["sleep(", "usleep(", "nanosleep(", "Sleep(", "SleepEx(", "sleep_for(", "sleep_until("],
+            &[
+                ".lock()",
+                "_lock(",
+                "lock_guard",
+                "unique_lock",
+                "scoped_lock",
+                "EnterCriticalSection(",
+                "AcquireSRWLockExclusive(",
+            ],
             &["fopen(", "ifstream"],
-            &["system(", "popen("],
+            &["system(", "popen(", "_popen(", "CreateProcess"],
             "//",
         ),
         "swift" => w(&["Thread.sleep(", "Task.sleep(", "sleep("], &[".lock()"], &["(contentsOf"], &["Process()"], "//"),
@@ -297,6 +305,23 @@ pub(super) fn without_joins(rows: &mut [Value], waits: &[Wait], profiled: f64) {
     }
 }
 
+/// What a function reads from a program it started, or waits for it to end, is waiting for that program. The
+/// system calls alone do not say so.
+fn of_programs(waits: &[Wait], bodies: &[Body]) -> Vec<Wait> {
+    const STARTS: [&str; 4] = ["popen(", "_popen(", "CreateProcess", "posix_spawn"];
+    let starts = |wait: &Wait| {
+        let here = |body: &&Body| body.file == wait.file && body.holds(wait.line);
+        bodies.iter().filter(here).any(|body| body.lines.iter().any(|(_, line)| calls(line, &STARTS)))
+    };
+    let mut waits = waits.to_vec();
+    for wait in &mut waits {
+        if matches!(wait.kind, WaitKind::Read | WaitKind::Join) && starts(wait) {
+            wait.kind = WaitKind::Process;
+        }
+    }
+    waits
+}
+
 /// The waits the profiler measured, one problem for each function: the heaviest, but a lock before what is
 /// done while others wait for it.
 fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait], profiled: f64) -> Vec<Told<'a>> {
@@ -491,7 +516,7 @@ pub(super) fn find(
     profiled: f64,
 ) -> Vec<Value> {
     let bodies = bodies(base, graph, rows, waits);
-    let mut told = measured(&bodies, graph, rows, waits, profiled);
+    let mut told = measured(&bodies, graph, rows, &of_programs(waits, &bodies), profiled);
     let mut candidates: Vec<(&Body, u32)> = Vec::new();
     for body in &bodies {
         let Some(words) = words(&body.file).filter(|_| !told.iter().any(|known| std::ptr::eq(known.body, body))) else {
@@ -616,6 +641,28 @@ mod tests {
         jumped(dir.path(), &mut rows, &mut waits, 1.0, || Some(graph.clone()));
         assert_eq!(waits[0].name, "main");
         assert_eq!(called("total += notify::send(i, f (x));"), ["send", "f"]);
+    }
+
+    #[test]
+    fn reading_what_a_program_says_is_waiting_for_that_program() {
+        let source = "#include <stdio.h>\n\nint version(void) {\n    char line[99];\n    FILE *p = _popen(\"git\", \"r\");\n    fgets(line, 99, p);\n    return _pclose(p);\n}\n\nint rate(FILE *f) {\n    char line[99];\n    return fgets(line, 99, f) != 0;\n}\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.c"), source).unwrap();
+        let graph = Graph { files: vec![fa_graph::index_file("a.c", source, Language::C)] };
+        let read = |name: &str, line| Wait {
+            kind: WaitKind::Read,
+            file: "a.c".into(),
+            name: name.into(),
+            line,
+            seconds: 0.4,
+            count: None,
+            distinct: None,
+            what: None,
+        };
+        let waits = [read("version", 6), read("rate", 12)];
+        let bodies = bodies(dir.path(), &graph, &[], &waits);
+        let kinds: Vec<WaitKind> = of_programs(&waits, &bodies).iter().map(|wait| wait.kind).collect();
+        assert_eq!(kinds, [WaitKind::Process, WaitKind::Read]);
     }
 
     #[test]

@@ -57,16 +57,8 @@ pub fn costly<'a>(h: &Hot, patterns: &'a [Pattern]) -> Vec<&'a Pattern> {
         return found;
     }
     let on = |at: u32| lines.iter().find(|(line, _)| *line == at).map_or(0.0, |(_, share)| *share);
-    let script = crate::languages::of(&h.symbol.file).is_some_and(|l| matches!(l.id, "javascript" | "typescript"));
-    // V8 puts the time of a built-in it compiled into the loop at the head of the loop.
-    let head = |p: &Pattern| (1..=3).filter_map(|up| p.line.checked_sub(up)).map(on).fold(0.0, f64::max);
-    let all: f64 = lines.iter().map(|(_, share)| share).sum();
-    let spent = |p: &Pattern| match on(p.line) {
-        0.0 if script && head(p) >= all * 0.8 => head(p),
-        own => own,
-    };
-    found.retain(|p| !kinds::on_its_line(&p.kind) || spent(p) > 0.0);
-    found.sort_by(|a, b| spent(b).total_cmp(&spent(a)));
+    found.retain(|p| !kinds::on_its_line(&p.kind) || on(p.line) > 0.0);
+    found.sort_by(|a, b| on(b.line).total_cmp(&on(a.line)));
     found
 }
 

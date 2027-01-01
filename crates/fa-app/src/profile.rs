@@ -34,7 +34,23 @@ fn plain(file: &str) -> String {
 /// Python lets go of a line only at the next call or jump, so a sample taken during `v not in seen` shows the
 /// line after it, `seen.append(v)`. Gives that time back to the slow line, where the line after it only
 /// touches a container.
+///
+/// V8 puts the time of a built-in it compiled into a loop, like `seen.includes(v)`, at the head of that loop.
 fn settle(scan: &mut Scan) {
+    for hot in &mut scan.hot {
+        let script = languages::of(&hot.symbol.file).is_some_and(|l| matches!(l.id, "javascript" | "typescript"));
+        let (Some(lines), Some(facts)) = (&mut hot.lines, scan.links.get(&hot.symbol.id())) else { continue };
+        let all: f64 = lines.iter().map(|(_, share)| share).sum();
+        for pattern in facts.patterns.iter().filter(|p| script && crate::kinds::on_its_line(&p.kind)) {
+            let at = pattern.line;
+            if lines.iter().all(|(line, _)| *line != at)
+                && let Some(head) =
+                    lines.iter_mut().find(|(line, share)| (*line + 1..=*line + 3).contains(&at) && *share >= all * 0.8)
+            {
+                head.0 = at;
+            }
+        }
+    }
     const LIGHT: &[&str] =
         &["append", "add", "extend", "pop", "get", "setdefault", "discard", "remove", "insert", "len"];
     for hot in scan.hot.iter_mut().filter(|hot| hot.symbol.file.ends_with(".py")) {
@@ -205,6 +221,24 @@ mod tests {
         assert_eq!(scan.issues[0].locations[0].line, 7);
         assert_eq!((scan.languages, scan.files), (vec!["go".to_string()], 2));
         assert_eq!(scan.notes, ["No function was timed: no profiler"]);
+    }
+
+    #[test]
+    fn a_built_in_gets_back_the_time_at_the_head_of_its_loop() {
+        let lines = |file: &str, seen: Vec<(u32, f64)>| {
+            let pattern = Pattern { kind: "linear-search-in-loop".into(), line: 7, ..Pattern::default() };
+            let facts = crate::scan::Facts { patterns: vec![pattern], ..Default::default() };
+            let symbol = Symbol { file: file.into(), name: "unique".into(), line: 4 };
+            let hot = Hot { symbol: symbol.clone(), lines: Some(seen), ..Hot::default() };
+            let mut scan = Scan { hot: vec![hot], links: HashMap::from([(symbol.id(), facts)]), ..Scan::default() };
+            settle(&mut scan);
+            scan.hot[0].lines.clone().unwrap()
+        };
+        assert_eq!(lines("a.mjs", vec![(6, 0.4)]), [(7, 0.4)]);
+        // other work, a line too far up, another language
+        assert_eq!(lines("a.ts", vec![(6, 0.4), (9, 0.3)]), [(6, 0.4), (9, 0.3)]);
+        assert_eq!(lines("a.ts", vec![(3, 0.4)]), [(3, 0.4)]);
+        assert_eq!(lines("a.go", vec![(6, 0.4)]), [(6, 0.4)]);
     }
 
     #[test]

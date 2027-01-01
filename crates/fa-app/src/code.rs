@@ -44,12 +44,14 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
         }
         let Some(place) = &finding.place else { continue };
         let calls = scan.hot.iter().find(|hot| place.is(&hot.symbol)).and_then(|hot| hot.calls);
+        let by_hand = finding.lines.iter().take(1).any(|line| line_of(text, line.line).is_some_and(walks));
         if finding.kind == "hot-compute"
-            && calls.is_none_or(|calls| calls >= MANY)
-            && finding.lines.iter().take(2).any(|line| searches(text, line.line))
+            && (by_hand
+                || calls.is_none_or(|calls| calls >= MANY)
+                    && finding.lines.iter().take(2).any(|line| searches(text, line.line)))
             || finding.kind == "top-level" && finding.lines.iter().take(1).any(|line| asks_a_list(text, line.line))
         {
-            let whole = finding.kind == "hot-compute";
+            let whole = finding.kind == "hot-compute" && !by_hand;
             let kind = "linear-search-in-loop";
             finding.kind = kind.into();
             finding.family = kinds::type_of(kind);
@@ -164,6 +166,18 @@ fn searches(text: &[String], line: u32) -> bool {
             || (is(&LOOP, compared.saturating_sub(1)) || is(&LOOP, compared)) && (compared..compared + 3).any(stops))
 }
 
+/// A search written as one line: `while (k < used && seen[k] != i) k++;`.
+fn walks(code: &str) -> bool {
+    static WALK: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"^\s*(?:while|for)\s*\([^{]*\b(\w+)\s*\][^{]*(?:!=|\bstrcmp\b)[^{]*\)\s*(?:\+\+\s*(\w+)|(\w+)\s*\+\+)?\s*;",
+        )
+        .ok()
+    });
+    let Some(found) = WALK.as_ref().and_then(|walk| walk.captures(code)) else { return false };
+    found.get(2).or(found.get(3)).map_or(code.contains(&format!("{}++", &found[1])), |step| *step.as_str() == found[1])
+}
+
 fn read(base: &Path, file: &str) -> Option<Vec<String>> {
     let path = paths::safe(base, file).ok()?;
     let small = std::fs::metadata(&path).ok()?.len() <= 4_000_000;
@@ -221,7 +235,7 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{asks_a_list, built, matched, searches, without_texts};
+    use super::{asks_a_list, built, matched, searches, walks, without_texts};
 
     #[test]
     fn texts_are_left_out_and_code_stays() {
@@ -275,6 +289,20 @@ mod tests {
         assert!(!asks("seen = set()\nfor x in xs:\n    if x not in seen:", 3));
         assert!(!asks("xs = [1]\nfor x in xs:", 2));
         assert!(asks("for (const i of n) if (!seen.includes(i)) seen.push(i);", 1));
+    }
+
+    #[test]
+    fn a_search_by_hand_in_one_line_is_seen() {
+        for code in [
+            "        while (k < used && seen[k] != i) k++;",
+            "while (k < n && strcmp(names[k], name) != 0) ++k;",
+            "for (k = 0; k < n && ids[k] != id; k++);",
+        ] {
+            assert!(walks(code), "{code}");
+        }
+        for code in ["while (x[i] != 0) { work(x[i]); i++; }", "while (k < n) k++;", "while (a[j] != b) k++;"] {
+            assert!(!walks(code), "{code}");
+        }
     }
 
     #[test]

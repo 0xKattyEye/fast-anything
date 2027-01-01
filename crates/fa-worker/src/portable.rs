@@ -679,6 +679,24 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
             return Ok(found);
         }
     }
+    // A compile command: the same program is built with its symbols. The timers follow when that says nothing.
+    #[cfg(windows)]
+    if compiler(program) && w.cwd.is_none() && w.env.is_empty() && w.drive.is_none() {
+        let dir = tempfile::tempdir().context("a folder for the build")?;
+        let envs = p.tree_env(&r.base);
+        if let Some((built, rest)) = fa_profiles::build_with_symbols(&r.base, dir.path(), args, &envs)? {
+            Events.step("Sampling the program with its own symbols");
+            let clean = || run::tidy(p, &r.base, w, Hygiene::copy(), &Events).map(|_| ());
+            let limit = w.timeout.map(|t| t.duration()).unwrap_or(Duration::from_secs(300));
+            let start = fa_sys::proc::Command::new(&built, &r.base).args(&rest).envs(envs).timeout(limit);
+            let found = crate::collect::native::profile(&start.keep_tail(64 * 1024), &built, &r.base, measured, clean);
+            if let Ok(found) = found
+                && found["functions"].as_array().is_some_and(|rows| !rows.is_empty())
+            {
+                return Ok(found);
+            }
+        }
+    }
     // Native samples above describe the actual executable. Without a known
     // build, timers would rebuild a prebuilt program with guessed flags.
     if rust && !supported && !matches!(name.as_str(), "cargo" | "rustc") && argv(w) == args {

@@ -108,8 +108,8 @@ Use `--config toml` for TOML settings. See [agents](docs/agents.md) and the [ski
 
 | Level | What you get | Languages |
 |---|---|---|
-| Complete | Function, line, cause and waits | Python, JavaScript, TypeScript |
-| Functions | The time of each function | Ruby, PHP, Java, Kotlin, Go, Rust, C, C++, CUDA, Swift, C#, R, PowerShell, Lua, Scala, Dart, Shell, Blood |
+| Complete | Function, line, cause and waits | Python, JavaScript, TypeScript, Go, Rust, C#, PowerShell, Shell |
+| Functions | The time of each function | Ruby, PHP, Java, Kotlin, C, C++, CUDA, Swift, R, Lua, Scala, Dart, Blood |
 | Command | Time and resources of the whole command | Everything else, such as Zig, Julia or SQL |
 
 `fast languages` shows what is installed on your computer. [Details](docs/languages.md)

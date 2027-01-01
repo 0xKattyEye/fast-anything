@@ -9,10 +9,24 @@ use super::Seen;
 /// Parts of function names that settle what a stack is for, the surest first: a program that is started
 /// is also read from, and a thread that is joined is waited for.
 const SAYS: &[(WaitKind, &[&str])] = &[
-    (WaitKind::Process, &["std::process::", "CreateProcess", "std::sys::process", "_popen", "_wspawn", "ShellExecute"]),
+    (
+        WaitKind::Process,
+        &[
+            "std::process::",
+            "CreateProcess",
+            "std::sys::process",
+            "_popen",
+            "_pclose",
+            "_wspawn",
+            "common_spawnv",
+            "ShellExecute",
+        ],
+    ),
     (WaitKind::Query, &["sqlite3_step", "sqlite3_exec", "PQexec", "mysql_real_query", "mysql_query", "SQLExec"]),
     (WaitKind::Net, &["std::net::", "WSA", "WinHttp", "HttpSendRequest", "getaddrinfo", "GetAddrInfo", "curl_easy"]),
     (WaitKind::Sleep, &["thread::sleep", "sleep_for", "sleep_until", "SleepEx", "DelayExecution", "_sleep"]),
+    // Below these Windows tells the wrong names, such as `RtlSleepConditionVariableCS`.
+    (WaitKind::Lock, &["RtlEnterCriticalSection", "RtlAcquireSRWLock", "_Mtx_lock"]),
     (
         WaitKind::Join,
         &["thread::join", "JoinHandle", "JoinInner", "mpsc", "mpmc", "Condvar", "_Cnd_", "SleepCondition"],
@@ -33,7 +47,11 @@ const SCREEN: [&str; 4] = ["stdio::", "Console", "_write_nolock", "printf"];
 
 fn kind(below: &[&str]) -> Option<WaitKind> {
     let has = |names: &[&str]| below.iter().any(|frame| names.iter().any(|name| frame.contains(name)));
-    let (kind, _) = SAYS.iter().find(|(_, names)| has(names))?;
+    let Some((kind, _)) = SAYS.iter().find(|(_, names)| has(names)) else {
+        // The program itself waits for a thread, a process or an event.
+        let asks = ["WaitForSingleObject", "WaitForMultipleObjects", "_Thrd_join"];
+        return below.first().filter(|call| asks.iter().any(|ask| call.starts_with(ask))).map(|_| WaitKind::Join);
+    };
     (!matches!(kind, WaitKind::Write | WaitKind::Read) || !has(&SCREEN)).then_some(*kind)
 }
 
@@ -86,6 +104,13 @@ mod tests {
             (&["std::fs::read_to_string::inner", "CreateFileW", "NtCreateFile"], Some(WaitKind::Read)),
             (&["std::io::stdio::_print", "NtWriteFile"], None),
             (&["std::thread::JoinInner::join", "NtWaitForSingleObject"], Some(WaitKind::Join)),
+            (
+                &["RtlEnterCriticalSection", "RtlSleepConditionVariableCS", "NtWaitForAlertByThreadId"],
+                Some(WaitKind::Lock),
+            ),
+            (&["SleepConditionVariableSRW", "RtlSleepConditionVariableSRW"], Some(WaitKind::Join)),
+            (&["WaitForMultipleObjects", "ZwWaitForMultipleObjects"], Some(WaitKind::Join)),
+            (&["system", "common_spawnv<char>", "WaitForSingleObjectEx"], Some(WaitKind::Process)),
             (&["NtAllocateVirtualMemory"], None),
             (&[], None),
         ] {

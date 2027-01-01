@@ -25,4 +25,5 @@ mod testing;
 mod util;
 
 pub use backend::{Wait, WaitKind};
+pub use cfamily::build_with_symbols;
 pub use measurement::measure_command;

@@ -220,10 +220,21 @@ fn runtime_dir(ctx: &Ctx) -> Result<PathBuf> {
 }
 
 fn compile(ctx: &Ctx, cc: &str, b: &Build, extra: &[PathBuf], include: Option<&Path>) -> Result<PathBuf> {
+    compile_in(ctx, cc, b, extra, include, &[])
+}
+
+fn compile_in(
+    ctx: &Ctx,
+    cc: &str,
+    b: &Build,
+    extra: &[PathBuf],
+    include: Option<&Path>,
+    envs: &[(String, String)],
+) -> Result<PathBuf> {
     let bin = binary(ctx);
     fs::create_dir_all(bin.parent().context("bin")?)?;
     let mut cmd = Command::new(cc);
-    cmd.args(&b.compile).args(extra).current_dir(&ctx.root);
+    cmd.args(&b.compile).args(extra).current_dir(&ctx.root).envs(envs.iter().map(|(k, v)| (k, v)));
     if msvc(cc) {
         // Object files go beside the program, not into the project folder.
         let objects = ctx.fast.join("obj");
@@ -1138,11 +1149,57 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
     Ok(Profile { wall, functions, notes, called: None, waits: Vec::new() })
 }
 
+/// Builds what a compile command says with the symbols the sampler reads, in `dir`: the program and its
+/// arguments. None for another command, and for a compiler that writes its symbols in another form.
+pub fn build_with_symbols(
+    root: &Path,
+    dir: &Path,
+    command: &[String],
+    envs: &[(String, String)],
+) -> Result<Option<(PathBuf, Vec<String>)>> {
+    let Some((program, args)) = command.split_first() else { return Ok(None) };
+    let Some(lang) = detect(program).map(|lang| refine(lang, args)).filter(|lang| *lang != Lang::Cuda) else {
+        return Ok(None);
+    };
+    let ctx = Ctx { root: util::absolute(root), fast: util::absolute(dir), command: Vec::new() };
+    let cc = resolve(program, root)?;
+    let mut build = Build::parse(args, lang)?;
+    if msvc(program) {
+        build.compile.extend(["/Zi".into(), format!("/Fd{}", ctx.fast.join("types.pdb").display())]);
+    } else {
+        build.compile.extend(["-g".into(), "-gcodeview".into()]);
+    }
+    let Ok(bin) = compile_in(&ctx, &cc, &build, &[], None, envs) else { return Ok(None) };
+    Ok(bin.with_extension("pdb").is_file().then_some((bin, build.args)))
+}
+
 // ------------------------------------------------------------------ the typed entry point
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_compile_command_is_built_with_symbols() {
+        let (project, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(project.path().join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        let build = |command: &[&str]| {
+            let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
+            build_with_symbols(project.path(), out.path(), &command, &[])
+        };
+        assert!(build(&["python", "main.py"]).unwrap().is_none());
+        // needs a Developer Command Prompt: INCLUDE and LIB say where the headers and libraries are
+        if Command::new("cl").output().is_err() || std::env::var_os("INCLUDE").is_none() {
+            eprintln!("no cl on PATH, skipping");
+            return;
+        }
+        let (built, args) = build(&["cl", "/O2", "main.c", "--", "7"]).unwrap().unwrap();
+        assert!(built.starts_with(util::absolute(out.path())) && built.with_extension("pdb").is_file());
+        assert_eq!(args, ["7"]);
+        let left: Vec<_> = fs::read_dir(project.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["main.c"]);
+    }
 
     #[cfg(windows)]
     #[test]

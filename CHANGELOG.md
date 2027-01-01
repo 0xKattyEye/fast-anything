@@ -15,6 +15,9 @@ A big update. Fast Anything now finds and explains slow code and checks your edi
 - One problem for each cause, with its line, share of the run, evidence, what to try and what must stay the same. Each says whether the cause was measured, read from the code or unknown.
 - Waiting is named as such: polling, lock waits, idle pauses, serial waits and repeated reads.
 - Searches through a list and lists matched one by one are named. Idea and case for the matching by Jaikishan Bagul (ProNoob-Dev) in #267.
+- Go, Rust, C#, PowerShell and Shell now get the line, the cause and the waits as well, like Python and JavaScript. In Rust the waits are measured on Windows only so far.
+- C and C++ built with `cl` get the same on Windows, from the compile command or from a program with its `.pdb`.
+- Waiting for another program, the network, a database or a disk is named, in place of "CPU time".
 - Three language levels: complete, functions only, whole command. `fast languages` lists them.
 - Options for resources, allocations, input sizes (`--sizes`), memory leaks (`--leaks`) and local services (`--scenario`).
 

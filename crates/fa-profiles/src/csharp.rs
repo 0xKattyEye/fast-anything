@@ -691,8 +691,10 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         // What everything is made of, texts and lists of the language itself, says nothing by its name.
         |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
     );
-    // What the processor did not run of it, the program waited.
-    called.add(IDLE, wall - ran.values().sum::<f64>());
+    // What the processor did not run while the runtime was up, the program waited. The rest is its start and end.
+    let up = trace.ticks.iter().map(|t| t.weight).sum::<f64>().min(wall);
+    called.add(IDLE, up - ran.values().sum::<f64>());
+    called.add("(start of the runtime)", wall - up);
     let called = Some(called);
     let waits = waited
         .into_iter()

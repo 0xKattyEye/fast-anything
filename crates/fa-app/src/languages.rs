@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::paths;
 
 /// How much `find` can say. A language is `Complete` only when it passes the same test as the others: a slow
-/// computation and a wait, each found on the right line.
+/// computation, a pause, a lock, a file read again and another program, each found on the right line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -68,16 +68,16 @@ pub const LANGUAGES: &[Language] = &[
     lang("php", "PHP", Level::Functions, "php phtml", "php", ""),
     lang("java", "Java", Level::Functions, "java", "java javac jfr", "Needs a JDK with Flight Recorder (jfr)."),
     lang("kotlin", "Kotlin", Level::Functions, "kt kts", "kotlinc gradle java jfr", "Needs a Gradle application and a JDK with Flight Recorder (jfr). Android is not covered."),
-    lang("go", "Go", Level::Functions, "go", "go", ""),
-    lang("rust", "Rust", Level::Functions, "rs", "rustc cargo", ""),
+    lang("go", "Go", Level::Complete, "go", "go", ""),
+    lang("rust", "Rust", Level::Complete, "rs", "rustc cargo", "Waits are measured on Windows. On Linux and macOS they are read from the source."),
     lang("zig", "Zig", Level::Command, "zig", "zig", ""),
-    lang("c", "C", Level::Functions, "c h", "clang gcc cl", ""),
-    lang("cpp", "C++", Level::Functions, "cpp cc cxx hpp hh hxx", "clang++ g++ cl", ""),
+    lang("c", "C", Level::Functions, "c h", "clang gcc cl", "With cl on Windows also lines, causes and waits."),
+    lang("cpp", "C++", Level::Functions, "cpp cc cxx hpp hh hxx", "clang++ g++ cl", "With cl on Windows also lines, causes and waits."),
     lang("cuda", "CUDA", Level::Functions, "cu cuh", "nvcc", "Times the host functions, with nvcc and a compatible GPU. Work on the GPU is part of the command."),
     lang("swift", "Swift", Level::Functions, "swift", "swiftc swift", "Use a SwiftPM program or a supported Xcode scheme."),
-    lang("csharp", "C#", Level::Functions, "cs csx", "dotnet", "Use dotnet run with an SDK project. The first run fetches Roslyn and TraceEvent from NuGet."),
+    lang("csharp", "C#", Level::Complete, "cs csx", "dotnet", "Use dotnet run with an SDK project. The first run fetches Roslyn and TraceEvent from NuGet."),
     lang("r", "R", Level::Functions, "r", "Rscript", ""),
-    lang("powershell", "PowerShell", Level::Functions, "ps1 psm1", "pwsh powershell", ""),
+    lang("powershell", "PowerShell", Level::Complete, "ps1 psm1", "pwsh powershell", "Blocks of ForEach-Object -Parallel are timed as a whole."),
     lang("lua", "Lua", Level::Functions, "lua", "lua lua5.3 lua5.4 lua5.5", "Run a Lua 5.3 or later script directly. Luau is another runtime."),
     lang("luau", "Luau", Level::Command, "luau", "luau", ""),
     lang("julia", "Julia", Level::Command, "jl", "julia", ""),
@@ -91,7 +91,7 @@ pub const LANGUAGES: &[Language] = &[
     lang("fsharp", "F#", Level::Command, "fs fsx", "dotnet", ""),
     lang("vb", "Visual Basic", Level::Command, "vb", "dotnet", ""),
     lang("perl", "Perl", Level::Command, "pl pm", "perl", ""),
-    lang("shell", "Shell", Level::Functions, "sh bash zsh fish", "sh bash", "Needs Bash 5 or later."),
+    lang("shell", "Shell", Level::Complete, "sh bash zsh fish", "sh bash", "Needs Bash 5 or later. Scripts for zsh and fish are not read."),
     lang("batch", "Batch", Level::Command, "bat cmd", "cmd", ""),
     lang("fortran", "Fortran", Level::Command, "f f90 f95 f03 f08", "gfortran", ""),
     lang("nim", "Nim", Level::Command, "nim", "nim", ""),

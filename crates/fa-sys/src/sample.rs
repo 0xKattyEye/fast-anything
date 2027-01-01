@@ -150,6 +150,7 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
     let mut asleep: HashMap<u64, bool> = HashMap::new();
     let mut blocked: HashMap<Vec<u64>, u64> = HashMap::new();
     let mut round = (Instant::now(), ROUND);
+    let mut cost = Duration::ZERO;
     let mut last = Instant::now();
     let mut paused = Duration::ZERO;
     let mut checked_cycles = 0u64;
@@ -218,8 +219,11 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
                 .filter_map(|(_, thread)| read(&process, thread))
                 .filter(|stack| sleeps(&process, stack, &mut asleep))
                 .collect();
-            // A round over many threads is rarer, so that it never takes the time of the looks at the work.
-            round = (start, ROUND.max(start.elapsed() * 10));
+            // A round over many threads is rarer, so that it never takes the time of the looks at the work. One
+            // slow round alone is the computer doing something else.
+            let took = start.elapsed();
+            round = (start, ROUND.max(took.min(cost) * 10));
+            cost = took;
             for stack in stacks {
                 *blocked.entry(stack).or_default() += u64::try_from(since.as_micros()).unwrap_or(0);
             }
@@ -290,7 +294,9 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
                     .clone()
             })
             .collect();
-        if look == Look::Blocked || look == Look::Worked && frames.last().is_some_and(|(name, _)| system(name)) {
+        // A call that stands still without being one to sleep in, such as a read from a pipe, is in no round.
+        let asks = |(name, _): &Frame| system(name) && (look == Look::Worked || !self::waits(name));
+        if look == Look::Blocked || frames.last().is_some_and(asks) {
             *stacks.asked.entry(frames.clone()).or_default() += count;
         }
         if look == Look::Blocked {

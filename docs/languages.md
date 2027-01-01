@@ -4,7 +4,21 @@ What `find` can say depends on the language. `fast languages` shows this on your
 
 ## Complete: function, line, cause and waits
 
-Python, JavaScript and TypeScript (Node.js). `check` can also repeat single function calls on both versions, see [check](check.md#repeated-calls).
+| Language | Needs | Limits |
+|---|---|---|
+| Python | the interpreter | |
+| JavaScript, TypeScript | Node.js | |
+| Go | `go` | |
+| Rust | `rustc`, `cargo` | Waits are measured on Windows. On Linux and macOS they are read from the source |
+| C# | `dotnet run` with an SDK project | The first run fetches two packages from NuGet |
+| PowerShell | `pwsh` or `powershell` | Blocks of `ForEach-Object -Parallel` are timed as a whole |
+| Shell | Bash 5 or later | Scripts for zsh and fish are not read |
+
+A language is complete when `find` names the right function, line and cause in programs that compute, pause, wait for a lock, read a file again and start another program.
+
+Python, JavaScript and TypeScript do two things more. `find` counts calls with the same data, and `check` can repeat single function calls on both versions, see [check](check.md#repeated-calls).
+
+In Go, Rust and C# a file that is read in a loop may be told as "I/O inside a loop", without saying that it is the same file each time.
 
 ## Functions: the time of each function
 
@@ -13,18 +27,13 @@ Python, JavaScript and TypeScript (Node.js). `check` can also repeat single func
 | Ruby, PHP | the interpreter |
 | Java | a JDK with Flight Recorder (`jfr`) |
 | Kotlin | a Gradle application and a JDK with `jfr`. Android is not covered |
-| Go | `go` |
-| Rust | `rustc`, `cargo` |
-| C, C++ | `clang`, `gcc` or `cl` |
+| C, C++ | `clang`, `gcc` or `cl`. On Windows with `cl` also the line, the cause and the waits |
 | CUDA | `nvcc` and a compatible GPU. Times the host functions only |
 | Swift | a SwiftPM program or a supported Xcode scheme |
-| C# | `dotnet run` with an SDK project. The first run fetches two packages from NuGet |
 | R | `Rscript` |
-| PowerShell | `pwsh` or `powershell` |
 | Lua | a Lua 5.3 or later script run directly |
 | Scala | a JDK with `jfr` |
 | Dart | a script on the Dart VM whose `main` returns |
-| Shell | Bash 5 or later |
 | Blood | a Blood package with Clang 16 or later |
 
 ## Command: the whole command only
