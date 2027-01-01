@@ -223,7 +223,7 @@ pub(super) fn rows(trace: &str, root: &Path) -> Value {
 
     let mut functions: BTreeMap<&str, Function> = BTreeMap::new();
     let mut waits: HashMap<(&str, String, &str, u32, Option<String>), Waited> = HashMap::new();
-    for steps in lanes.into_values() {
+    for (job, steps) in lanes {
         let ends: Vec<f64> = steps.iter().skip(1).map(|s| s.at).collect();
         // The last command has no known end: the mark of the exit gives the one before it its end.
         for (step, end) in steps.into_iter().zip(ends) {
@@ -233,7 +233,8 @@ pub(super) fn rows(trace: &str, root: &Path) -> Value {
             let file = if name == TOP { script.clone() } else { within(event.file, root) };
             let mut seen = HashSet::new();
             for (depth, (frame, line)) in event.frames.iter().enumerate() {
-                if !seen.insert(*frame) {
+                // A job's own commands are no time of the script outside its functions.
+                if !seen.insert(*frame) || (!job.is_empty() && *frame == TOP) {
                     continue;
                 }
                 let row = functions.entry(frame).or_default();
@@ -399,6 +400,8 @@ mod tests {
         assert_eq!(poll["count"], 2);
         assert!(near(&poll["seconds"], 1.0), "{out}");
         assert!(near(&wait(&out, "join")["seconds"], 0.1), "{out}");
+        let top = out["functions"].as_array().unwrap().iter().find(|r| r["name"] == "<module>").unwrap();
+        assert!(near(&top["total"], 1.1) && near(&top["self"], 0.1), "{out}");
         assert!(out["waits"].as_array().unwrap().iter().any(|w| w["line"] == 2 && near(&w["seconds"], 1.0)));
     }
 
