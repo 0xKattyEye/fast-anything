@@ -415,6 +415,13 @@ fn parse_traces(text: &str) -> Vec<(f64, Vec<Frame>)> {
     out
 }
 
+/// How long the profile ran, from its header: `Duration: 1.20s, Total samples = 1.10s (91.6%)`.
+fn profiled(text: &str) -> Option<f64> {
+    let (header, _) = text.split_once("-----------+")?;
+    let line = header.lines().find_map(|line| line.trim().strip_prefix("Duration: "))?;
+    parse_duration(line.split(',').next()?.trim()).filter(|seconds| *seconds > 0.0)
+}
+
 /// runtime/pprof.StartCPUProfile samples at 100 Hz. Confirm that period in
 /// the CPU traces themselves, before collapsing stacks or adding idle time.
 /// A different sampler, a few long stacks or a trace with no CPU work
@@ -591,6 +598,8 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let funcs: Vec<Func> = funcs.iter().filter(ran).cloned().collect();
     let known: HashSet<&str> = funcs.iter().map(|f| f.symbol.as_str()).collect();
     let traces = String::from_utf8_lossy(&traces.stdout);
+    // The profile begins with the program. Before that the system starts it, and an antivirus reads it.
+    let wall = profiled(&traces).map_or(wall, |seconds| seconds.min(wall));
     let stacks = parse_traces(&traces);
     let times = spent(&stacks, &known);
     let called = called_by_sampled(&funcs, &times);
@@ -831,6 +840,8 @@ mod tests {
         assert_eq!(period(&cpu.replace("10ms", "20ms")), None);
         assert_eq!(period("Type: cpu\n-----------+---\n10ms main.a\n"), None);
         assert_eq!(period("Type: cpu\nDuration: 10ms\n"), None);
+        assert_eq!(profiled(cpu), Some(2.0));
+        assert_eq!(profiled("Type: cpu\nDuration: 1.5s, Total samples = 1s (66%)\n-----------+---\n"), Some(1.5));
     }
 
     #[test]

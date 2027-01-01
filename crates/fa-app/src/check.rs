@@ -419,6 +419,24 @@ fn failed_step(reason: &str) -> Option<&str> {
     (plain && !step.is_empty() && step.len() < 60).then_some(step)
 }
 
+/// What a repeated call did differently, from `replay mismatch on a.py::f, case 3 (Result at $.name)`.
+fn difference(reason: &str) -> Option<String> {
+    let (id, rest) = reason.split_once("replay mismatch on ")?.1.split_once(", case ")?;
+    let (kind, path) = rest.split_once(" (")?.1.strip_suffix(')')?.split_once(" at ")?;
+    let name = id.rsplit("::").next()?;
+    let place = path.trim_start_matches('$').trim_start_matches('.');
+    let place = if place.is_empty() || place.starts_with(' ') { String::new() } else { format!(", at {place}") };
+    Some(match kind {
+        "Result" => format!("With the same input, {name} returns something else than before{place}."),
+        "Exception" => format!("With the same input, {name} fails where it did not, or with another error."),
+        "Mutation" => format!("With the same input, {name} changes what it was given in another way{place}."),
+        "Effects" => format!("With the same input, {name} reads, writes or asks for something else than before."),
+        "Timeout" => format!("With the same input, {name} does not finish in time."),
+        "Crash" => format!("With the same input, {name} ends the whole program."),
+        _ => return None,
+    })
+}
+
 /// The answer of the worker in words.
 pub fn verdict(result: &Value) -> Verdict {
     let reason = result["reason"].as_str().unwrap_or_default().to_string();
@@ -481,7 +499,7 @@ pub fn verdict(result: &Value) -> Verdict {
     let reason = if reason.contains("output, state or exit status differs") {
         "It prints, writes or returns something else than before.".into()
     } else {
-        reason
+        difference(&reason).unwrap_or(reason)
     };
     Verdict {
         speed,
@@ -653,5 +671,19 @@ mod tests {
         git::run(dir.path(), &["add", "."]).unwrap();
         assert!(decides_the_work(dir.path(), "bench.py"));
         assert!(!decides_the_work(dir.path(), "perf.py") && !decides_the_work(dir.path(), "store.py"));
+    }
+
+    #[test]
+    fn a_different_call_is_told_in_words() {
+        let told = |reason: &str| super::difference(reason);
+        assert_eq!(
+            told("replay mismatch on shop/a.py::find, case 3 (Result at $.name)").as_deref(),
+            Some("With the same input, find returns something else than before, at name.")
+        );
+        assert_eq!(
+            told("replay mismatch on a.ts::Cart.total, case 1 (Result at $)").as_deref(),
+            Some("With the same input, Cart.total returns something else than before.")
+        );
+        assert_eq!(told("replay mismatch on a.py::f, case 2. The original returns the same object again"), None);
     }
 }

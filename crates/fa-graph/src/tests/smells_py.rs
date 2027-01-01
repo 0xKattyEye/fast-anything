@@ -443,6 +443,19 @@ fn membership_in_a_set_or_dictionary_is_fine() {
 }
 
 #[test]
+fn names_bound_together_hold_their_own_values() {
+    let with = |bound: &str, searched: &str| {
+        let code = format!(
+            "def f(items):\n    {bound}\n    for x in items:\n        if x not in {searched}:\n            seen.append(x)\n            known.add(x)\n    return seen\n"
+        );
+        has_smell(&py(&code), "f", LinearSearchInLoop)
+    };
+    assert!(!with("seen, known = [], set()", "known"));
+    assert!(with("seen, known = [], set()", "seen"));
+    assert!(!with("(seen, known) = ([], set())", "known"));
+}
+
+#[test]
 fn lines_that_take_a_lock_are_marked() {
     let f = py(
         "import threading\nlock = threading.Lock()\nclass C:\n    def __init__(self):\n        self.guard = threading.RLock()\n    def a(self):\n        with lock:\n            pass\n        with self.guard:\n            pass\n        lock.acquire()\n        lock.release()\ndef b(path):\n    with open(path) as block:\n        return block.read()\n",

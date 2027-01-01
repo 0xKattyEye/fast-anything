@@ -1671,6 +1671,19 @@ impl<'w, 'a> FnScan<'w, 'a> {
                     self.concat_fact(n, &name);
                 }
             }
+        } else if let Some(r) = right
+            && matches!(l.kind(), "pattern_list" | "tuple_pattern")
+            && matches!(r.kind(), "expression_list" | "tuple")
+            && l.named_child_count() == r.named_child_count()
+        {
+            // `seen, known = [], set()` gives each name its own value.
+            let (mut names, mut values) = (l.walk(), r.walk());
+            for (name, value) in l.named_children(&mut names).zip(r.named_children(&mut values)) {
+                if name.kind() != "identifier" {
+                    break;
+                }
+                self.note_value(txt(name, src), value, None, line_of(n));
+            }
         }
         self.walk_target(l, false);
     }

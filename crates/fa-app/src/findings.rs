@@ -428,10 +428,19 @@ pub struct Explanation {
     pub others: Vec<Other>,
 }
 
-fn near(rows: &[crate::scan::Link]) -> Vec<Near> {
+/// A profiled run is slower than a clean one. Its seconds are told as the clean run has them, like the costs.
+fn clean(scan: &Scan, h: &Hot) -> f64 {
+    let usual = h.share * scan.seconds;
+    if h.total > usual && usual > 0.0 { usual / h.total } else { 1.0 }
+}
+
+fn near(rows: &[crate::scan::Link], scale: f64) -> Vec<Near> {
     let mut rows: Vec<_> = rows.iter().collect();
     rows.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
-    rows.iter().take(6).map(|row| Near { id: row.symbol.id(), line: row.symbol.line, seconds: row.seconds }).collect()
+    rows.iter()
+        .take(6)
+        .map(|row| Near { id: row.symbol.id(), line: row.symbol.line, seconds: row.seconds * scale })
+        .collect()
 }
 
 pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Result<Explanation> {
@@ -457,6 +466,7 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
         anyhow::bail!("No problem {focus} in this session. {known}");
     }
     let facts = hot.and_then(|h| scan.facts(h));
+    let scale = hot.map_or(1.0, |h| clean(scan, h));
     let mut watch: Vec<String> = finding.iter().map(|finding| finding.keep.clone()).collect();
     let mut checks = Vec::new();
     if let Some(facts) = facts {
@@ -483,14 +493,14 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
             id: h.symbol.id(),
             line: h.symbol.line,
             end_line: facts.map(|facts| facts.end_line).filter(|line| *line > 0),
-            own: h.own,
-            total: h.total,
+            own: h.own * scale,
+            total: h.total * scale,
             calls: h.calls,
             distinct: h.distinct,
             runtime: h.runtime.as_ref().map(Symbol::id),
         }),
-        callers: facts.map(|facts| near(&facts.callers)).unwrap_or_default(),
-        callees: facts.map(|facts| near(&facts.callees)).unwrap_or_default(),
+        callers: facts.map(|facts| near(&facts.callers, scale)).unwrap_or_default(),
+        callees: facts.map(|facts| near(&facts.callees, scale)).unwrap_or_default(),
         io: facts.map(|facts| facts.io.iter().take(8).cloned().collect()).unwrap_or_default(),
         watch,
         checks,
