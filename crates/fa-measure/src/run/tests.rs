@@ -430,7 +430,7 @@ fn a_copy_where_a_file_was_put_back_keeps_byte_code_like_any_other() {
     let sandbox = Sandbox::new(&[("mod.py", &module("1")), ("main.py", main)]);
     let mut project = sandbox.bare_project(Config::default());
     project.bytecode = Some(sandbox.work.join("pyc"));
-    // The seal the coordinator leaves: from here on a file that is written is one it does not know.
+    // The seal the app leaves: from here on a file that is written is one it does not know.
     let copy = sandbox.root.clone();
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(copy.join(".git").join(fa_sys::git::SEAL), "").unwrap();

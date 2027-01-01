@@ -35,7 +35,7 @@ fn slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// The project's build command, when the coordinator passed one.
+/// The project's build command, when the app passed one.
 fn given_build() -> Option<Vec<String>> {
     std::env::var(BUILD_ENV).ok().and_then(|text| serde_json::from_str(&text).ok())
 }

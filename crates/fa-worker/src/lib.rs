@@ -85,7 +85,7 @@ impl Progress for Events {
     }
 }
 
-/// Which functions differ between two private copies, so the coordinator can choose what to repeat.
+/// Which functions differ between two private copies, so the app can choose what to repeat.
 fn changes(r: &Request) -> Result<Value> {
     let diff = fa_graph::diff_trees(&r.base, &r.candidate, &r.paths)?;
     let functions: Vec<_> = diff
@@ -260,7 +260,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         exclude: p.exclude(),
         languages: p.config.project.languages.clone(),
     };
-    // The coordinator places each session in its own directory below the
+    // The app places each session in its own directory below the
     // project vault and holds its writer lock for this request.
     let home = r.state.parent().unwrap_or(&r.base);
     let map = |scope: fa_graph::Scope<'_>| {
@@ -281,7 +281,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         alloc: r.alloc,
         monitor_children: p.lang(fa_core::Language::Python).is_some(),
         hygiene: Hygiene::copy(),
-        // The coordinator made the commit, and nothing here reads it back.
+        // The app made the commit, and nothing here reads it back.
         commit: false,
         interval_s: r.dense.then_some(DENSE_INTERVAL_S),
         ..Default::default()

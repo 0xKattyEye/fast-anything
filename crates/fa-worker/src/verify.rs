@@ -243,7 +243,7 @@ fn writes(p: &Project, w: &Workload, r: &Request, root: &Path, expected: &Observ
     Ok(a.len())
 }
 
-/// A regression test compares complete programs. Let the coordinator interpret
+/// A regression test compares complete programs. Let the app interpret
 /// the same measured interval as a maximum slowdown instead of a minimum gain.
 pub(super) fn guard(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     ensure!(r.target.is_none() && r.additional.is_empty(), "guard does not replay individual functions");
@@ -812,9 +812,9 @@ mod tests {
     }
 
     #[test]
-    fn decimal_percentages_survive_the_coordinator_boundary() {
+    fn decimal_percentages_survive_the_app_boundary() {
         // JSON.stringify({ gain: 1.1 / 100, slowdown: 2.2 / 100 }).
-        // The coordinator binds both proofs to the exact requested limits.
+        // The app binds both proofs to the exact requested limits.
         let r: Request =
             serde_json::from_str(r#"{"gain":0.011000000000000001,"slowdown":0.022000000000000002}"#).unwrap();
         assert_eq!(r.gain, Some(1.1 / 100.0));

@@ -1,5 +1,5 @@
 //! The languages the code map reads. Python, JavaScript and TypeScript also have an adapter that
-//! runs single functions; the others are measured and replayed by the coordinator.
+//! runs single functions; the others are measured and replayed by the app.
 
 use serde::{Deserialize, Serialize};
 

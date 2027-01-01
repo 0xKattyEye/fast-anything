@@ -27,7 +27,7 @@ fa-worker = { path = "crates/fa-worker" }
 anyhow = "1.0.105"
 serde = { version = "1.0.230", features = ["derive"] }
 # Requests, replay numbers and archived limits must retain the exact f64
-# sent by the coordinator, including percentages such as 1.1 / 100.
+# sent by the app, including percentages such as 1.1 / 100.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 toml = "1.2.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

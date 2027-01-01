@@ -17,7 +17,7 @@ pub(super) fn check(
         && !r.goal.resource()
         && scope.len() == 1
         && r.diff.lines().filter(|l| l.starts_with("diff --git ")).count() == 1;
-    // The coordinator names every file of an edit to the whole command, so all of them can be read.
+    // The app names every file of an edit to the whole command, so all of them can be read.
     let listed = whole && r.op == "verify" && !r.goal.resource() && !r.paths.is_empty();
     if whole && !single_source && !listed {
         return Ok(false);

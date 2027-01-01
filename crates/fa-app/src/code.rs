@@ -50,6 +50,21 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
             if finding.number <= 1 {
                 found.port = None;
             }
+        } else if finding.kind == "hot-compute"
+            && let Some(what) = finding.lines.iter().take(1).find_map(|line| {
+                let code = without_texts(line_of(text, line.line)?);
+                let again = line.loop_depth.is_some_and(|depth| depth > 0) || code.contains("=>");
+                built(&code).filter(|_| again || calls.is_some_and(|calls| calls >= MANY))
+            })
+        {
+            finding.label = "Built again each time".into();
+            finding.certainty = Certainty::Likely;
+            finding.evidence.push(format!("{what} is made anew for every item"));
+            finding.attempt = format!("Make {what} once, outside the loop or the function, and use it for every item.");
+            finding.keep = "Keep one for each set of options, and check that it holds no state between uses.".into();
+            if finding.number <= 1 {
+                found.port = None;
+            }
         }
         for line in &mut finding.lines {
             let code = line_of(text, line.line).map(|code| without_texts(code.trim()));
@@ -75,6 +90,18 @@ fn matched(code: &str) -> Option<(String, String)> {
     let found = PAIR.as_ref()?.captures(code)?;
     let side = |at: usize| format!("{}.{}", &found[at], &found[at + 1]);
     (found[1] != found[3]).then(|| (side(1), side(3)))
+}
+
+/// An object on this line that is slow to make and can be used again, such as a formatter or a pattern.
+fn built(code: &str) -> Option<String> {
+    static COSTLY: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"\bnew\s+(Intl\.\w+|RegExp|SimpleDateFormat|DecimalFormat|ObjectMapper|Gson)\b|\b(re\.compile|Pattern\.compile|DateTimeFormatter\.ofPattern|Regex::new|regexp\.(?:Must)?Compile|template\.New)\(",
+        )
+        .ok()
+    });
+    let found = COSTLY.as_ref()?.captures(code)?;
+    found.get(1).or_else(|| found.get(2)).map(|name| name.as_str().to_string())
 }
 
 /// Whether this line looks for one item of a list by comparing each: a loop that stops at the first match, or
@@ -160,7 +187,7 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{matched, searches, without_texts};
+    use super::{built, matched, searches, without_texts};
 
     #[test]
     fn texts_are_left_out_and_code_stays() {
@@ -192,6 +219,18 @@ mod tests {
             "for i in range(n):\n    t = (t * 31 + i) % m\nreturn t",
         ] {
             assert!(!found(other, 1) && !found(other, 2), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_object_that_could_be_used_again_is_seen() {
+        for (code, what) in [
+            ("rows.map((r) => new Intl.NumberFormat('en', o).format(r.n))", Some("Intl.NumberFormat")),
+            ("m = re.compile(p).match(line)", Some("re.compile")),
+            ("const m = new Map();", None),
+            ("pattern.compile_all()", None),
+        ] {
+            assert_eq!(built(code).as_deref(), what, "{code}");
         }
     }
 

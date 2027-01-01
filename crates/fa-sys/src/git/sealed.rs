@@ -1,6 +1,6 @@
 //! What is still as Git checked it out, found without starting Git and without opening a file.
 //!
-//! The coordinator creates [`SEAL`] in the git folder of a private copy as soon as Git has written
+//! The app creates [`SEAL`] in the git folder of a private copy as soon as Git has written
 //! its files, before any program runs there. A file whose size and times are the ones Git noted in
 //! the index, and which the system last changed before the seal, holds the bytes of its index entry.
 //! The change time is what makes this stricter than Git's own test: a program that rewrites a file

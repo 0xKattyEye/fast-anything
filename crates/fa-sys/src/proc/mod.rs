@@ -48,7 +48,7 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 
-// A supervised CLI worker handles exactly one request. A closed coordinator
+// A supervised CLI worker handles exactly one request. A closed app
 // pipe should unwind active process trees even if the command has no timeout.
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 

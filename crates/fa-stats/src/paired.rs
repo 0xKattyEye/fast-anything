@@ -192,7 +192,7 @@ fn usable_load(load: Option<&[Vec<f64>; 3]>, rounds: usize) -> Option<&[Vec<f64>
 }
 
 /// True when a session that asks for a slowdown of at most `limit` has its answer, by the interval or,
-/// in a `drawn` order, by the rounds. The coordinator reads the same runs by the same rules and gives
+/// in a `drawn` order, by the rounds. The app reads the same runs by the same rules and gives
 /// the verdict; this only says whether more runs can change it.
 pub fn slowdown_settled(times: [&[f64]; 3], load: Option<&[Vec<f64>; 3]>, limit: f64, drawn: bool, seed: u64) -> bool {
     let d = decide(times[0], times[1], times[2], 0.0, seed);
