@@ -6,7 +6,7 @@
 mod waits;
 
 use crate::backend::{Profile, Wait, WaitKind};
-use crate::called::Called;
+use crate::called::{Called, IDLE};
 use crate::hotspot::Param;
 use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
@@ -592,7 +592,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     }
     let resolve = |f: &str| frames.get(f).copied().flatten();
     let seen = read_stacks(&trace, &methods, resolve);
-    let Tally { own, total: incl, lines, waits: waited, busy } = waits::tally(&trace.ticks, &seen, wall);
+    let Tally { own, total: incl, lines, waits: waited, ran } = waits::tally(&trace.ticks, &seen, wall);
     if incl.is_empty() {
         // say where the time went instead
         let mut seen = HashMap::<String, f64>::new();
@@ -623,8 +623,8 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     let mut libraries = HashMap::<String, f64>::new();
     // what the runtime does to start the app is not work of the app's
     let of_app = |s: &&usize| !seen[**s].app.is_empty();
-    let total: f64 = busy.iter().filter(|b| of_app(&b.0)).map(|b| b.1).sum();
-    for (&s, seconds) in busy.iter().filter(|b| of_app(&b.0)) {
+    let total: f64 = ran.iter().filter(|b| of_app(&b.0)).map(|b| b.1).sum();
+    for (&s, seconds) in ran.iter().filter(|b| of_app(&b.0)) {
         let frames = &trace.stacks[s].frames;
         let ported_from = |f: &String| resolve(f).is_some_and(|i| methods[i].blockers.is_empty());
         if resolve(&frames[0]).is_none() && !frames.iter().any(ported_from) {
@@ -683,13 +683,16 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             }
         })
         .collect();
-    let called = Some(Called::new(
-        busy.iter().map(|(&s, &seconds)| (seconds, trace.stacks[s].frames.iter().map(String::as_str).collect())),
+    let mut called = Called::new(
+        ran.iter().map(|(&s, &seconds)| (seconds, trace.stacks[s].frames.iter().map(String::as_str).collect())),
         &functions,
         |frame| keep.binary_search(&resolve(frame)?).ok(),
         // What everything is made of, texts and lists of the language itself, says nothing by its name.
         |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
-    ));
+    );
+    // What the processor did not run of it, the program waited.
+    called.add(IDLE, wall - ran.values().sum::<f64>());
+    let called = Some(called);
     let waits = waited
         .into_iter()
         .map(|((kind, i, line), seconds)| Wait {

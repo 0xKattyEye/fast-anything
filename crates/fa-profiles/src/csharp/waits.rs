@@ -150,8 +150,9 @@ pub(super) struct Tally {
     /// Seconds by method and line, callees included.
     pub lines: BTreeMap<(usize, u32), f64>,
     pub waits: BTreeMap<(WaitKind, usize, u32), f64>,
-    /// Seconds of computing by stack.
-    pub busy: BTreeMap<usize, f64>,
+    /// Seconds by stack on the processor: computing, and reading or writing files, which the system does
+    /// for the thread that asks.
+    pub ran: BTreeMap<usize, f64>,
 }
 
 /// Computing adds up over the threads, and is cut down to `wall` when they had more of it than that.
@@ -171,8 +172,13 @@ pub(super) fn tally(ticks: &[Tick], seen: &[Seen], wall: f64) -> Tally {
         for sample in &tick.samples {
             let stack = &seen[sample.1];
             let seconds = tick.weight * scale;
+            if app.contains(&sample.0)
+                && !stack.idle
+                && matches!(stack.wait, None | Some(WaitKind::Read | WaitKind::Write))
+            {
+                *out.ran.entry(sample.1).or_default() += seconds;
+            }
             if computes(&sample) {
-                *out.busy.entry(sample.1).or_default() += seconds;
                 if let Some((method, _)) = stack.app.first() {
                     *out.own.entry(*method).or_default() += seconds;
                     own.insert(*method);
