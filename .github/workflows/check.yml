@@ -1,0 +1,36 @@
+name: check
+on: push
+permissions:
+  contents: read
+jobs:
+  cases:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, java: "25" }
+          - { os: ubuntu-latest, java: "17" }
+          - { os: macos-26, java: "25" }
+          - { os: windows-latest, java: "25" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - run: cargo build --locked --profile quick -p fa-app
+      - shell: bash
+        run: |
+          command -v kotlinc || echo "no kotlinc"
+          python check/cases.py target/quick/fast java kotlin
+        env:
+          PYTHONUTF8: "1"
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p fa-profiles -- java kotlin

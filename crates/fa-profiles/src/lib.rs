@@ -22,6 +22,7 @@ mod rust;
 mod swift;
 #[cfg(test)]
 mod testing;
+mod ticks;
 mod util;
 
 pub use backend::{Wait, WaitKind};
