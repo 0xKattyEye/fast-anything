@@ -18,6 +18,9 @@ const BUILTINS: &str = ". : [ [[ (( { } ! alias bg bind break builtin caller cas
 /// Programs that mostly work on what another program of their pipeline gives them.
 const FILTERS: [&str; 12] = ["cat", "grep", "sed", "awk", "head", "tail", "wc", "sort", "uniq", "tr", "cut", "tee"];
 
+/// The most that writing a line of the trace is taken to cost, in seconds.
+const MOST_TRACED: f64 = 0.0002;
+
 /// One traced command.
 struct Event<'a> {
     at: f64,
@@ -180,13 +183,25 @@ fn covered(mut spans: Vec<(f64, f64)>) -> f64 {
     seconds
 }
 
+/// What writing one line of the trace takes: the time of the quickest commands, which do next to
+/// nothing. A loop of small steps would look many times slower than it is beside a program.
+fn traced(events: &[Event]) -> f64 {
+    let mut steps: Vec<f64> = events.windows(2).map(|pair| (pair[1].at - pair[0].at).max(0.0)).collect();
+    if steps.len() < 200 {
+        return 0.0;
+    }
+    steps.sort_by(f64::total_cmp);
+    steps[steps.len() / 10].min(MOST_TRACED)
+}
+
 /// The trace is one line a command: the time it started and where. The time to the next command of
 /// the script is the command's, its own for the innermost function and part of all the others. A
 /// background job runs beside the script, so its commands are timed against each other.
 pub(super) fn rows(trace: &str, root: &Path) -> Value {
     let events: Vec<Event> = trace.lines().filter_map(parse).collect();
+    let cost = traced(&events);
     let wall = match (events.first(), events.last()) {
-        (Some(a), Some(b)) => (b.at - a.at).max(1e-9),
+        (Some(a), Some(b)) => (b.at - a.at - cost * (events.len() - 1) as f64).max(1e-9),
         _ => 1.0,
     };
     let script = events.first().map(|e| within(e.file, root)).unwrap_or_default();
@@ -228,7 +243,7 @@ pub(super) fn rows(trace: &str, root: &Path) -> Value {
         // The last command has no known end: the mark of the exit gives the one before it its end.
         for (step, end) in steps.into_iter().zip(ends) {
             let Step { at, event, asked } = step;
-            let spent = (end - at).max(0.0);
+            let spent = (end - at - cost).max(0.0);
             let (name, line) = event.frames[0];
             let file = if name == TOP { script.clone() } else { within(event.file, root) };
             let mut seen = HashSet::new();
@@ -357,6 +372,26 @@ mod tests {
         let sleep = wait(&out, "sleep");
         assert_eq!((&sleep["name"], &sleep["line"], &sleep["count"]), (&json!("common"), &json!(3), &json!(1)));
         assert!(near(&sleep["seconds"], 0.8));
+    }
+
+    #[test]
+    fn the_cost_of_the_trace_is_not_the_cost_of_a_loop() {
+        let dir = project();
+        let mut trace = String::new();
+        // A thousand turns of two quick steps and a slower one, then a program of a tenth of a second.
+        for turn in 0..1000 {
+            let at = f64::from(turn) * 0.0005;
+            for (after, line, command) in [(0.0, 3, "(( i < n ))"), (0.0001, 3, "(( i++ ))"), (0.0002, 4, "t=1")] {
+                trace += &event(at + after, 1, "", line, "slow main", "9 0", command);
+            }
+        }
+        trace += &event(0.5, 1, "", 10, "", "0", "git status");
+        trace += &event(0.6, 1, "", 11, "", "0", ": fa_end");
+        let out = rows(&trace, dir.path());
+        let slow = out["functions"].as_array().unwrap().iter().find(|r| r["name"] == "slow").unwrap();
+        assert_eq!(slow["lines"][0][0], 4, "{out}");
+        assert!((slow["self"].as_f64().unwrap() - 0.2).abs() < 0.001, "{out}");
+        assert!((slow["share"].as_f64().unwrap() - 0.667).abs() < 0.01, "{out}");
     }
 
     #[test]
