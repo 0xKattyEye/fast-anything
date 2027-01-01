@@ -118,19 +118,21 @@ impl Look {
             return format!("\n  {}\n  {}   {caption}\n{below}", self.graphic(w), quiet(version));
         }
         if self.colors && wish != "plain" && w >= 44 && height() >= 20 {
-            // Half blocks keep the slant of the mark in three rows.
-            let marks = [
+            // The F of the brand in square pixels, two to a character: three bars, 9, 6 and 3 wide, that lean.
+            let pixels = [
                 ("  ▄████████▀", Ink::Tone(Tone::Plain)),
-                (" ▄█████▀    ", Ink::Tone(Tone::Plain)),
+                ("  ▄▄▄▄▄▄    ", Ink::Tone(Tone::Plain)),
+                (" ▀▀▀▀▀▀     ", Ink::Tone(Tone::Plain)),
                 ("▄██▀        ", Ink::Brand),
             ];
             let side = [
                 format!("{}  {}", self.name(), quiet(version)),
                 self.tone(Tone::Plain, &clip(label, w - 19)),
                 path.map(|path| quiet(&clip(path, w - 19))).unwrap_or_default(),
+                String::new(),
             ];
             let rows =
-                marks.iter().zip(side).map(|((mark, ink), side)| format!("  {}    {side}\n", self.paint(*ink, mark)));
+                pixels.iter().zip(side).map(|((mark, ink), side)| format!("  {}    {side}\n", self.paint(*ink, mark)));
             return format!("\n{}", rows.collect::<String>());
         }
         format!("\n  {}   {}\n  {}\n{below}", self.name(), quiet(version), quiet(&clip(label, w - 4)))

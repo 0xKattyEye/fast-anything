@@ -151,6 +151,7 @@ fn what_runs(root: &Path, options: &Options) -> Result<Vec<String>> {
     lines.extend(quiet(
         "It runs several times in a private copy. Your files stay as they are. Run only code you trust.",
     ));
+    lines.push(String::new());
     Ok(lines)
 }
 
@@ -459,9 +460,7 @@ impl Menu<'_> {
 
     /// What to do with an answer: go on, open the page, see everything. `false` leaves the program.
     fn after(&self, answer: &Answer, next: &mut Option<Action>) -> Result<bool> {
-        // A check is in the menu already; after an explanation it is the next step.
-        let actions: Vec<&Action> =
-            answer.next.iter().filter(|a| a.command != "check" || answer.command == "explain").collect();
+        let actions: Vec<&Action> = answer.next.iter().collect();
         let page = answer.files.iter().find(|(_, path)| path.ends_with(".html")).map(|(_, path)| path);
         let more = answer.found.is_some() || answer.check.is_some();
         let mut list: Vec<Item> = actions.iter().map(|action| Item::new(&action.title, "")).collect();
@@ -520,7 +519,7 @@ fn header(root: &Path, project: &str, saved: usize) {
     } else {
         context.push("Start with a command you run in this folder.".into());
     }
-    println!("  {}\n", look().tone(Tone::Good, &clip(&context.join("  ·  "), width() - 4)));
+    println!("\n  {}\n", look().tone(Tone::Good, &clip(&context.join("  ·  "), width() - 4)));
 }
 
 /// Stays until the person leaves. Ctrl+C in a menu ends the program; during a job it stops the job.
