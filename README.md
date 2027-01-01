@@ -28,7 +28,7 @@
 
 Give it a command you already run. Fast Anything runs it in a private copy of your project and names what costs the time. You or your agent edit the code. Then it tells you whether the command is faster and still gives the same result. It never edits your code.
 
-**4.5.1 is a big update:** rewritten in Rust, with four functions in place of the old tools, eight languages down to the line, the cause and the waits, and no more automatic edits. See [what changed](CHANGELOG.md#451).
+**4.5.1 is a big update:** four functions in place of the old tools, eight languages down to the line, the cause and the waits, and no more automatic edits. See [what changed](CHANGELOG.md#451).
 
 <p align="center">
   <picture>
