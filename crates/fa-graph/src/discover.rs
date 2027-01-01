@@ -5,7 +5,6 @@ use fa_core::fault::Fault;
 use fa_core::lang::Language;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
-use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -203,6 +202,7 @@ pub(crate) fn has_long_line(bytes: &[u8], language: Language) -> bool {
     })
 }
 
+#[cfg(test)]
 /// Walks the project and returns the source files that match the options (before looking inside them).
 pub(crate) fn walk(root: &Path, opts: &IndexOptions) -> Result<Vec<Candidate>> {
     walk_selected(root, opts, None)
@@ -306,6 +306,7 @@ pub(crate) fn walk_selected(
     Ok(out)
 }
 
+#[cfg(test)]
 /// The project's source files, relative to `root`, with forward slashes, sorted.
 ///
 /// Honours `.gitignore`; always skips `.git`, `.fast`, `node_modules`, virtual environments,
@@ -314,6 +315,7 @@ pub(crate) fn walk_selected(
 /// Lines over 5,000 characters are excluded except for bounded numeric arrays in JavaScript
 /// and TypeScript sources. `include` and `exclude` are globs.
 pub fn discover(root: &Path, opts: &IndexOptions) -> Result<Vec<String>> {
+    use rayon::prelude::*;
     let found = walk(root, opts)?;
     let mut kept: Vec<String> = found
         .par_iter()

@@ -16,7 +16,6 @@
 
 mod b64;
 pub mod compare;
-pub mod dbstate;
 pub mod fuzz;
 pub mod output;
 pub mod scope;

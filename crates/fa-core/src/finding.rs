@@ -30,18 +30,6 @@ pub enum PlayKind {
 }
 
 impl PlayKind {
-    pub const ALL: [PlayKind; 9] = [
-        PlayKind::NativePort,
-        PlayKind::Algorithm,
-        PlayKind::Cache,
-        PlayKind::BatchIo,
-        PlayKind::Concurrency,
-        PlayKind::Startup,
-        PlayKind::Memory,
-        PlayKind::SwapDependency,
-        PlayKind::TestSpeed,
-    ];
-
     /// The kebab-case name used in `fast.toml`, on the command line and in JSON.
     pub const fn id(self) -> &'static str {
         match self {
@@ -56,25 +44,6 @@ impl PlayKind {
             PlayKind::TestSpeed => "test-speed",
         }
     }
-
-    pub fn from_id(id: &str) -> Option<PlayKind> {
-        PlayKind::ALL.into_iter().find(|p| p.id() == id)
-    }
-
-    /// A few plain words for tables and headings.
-    pub const fn label(self) -> &'static str {
-        match self {
-            PlayKind::NativePort => "port to Rust",
-            PlayKind::Algorithm => "better algorithm",
-            PlayKind::Cache => "stop repeating work",
-            PlayKind::BatchIo => "batch the queries",
-            PlayKind::Concurrency => "wait in parallel",
-            PlayKind::Startup => "faster start-up",
-            PlayKind::Memory => "use less memory",
-            PlayKind::SwapDependency => "faster library",
-            PlayKind::TestSpeed => "faster tests",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -84,16 +53,6 @@ pub enum Level {
     #[default]
     Medium,
     High,
-}
-
-impl Level {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Level::Low => "low",
-            Level::Medium => "medium",
-            Level::High => "high",
-        }
-    }
 }
 
 /// What fixing a finding would save, as a share of the workload's wall time. Always a range, and
@@ -186,10 +145,6 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn play(&self) -> Option<PlayKind> {
-        self.plays.first().copied()
-    }
-
     /// The order findings are listed in: expected saving first, cheaper and safer breaking ties.
     pub fn score(&self) -> f64 {
         let confidence = match self.estimate.confidence {
@@ -206,33 +161,9 @@ impl Finding {
     }
 }
 
-/// The estimate for a set of findings taken together: what the run would cost if all were fixed.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Plan {
-    pub workload: String,
-    pub wall_s: f64,
-    /// Findings in the order to fix them.
-    pub findings: Vec<String>,
-    /// Combined saving as a share of wall time. Overlapping findings are not counted twice.
-    pub low: f64,
-    pub high: f64,
-    /// Share of the run no finding touches (time outside the project's reach).
-    pub untouchable: f64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plays_have_stable_names() {
-        for p in PlayKind::ALL {
-            assert_eq!(PlayKind::from_id(p.id()), Some(p));
-            assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{}\"", p.id()));
-        }
-        assert_eq!(PlayKind::from_id("nope"), None);
-    }
 
     #[test]
     fn bigger_surer_cheaper_first() {

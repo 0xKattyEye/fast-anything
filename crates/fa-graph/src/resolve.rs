@@ -13,7 +13,6 @@ use fa_core::graph::{FileIndex, Graph, Import, Symbol, SymbolKind};
 use fa_core::lang::Language;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 /// Bump whenever resolution can produce different edges for the same file
 /// indexes. The full disk cache can reuse those edges on unchanged scans.
@@ -847,6 +846,7 @@ impl<'g> Resolver<'g> {
     }
 }
 
+#[cfg(test)]
 /// Connects the map across files: fills [`Import::resolved`] with the project file an import
 /// means, and `CallSite::resolved` with the project symbol a call means.
 ///
@@ -868,7 +868,7 @@ impl<'g> Resolver<'g> {
 /// needs were recorded by [`crate::index_file`] (see `facts.rs`). A graph from an older version of
 /// fa-graph has none of them, so it resolves fewer calls, never wrong ones. `root` is part of the
 /// interface and is not read.
-pub fn resolve(graph: &mut Graph, _root: &Path) {
+pub fn resolve(graph: &mut Graph, _root: &std::path::Path) {
     link(graph, false);
 }
 

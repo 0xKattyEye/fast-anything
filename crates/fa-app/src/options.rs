@@ -50,8 +50,8 @@ pub const GOALS: &[&str] = &["speed", "memory", "cpu", "gpu", "vram"];
 
 #[rustfmt::skip]
 pub const FIELDS: &[Field] = &[
-    field("argv", "", Kind::Command, "", "Command to measure, without a shell, such as [\"node\",\"bench.mjs\"]."),
-    field("session", "session", Kind::Ids, "ID", "Use this saved run (default: the latest)."),
+    field("argv", "", Kind::Command, "", "Command, without a shell: [\"node\",\"bench.mjs\"]."),
+    field("session", "session", Kind::Ids, "ID", "Saved run (default: the latest)."),
     field("before", "", Kind::Ids, "BEFORE", "Earlier saved run. Commas add up several."),
     field("after", "", Kind::Ids, "AFTER", "Later saved run. Commas add up several."),
     field("force", "force", Kind::Flag, "", "Compare runs of two different commands anyway."),
@@ -59,8 +59,8 @@ pub const FIELDS: &[Field] = &[
     field("workspace", "workspace", Kind::Text, "PATH", "The package or folder that holds the script."),
     field("workload", "workload", Kind::Text, "NAME", "Run a command saved in fast.toml."),
     field("noInfer", "no-infer", Kind::Flag, "", "Do not look for a build, type check or test."),
-    field("test", "test", Kind::Command, "JSON", "Test command, such as [\"npm\",\"test\"]."),
-    field("build", "build", Kind::Command, "JSON", "Build command to run first, in the same form."),
+    field("test", "test", Kind::Command, "JSON", "Test command."),
+    field("build", "build", Kind::Command, "JSON", "Build command to run first."),
     field("scenario", "scenario", Kind::Text, "FILE", "Measure a local HTTP service, usually fast-service.json."),
     field("resources", "resources", Kind::Flag, "", "Also measure memory, CPU, disk and GPU over several runs."),
     field("memory", "memory", Kind::Flag, "", "Also find the functions that allocate the most memory."),
@@ -71,7 +71,7 @@ pub const FIELDS: &[Field] = &[
     field("focus", "focus", Kind::Text, "PATH::NAME", "A function, or the number of a problem. With leaks: the function to repeat."),
     field("inputs", "inputs", Kind::Text, "FILE", "With leaks: JSON file with lists of arguments."),
     field("resident", "resident", Kind::Flag, "", "With leaks and a scenario: the memory of the server process."),
-    field("timeout", "timeout", Kind::Whole(1, 3600), "SECONDS", "Most time for one run, in seconds."),
+    field("timeout", "timeout", Kind::Whole(1, 3600), "SECONDS", "Most seconds for one run."),
     field("profileCommand", "profile-command", Kind::Command, "JSON", "Use your own profiler."),
     field("base", "base", Kind::Text, "REVISION", "The earlier version, as a Git revision."),
     field("head", "head", Kind::Text, "REVISION", "The later version (default: the files as they are now)."),
@@ -204,19 +204,16 @@ impl Field {
         Ok(value)
     }
 
-    /// The same as a JSON schema.
+    /// The same as a JSON schema, kept short: what is out of range gets a clear refusal from `check`.
     pub fn schema(&self) -> Value {
         let mut schema = match self.kind {
             Kind::Flag => json!({"type": "boolean"}),
             Kind::Text | Kind::Ids | Kind::Time | Kind::Size => json!({"type": "string"}),
             Kind::Command => json!({"type": "array", "items": {"type": "string"}}),
-            Kind::Whole(from, to) => json!({"type": "integer", "minimum": from, "maximum": to}),
-            Kind::Percent { .. } => json!({"type": "number", "minimum": 0}),
+            Kind::Whole(..) | Kind::Budget => json!({"type": "integer"}),
+            Kind::Percent { .. } => json!({"type": "number"}),
             Kind::Choice(words) => json!({"type": "string", "enum": words}),
-            Kind::Sizes => {
-                json!({"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 3, "maxItems": 8})
-            }
-            Kind::Budget => json!({"type": "integer", "minimum": 1, "maximum": 86400}),
+            Kind::Sizes => json!({"type": "array", "items": {"type": "integer"}}),
         };
         schema["description"] = match self.kind {
             Kind::Percent { .. } => format!("{} 0.05 is 5%.", self.about).into(),

@@ -505,7 +505,7 @@ for i in range(20_100):
     let p = Project::new(&[("w.py", script)]);
     let run = run_writes(&p, "w.py", &[]);
     let report = run.main();
-    assert_eq!(report.writes.len(), fa_core::protocol::MAX_WRITES);
+    assert_eq!(report.writes.len(), 20_000);
     assert_eq!(report.writes_dropped, 101, "20,101 statements, the first 20,000 listed");
     assert_eq!(report.writes[0].key, "create table t (a)");
 }

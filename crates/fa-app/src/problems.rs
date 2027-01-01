@@ -155,8 +155,13 @@ pub fn read(error: &anyhow::Error, agent: bool) -> Problem {
     });
     let (code, hint) = known.map_or(("operation_failed", ""), |(_, code, hint)| (*code, *hint));
     // Windows does not look for `name.cmd` in the current folder when this variable is set.
-    let hidden =
-        cfg!(windows) && printed && known.is_none() && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some();
+    // Its shell then says `'name' is not recognized ...`, in the language of the computer.
+    let not_found = raw.split_once(": ").is_some_and(|(_, said)| said.trim_start().starts_with(['\'', '"']));
+    let hidden = cfg!(windows)
+        && printed
+        && known.is_none()
+        && not_found
+        && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some();
     let hint = if hidden {
         "This Windows does not look for programs in the current folder. If the command runs a script by name, write .\\name.cmd, not name.cmd."
     } else {

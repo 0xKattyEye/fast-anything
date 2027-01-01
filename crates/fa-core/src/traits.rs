@@ -2,7 +2,7 @@
 //! above it, so a new language or detector is added without touching anything else.
 
 use crate::config::{Cmd, Config, Workload};
-use crate::finding::{Finding, PlayKind};
+use crate::finding::Finding;
 use crate::graph::Graph;
 use crate::lang::Language;
 use crate::profile::Profile;
@@ -47,23 +47,6 @@ pub struct Detection {
     pub notes: Vec<String>,
 }
 
-/// How a Rust port is added to a project of this language, the ordinary way: a normal crate in the
-/// repository, built by the project's own tooling, loaded with a fallback to the original.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct NativeRecipe {
-    /// Where the one native crate of the project lives, relative to the root (`native`).
-    pub crate_dir: String,
-    /// The binding technology in a few words: "PyO3 (abi3) extension module".
-    pub binding: String,
-    /// Commands that build it in a tree and put the artifact where the loader looks.
-    pub build: Vec<Cmd>,
-    /// Starter files for a project that has no native crate yet, as `(path, content)`.
-    pub scaffold: Vec<(String, String)>,
-    /// The rules an agent must follow: how the function keeps its name and signature, how the
-    /// loader falls back, how `FAST_ANYTHING_DISABLE` is honoured, how to pass big data cheaply.
-    pub rules: Vec<String>,
-}
-
 /// One language runtime. Adapters know how to get code of theirs watched and called; they hold no
 /// state and never decide what is slow.
 pub trait LanguageAdapter: Send + Sync {
@@ -89,13 +72,6 @@ pub trait LanguageAdapter: Send + Sync {
 
     /// How to start the harness for the code in `tree`.
     fn harness(&self, rt_dir: &Path, tree: &Path, detection: &Detection) -> anyhow::Result<Launch>;
-
-    /// What an agent must know about this language's semantics when applying `play`: the pitfalls
-    /// that make a "same" rewrite differ (integer width, string units, dict ordering, ...).
-    fn brief_notes(&self, play: PlayKind) -> Vec<String>;
-
-    /// How Rust is added to a project of this language, if the adapter supports it.
-    fn native_recipe(&self, root: &Path, detection: &Detection) -> Option<NativeRecipe>;
 }
 
 // ------------------------------------------------------------------ detectors
@@ -118,13 +94,3 @@ pub trait Detector: Send + Sync {
 }
 
 // ------------------------------------------------------------------ source
-
-/// A piece of the project's source, quoted as evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Excerpt {
-    pub file: String,
-    pub line: u32,
-    pub end_line: u32,
-    pub language: Option<Language>,
-    pub text: String,
-}

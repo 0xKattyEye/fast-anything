@@ -1,7 +1,8 @@
 use super::Project;
+use super::{Recorded, callees};
 use crate::{Built, CacheStatus, IndexOptions, Scope, build_cached, build_cached_with};
 use fa_core::NoProgress;
-use fa_core::progress::{ProgressEvent, Recorded};
+use fa_core::progress::ProgressEvent;
 use std::fs;
 
 fn scan(p: &Project, home: &Project, scope: Scope<'_>) -> (Built, CacheStatus) {
@@ -26,18 +27,18 @@ fn changes_to_the_complete_selection_force_relinking() {
     };
     check(&all, true);
     let unchanged = check(&all, false);
-    assert_eq!(unchanged.graph.callees("app.py::run"), ["source.py::helper"]);
+    assert_eq!(callees(&unchanged.graph, "app.py::run"), ["source.py::helper"]);
     assert_eq!(unchanged.report.files_reused, 2);
 
     // Neither the caller nor its imports changed, only discovery.
     let removed = check(&filtered, true);
     assert!(removed.changed.is_empty());
     assert_eq!(removed.removed, ["source.py"]);
-    assert!(check(&filtered, false).graph.callees("app.py::run").is_empty());
+    assert!(callees(&check(&filtered, false).graph, "app.py::run").is_empty());
     assert_eq!(check(&all, true).changed, ["source.py"]);
     p.write("source.py", "def renamed(): return 1\n");
     assert_eq!(check(&all, true).changed, ["source.py"]);
-    assert!(check(&all, false).graph.callees("app.py::run").is_empty());
+    assert!(callees(&check(&all, false).graph, "app.py::run").is_empty());
 }
 
 #[test]
@@ -67,19 +68,19 @@ fn repeated_body_edits_only_reuse_edges_while_every_resolver_input_matches() {
         edit(n, "run");
         let next = check(&["api.ts"], false);
         assert_ne!(next.files[0].symbols[0].body_hash, first.files[0].symbols[0].body_hash);
-        assert_eq!(next.callees("api.ts::inner"), ["math.ts::inc"]);
+        assert_eq!(callees(&next, "api.ts::inner"), ["math.ts::inc"]);
     }
     // Same definition, different alias in private facts.
     edit(4, "act");
-    assert!(check(&["api.ts"], true).callees("main.ts::main").is_empty());
+    assert!(callees(&check(&["api.ts"], true), "main.ts::main").is_empty());
     edit(5, "run");
-    assert_eq!(check(&["api.ts"], true).callees("main.ts::main"), ["api.ts::inner"]);
+    assert_eq!(callees(&check(&["api.ts"], true), "main.ts::main"), ["api.ts::inner"]);
     // An individually reusable edit must lose its edge when another file changes.
     edit(6, "run");
     p.write("math.ts", "export function add(n: number) { return n + 1; }");
-    assert!(check(&["api.ts", "math.ts"], true).callees("api.ts::inner").is_empty());
+    assert!(callees(&check(&["api.ts", "math.ts"], true), "api.ts::inner").is_empty());
     edit(7, "run");
-    assert!(check(&["api.ts"], false).callees("api.ts::inner").is_empty());
+    assert!(callees(&check(&["api.ts"], false), "api.ts::inner").is_empty());
     edit(8, "run");
     p.write("math.ts", "export function add(n: number) { return n + 2; }");
     check(&["api.ts", "math.ts"], false);
@@ -93,7 +94,7 @@ fn a_deep_star_collision_cannot_make_a_shorter_alias_look_unique_after_edits() {
         let fresh = p.build();
         assert_eq!(cached.graph, fresh.graph);
         assert_eq!(scan(&p, &home, Scope::Full).0.graph, fresh.graph);
-        assert_eq!(fresh.graph.callees("use.ts::run"), expected);
+        assert_eq!(callees(&fresh.graph, "use.ts::run"), expected);
     };
     p.write("use.ts", "import { helper } from './top'; export function run() { helper(); }");
     p.write("a.ts", "function alpha(x: number) {} export { alpha as helper };");
@@ -122,7 +123,7 @@ fn a_caller_supplied_graph_cannot_vouch_for_its_edges() {
     previous.files[0].symbols[1].calls[0].resolved = Some("old.py::gone".into());
     let built = crate::build(p.root(), &IndexOptions::default(), &previous, &NoProgress).unwrap();
     assert_eq!(built.report.files_reused, 1);
-    assert_eq!(built.graph.callees("a.py::g"), ["a.py::f"]);
+    assert_eq!(callees(&built.graph, "a.py::g"), ["a.py::f"]);
 }
 
 #[test]
@@ -187,14 +188,14 @@ fn disjoint_probes_retain_metadata_without_leaking_old_edges_or_reporting_remova
     p.write("other.py", "def unrelated(): pass\n");
     let both = ["app.py", "source.py"].into();
     let first = scan(&p, &home, Scope::Observed(&both)).0;
-    assert_eq!(first.graph.callees("app.py::run"), ["source.py::helper"]);
+    assert_eq!(callees(&first.graph, "app.py::run"), ["source.py::helper"]);
     for paths in [["other.py"].into(), Default::default(), ["app.py"].into()] {
         let (next, status) = scan(&p, &home, Scope::Observed(&paths));
         assert_eq!(status, CacheStatus::Warm);
         assert_eq!(next.report.files_removed, 0);
         assert!(next.removed.is_empty());
         assert_eq!(next.report.files_total, paths.len());
-        assert!(next.graph.callees("app.py::run").is_empty());
+        assert!(callees(&next.graph, "app.py::run").is_empty());
     }
     let back = scan(&p, &home, Scope::Observed(&both)).0;
     assert_eq!(back.report.files_reused, 2);
@@ -202,7 +203,7 @@ fn disjoint_probes_retain_metadata_without_leaking_old_edges_or_reporting_remova
     p.write("source.py", "def renamed(): return 1\n");
     let changed = scan(&p, &home, Scope::Observed(&both)).0;
     assert_eq!(changed.changed, ["source.py"]);
-    assert!(changed.graph.callees("app.py::run").is_empty());
+    assert!(callees(&changed.graph, "app.py::run").is_empty());
     fs::remove_file(p.root().join("source.py")).unwrap();
     assert_eq!(scan(&p, &home, Scope::Observed(&both)).0.removed, ["source.py"]);
     assert!(scan(&p, &home, Scope::Observed(&both)).0.removed.is_empty());
@@ -225,8 +226,8 @@ fn quick_resolves_observed_paths_via_ancestor_packages_without_walking_imports()
     let paths = ["backend/run.py", "backend/pkg/util.py", "src/main.ts", "src/lib/slow.ts"].into();
     let first = scan(&p, &home, Scope::Observed(&paths)).0;
     assert_eq!(first.report.files_total, 6);
-    assert_eq!(first.graph.callees("backend/run.py::run"), ["backend/pkg/util.py::slow"]);
-    assert_eq!(first.graph.callees("src/main.ts::run"), ["src/lib/slow.ts::slow"]);
+    assert_eq!(callees(&first.graph, "backend/run.py::run"), ["backend/pkg/util.py::slow"]);
+    assert_eq!(callees(&first.graph, "src/main.ts::run"), ["src/lib/slow.ts::slow"]);
     assert_eq!(scan(&p, &home, Scope::Observed(&paths)).0.report.files_reused, 6);
 
     p.write("src/lib/.gitignore", "index.ts\n");
@@ -234,8 +235,8 @@ fn quick_resolves_observed_paths_via_ancestor_packages_without_walking_imports()
     let (narrow, _) = build_cached(p.root(), &opts, home.root(), &NoProgress, Scope::Observed(&paths)).unwrap();
     assert_eq!(narrow.report.files_total, 4);
     assert_eq!(narrow.report.files_removed, 0);
-    assert!(narrow.graph.callees("backend/run.py::run").is_empty());
-    assert!(narrow.graph.callees("src/main.ts::run").is_empty());
+    assert!(callees(&narrow.graph, "backend/run.py::run").is_empty());
+    assert!(callees(&narrow.graph, "src/main.ts::run").is_empty());
 }
 
 #[test]
@@ -251,16 +252,16 @@ fn quick_does_not_choose_a_wildcard_export_when_an_alternative_is_missing() {
     p.write("main.ts", "import {helper} from './index'; export function run(){ helper(); }");
     let paths = ["main.py", "a.py", "main.ts", "a.ts"].into();
     let partial = scan(&p, &home, Scope::Observed(&paths)).0;
-    assert!(partial.graph.callees("main.py::run").is_empty());
-    assert!(partial.graph.callees("main.ts::run").is_empty());
+    assert!(callees(&partial.graph, "main.py::run").is_empty());
+    assert!(callees(&partial.graph, "main.ts::run").is_empty());
     let full = scan(&p, &home, Scope::Full).0;
-    assert_eq!(full.graph.callees("main.py::run"), ["a.py::helper"]);
-    assert_eq!(full.graph.callees("main.ts::run"), ["a.ts::helper"]);
+    assert_eq!(callees(&full.graph, "main.py::run"), ["a.py::helper"]);
+    assert_eq!(callees(&full.graph, "main.ts::run"), ["a.ts::helper"]);
     p.write("b.py", "def helper(): pass\n");
     p.write("b.ts", "export function helper() {}");
     let ambiguous = scan(&p, &home, Scope::Full).0;
-    assert!(ambiguous.graph.callees("main.py::run").is_empty());
-    assert!(ambiguous.graph.callees("main.ts::run").is_empty());
+    assert!(callees(&ambiguous.graph, "main.py::run").is_empty());
+    assert!(callees(&ambiguous.graph, "main.ts::run").is_empty());
 }
 
 #[test]

@@ -716,7 +716,7 @@ fn an_empty_command_is_a_usage_fault() {
     for cmd in [Cmd::Shell("   ".into()), Cmd::Argv(vec![])] {
         let err = Command::from_cmd(&cmd, dir.path()).run().unwrap_err();
         let fault = Fault::of(&err).expect("a fault");
-        assert_eq!((fault.code.as_str(), fault.exit.code()), ("empty-command", 2));
+        assert_eq!((fault.code.as_str(), fault.exit), ("empty-command", fa_core::Exit::Usage));
     }
 }
 

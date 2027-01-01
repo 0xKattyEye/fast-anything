@@ -369,7 +369,7 @@ fn only_twenty_thousand_writes_are_listed_and_the_rest_are_counted() {
     let out = p.run(&spec, &["many.cjs"]);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     let report = p.report(&spec);
-    assert_eq!(report.writes.len(), fa_core::protocol::MAX_WRITES);
+    assert_eq!(report.writes.len(), 20_000);
     assert_eq!(report.writes_dropped, 5, "20005 writes: the first 20000 are listed, the other 5 counted");
     assert_eq!(report.writes[0].key, "CREATE TABLE t (a)");
     assert_eq!(report.writes[1].digest, sha16(&p, "[0]"));

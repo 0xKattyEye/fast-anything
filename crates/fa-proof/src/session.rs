@@ -12,7 +12,6 @@
 //! channel with a time limit.
 
 use crate::compare::Answer;
-use anyhow::Context as _;
 use fa_core::Fault;
 use fa_core::graph::SymbolRef;
 use fa_core::lang::Language;
@@ -308,16 +307,19 @@ impl Session {
         )
     }
 
+    #[cfg(test)]
     /// The language the harness runs.
     pub fn language(&self) -> Language {
         self.language
     }
 
+    #[cfg(test)]
     /// The runtime's version, as the harness reported it (`3.13.1`).
     pub fn runtime(&self) -> &str {
         &self.runtime
     }
 
+    #[cfg(test)]
     /// Whether the process is still there: it asks the system, so a harness that ended on its own
     /// between two calls is not alive any more. A session is dead after a timeout, a crash, a
     /// protocol error or a reply that was too large, until [`Session::restart`].
@@ -484,6 +486,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     /// Times a loaded function: calls it repeatedly for at least `min_time_s` seconds (at most
     /// `max_iters` times) and returns how many times it ran and the total time, with the copying of
     /// inputs left out. `None` when the harness could not (it refused, timed out, or went away; the
@@ -511,9 +514,10 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     /// Starts the harness again with the same launch and pin. The handles are gone: load again.
     pub fn restart(&mut self) -> anyhow::Result<()> {
-        self.boot().context("could not restart the harness")
+        self.boot().map_err(|error| error.context("could not restart the harness"))
     }
 }
 

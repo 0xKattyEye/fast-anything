@@ -15,7 +15,6 @@
 
 pub mod bytecode;
 pub mod capture;
-pub mod copies;
 mod exec;
 mod outputs;
 pub mod profile;

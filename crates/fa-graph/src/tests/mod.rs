@@ -4,7 +4,6 @@ mod build_tests;
 mod cache_tests;
 mod discover_tests;
 mod effects;
-mod excerpt_tests;
 mod javascript;
 mod js_iterators;
 mod js_symbols;
@@ -21,8 +20,9 @@ mod treediff;
 mod typescript;
 
 use crate::index_file;
-use fa_core::graph::{FileIndex, Import, Smell, SmellKind, Symbol};
+use fa_core::graph::{FileIndex, Graph, Import, Smell, SmellKind, Symbol};
 use fa_core::lang::Language;
+use fa_core::progress::{Progress, ProgressEvent};
 use std::path::{Path, PathBuf};
 
 pub(crate) const PY_ORDERS: &str = include_str!("../../fixtures/py/shop/orders.py");
@@ -140,4 +140,31 @@ impl Project {
         self.write("src/view.tsx", TSX_VIEW);
         self
     }
+}
+
+/// The steps a run told, for tests.
+#[derive(Debug, Default)]
+pub(crate) struct Recorded(std::sync::Mutex<Vec<ProgressEvent>>);
+
+impl Progress for Recorded {
+    fn emit(&self, event: ProgressEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl Recorded {
+    pub(crate) fn events(&self) -> Vec<ProgressEvent> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The symbols `id` calls directly, without duplicates.
+pub(crate) fn callees(graph: &Graph, id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for to in graph.find(id).iter().flat_map(|(_, s)| &s.calls).filter_map(|call| call.resolved.as_ref()) {
+        if !out.contains(to) {
+            out.push(to.clone());
+        }
+    }
+    out
 }

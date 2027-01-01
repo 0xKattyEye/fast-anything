@@ -263,11 +263,6 @@ impl Profile {
         list.sort_by(|a, b| b.total_s.total_cmp(&a.total_s));
         list
     }
-
-    /// Seconds spent waiting on the outside world, by kind.
-    pub fn io_seconds(&self, kind: IoKind) -> f64 {
-        self.io.iter().filter(|g| g.kind == kind).map(|g| g.total_s).sum()
-    }
 }
 
 #[cfg(test)]
@@ -296,7 +291,6 @@ mod tests {
         assert_eq!(p.share(9.0), 1.0);
         assert_eq!(p.project_functions().iter().map(|f| f.symbol.name.as_str()).collect::<Vec<_>>(), ["main", "slow"]);
         assert!(p.function("a.py::slow").is_some() && p.function("a.py::nope").is_none());
-        assert_eq!(p.io_seconds(IoKind::Sql), 0.5);
         let json = serde_json::to_string(&p.functions[1].origin).unwrap();
         assert_eq!(json, r#"{"kind":"runtime"}"#);
         assert_eq!(

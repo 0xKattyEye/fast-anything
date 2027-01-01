@@ -13,19 +13,16 @@
 //!   or a crash, so a call stuck in C code cannot hang the referee. **Whoever starts the harness must
 //!   read its stderr or send it to a file**: everything the program prints goes there, and a pipe
 //!   nobody drains blocks the program once it is full;
-//! - **native recipe**: the scaffold and the rules for adding a PyO3 extension module.
 //!
 //! The scripts use the Python standard library only and run on Python 3.9 to 3.15.
 
 use anyhow::Result;
-use fa_core::traits::{Detection, LanguageAdapter, Launch, NativeRecipe};
-use fa_core::{Fault, Language, PlayKind};
+use fa_core::traits::{Detection, LanguageAdapter, Launch};
+use fa_core::{Fault, Language};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 mod detect;
-mod native;
-mod notes;
 mod runtime;
 
 #[cfg(test)]
@@ -45,7 +42,6 @@ mod tests_wire;
 #[cfg(test)]
 mod tests_writes;
 
-pub use native::scaffold_files;
 pub use runtime::{FILES as RUNTIME_FILES, install as install_runtime_files};
 
 /// The Python adapter. It holds no state.
@@ -158,14 +154,6 @@ impl LanguageAdapter for PythonAdapter {
             cwd: tree.to_path_buf(),
         })
     }
-
-    fn brief_notes(&self, play: PlayKind) -> Vec<String> {
-        notes::notes(play)
-    }
-
-    fn native_recipe(&self, root: &Path, detection: &Detection) -> Option<NativeRecipe> {
-        Some(native::recipe(root, detection))
-    }
 }
 
 #[cfg(test)]
@@ -237,13 +225,5 @@ mod tests {
         let fault = Fault::of(&err).expect("a fault");
         assert_eq!(fault.code, "python-not-found");
         assert!(fault.hint.as_deref().is_some_and(|h| h.contains("Install Python")));
-    }
-
-    #[test]
-    fn brief_notes_and_recipe_are_there() {
-        let a = adapter();
-        assert!(!a.brief_notes(PlayKind::Cache).is_empty());
-        let dir = tempfile::tempdir().unwrap();
-        assert!(a.native_recipe(dir.path(), &Detection::default()).is_some());
     }
 }

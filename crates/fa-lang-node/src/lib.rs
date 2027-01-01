@@ -9,8 +9,6 @@
 //! newer). The runtime files need no npm packages.
 
 mod detect;
-mod notes;
-mod recipe;
 mod runtime;
 
 #[cfg(test)]
@@ -25,8 +23,8 @@ mod pin_tests;
 mod probe_tests;
 
 use anyhow::{Context, Result};
-use fa_core::traits::{Detection, LanguageAdapter, Launch, NativeRecipe};
-use fa_core::{Fault, Language, PlayKind};
+use fa_core::traits::{Detection, LanguageAdapter, Launch};
+use fa_core::{Fault, Language};
 use std::path::Path;
 
 pub use runtime::merge_node_options;
@@ -102,14 +100,6 @@ impl LanguageAdapter for NodeAdapter {
             env: Vec::new(),
             cwd: tree.to_path_buf(),
         })
-    }
-
-    fn brief_notes(&self, play: PlayKind) -> Vec<String> {
-        notes::brief_notes(play)
-    }
-
-    fn native_recipe(&self, root: &Path, _detection: &Detection) -> Option<NativeRecipe> {
-        Some(recipe::native_recipe(root))
     }
 }
 

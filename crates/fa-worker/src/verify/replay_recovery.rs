@@ -49,7 +49,7 @@ fn run_fixture(
     let project = Project::new(root, cfg, vec![LangSetup { adapter: Arc::new(adapter), detection }]);
     for (file, value) in [("visible.jsonl", 7), ("held-out.jsonl", 9)] {
         let case = Case { target: target.id(), args: vec![json!(value)], ..Case::default() };
-        fa_core::capture::write_cases(&root.join(file), &[case])?;
+        fa_core::capture::write_case_stream(&root.join(file), [Ok(case)])?;
     }
     let result = replay::replay(&project, &r, &target, &target.id(), root, 51);
     assert_eq!(fs::read_to_string(r.base.join(&target.file))?, original);

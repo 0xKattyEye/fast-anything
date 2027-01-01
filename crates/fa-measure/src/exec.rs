@@ -116,17 +116,6 @@ pub(crate) fn output_end(stdout: &Path, stderr: &Path, lines: usize) -> String {
     telling_end(stdout, lines)
 }
 
-/// Whether `path` is inside `parent` (or is it), ignoring case on Windows.
-pub(crate) fn is_inside(path: &Path, parent: &Path) -> bool {
-    let key = |p: &Path| {
-        let text = p.to_string_lossy().replace('\\', "/");
-        let text = text.trim_end_matches('/').to_string();
-        if cfg!(windows) { text.to_lowercase() } else { text }
-    };
-    let (path, parent) = (key(path), key(parent));
-    path == parent || path.strip_prefix(&parent).is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// A relative path from `fast.toml` that stays inside the tree: no folder up, no drive, not empty.
 /// Returned with forward slashes and no trailing slash.
 pub(crate) fn safe_relative(path: &str) -> Option<String> {
@@ -163,13 +152,6 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(safe_relative("C:/x"), None);
         }
-    }
-
-    #[test]
-    fn inside_means_the_same_folder_or_below_it() {
-        assert!(is_inside(Path::new("/w/a/b"), Path::new("/w/a")));
-        assert!(is_inside(Path::new("/w/a"), Path::new("/w/a/")));
-        assert!(!is_inside(Path::new("/w/ab"), Path::new("/w/a")));
     }
 
     #[test]

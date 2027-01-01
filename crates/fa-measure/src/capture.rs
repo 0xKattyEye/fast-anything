@@ -5,9 +5,9 @@
 use crate::run::{self, Hygiene, RunSpec};
 use anyhow::Context as _;
 mod spool;
-use fa_core::capture::{CaptureInfo, CaseOrigin, TargetCapture};
 #[cfg(test)]
-use fa_core::capture::{Case, read_cases};
+use fa_core::capture::Case;
+use fa_core::capture::{CaptureInfo, CaseOrigin, TargetCapture};
 use fa_core::graph::SymbolRef;
 use fa_core::protocol::{ProbeMode, ProbeSpec};
 use fa_core::{Progress, Project, Workload};

@@ -116,24 +116,6 @@ impl WriteReference {
         WriteReference { keys, dropped: Vec::new() }
     }
 
-    /// Records how many writes each run of the original made beyond the ones its probe listed
-    /// (`ProbeReport::writes_dropped`, in the order of the runs given to [`WriteReference::new`]).
-    /// The writes that were not listed cannot be compared one by one, so [`Self::compare_counted`]
-    /// asks that the candidate left out exactly as many.
-    pub fn with_dropped(mut self, per_run: &[u64]) -> WriteReference {
-        self.dropped = per_run.to_vec();
-        self
-    }
-
-    /// Whether the original writes anything at all.
-    pub fn any(&self) -> bool {
-        self.keys.values().any(|e| match e {
-            Expect::Exact(c) => !c.is_empty(),
-            Expect::Count(n) => *n > 0,
-            Expect::Presence { .. } => true,
-        })
-    }
-
     /// Compares what the candidate wrote. The order of the writes never matters.
     pub fn compare(&self, candidate: &[OutsideWrite]) -> WritesVerdict {
         self.compare_counted(candidate, 0)

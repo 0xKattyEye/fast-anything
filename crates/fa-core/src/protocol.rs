@@ -217,9 +217,6 @@ pub struct OutsideWrite {
     pub digest: String,
 }
 
-/// The most writes one process lists; the rest are only counted.
-pub const MAX_WRITES: usize = 20_000;
-
 /// Application build constants keyed by the target id. These are boolean
 /// values observed during module loading, never environment strings or code.
 pub type BuildFlags = std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>;
@@ -259,7 +256,7 @@ pub struct ProbeReport {
     pub build_flags: BuildFlags,
     /// With `writes` on: the calls that changed something outside, in the order they were made.
     pub writes: Vec<OutsideWrite>,
-    /// Writes beyond the first [`MAX_WRITES`], counted and not listed.
+    /// Writes beyond the first 20,000, counted and not listed.
     pub writes_dropped: u64,
     pub notes: Vec<String>,
 }

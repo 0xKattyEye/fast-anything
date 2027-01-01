@@ -31,18 +31,15 @@ fn the_same_writes_in_another_order_are_the_same() {
     let reference = WriteReference::new(&[&base]);
     let v = reference.compare(&cand);
     assert!(v.same && v.lines.is_empty() && v.loose_keys == 0, "{v:?}");
-    assert!(reference.any());
 }
 
 #[test]
 fn a_program_that_writes_nothing_is_compared_with_one_that_writes_nothing() {
     let reference = WriteReference::new(&[&[], &[]]);
-    assert!(!reference.any());
     assert!(reference.compare(&[]).same);
     let v = reference.compare(&[w(IoKind::Subprocess, "rm", "x")]);
     assert!(!v.same);
     assert_eq!(v.lines, ["the candidate started rm once, the original never"]);
-    assert!(!WriteReference::new(&[]).any());
 }
 
 #[test]
@@ -150,7 +147,6 @@ fn a_write_only_some_runs_make_may_be_absent_or_present() {
             .same
     );
     assert!(!reference.compare(&[]).same, "the stable one is still required");
-    assert!(reference.any());
 }
 
 #[test]
@@ -190,34 +186,4 @@ fn a_verdict_can_be_stored_and_read_back() {
     let v = reference.compare(&[sql("A", "2")]);
     let back: WritesVerdict = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
     assert_eq!(back, v);
-}
-
-#[test]
-fn writes_that_were_only_counted_must_be_as_many_as_the_originals() {
-    let base = [sql("A", "1")];
-    let reference = WriteReference::new(&[&base, &base]).with_dropped(&[500, 500]);
-    let same = reference.compare_counted(&base, 500);
-    assert!(same.same, "{:?}", same.lines);
-    assert_eq!(same.unlisted, 500);
-    let fewer = reference.compare_counted(&base, 120);
-    assert!(!fewer.same);
-    assert!(fewer.lines.last().unwrap().contains("500"), "{:?}", fewer.lines);
-    let forgotten = reference.compare(&base);
-    assert!(!forgotten.same, "a candidate whose probe dropped nothing did not make those writes");
-}
-
-#[test]
-fn runs_of_the_original_that_disagree_on_the_unlisted_writes_cannot_be_trusted() {
-    let base = [sql("A", "1")];
-    let reference = WriteReference::new(&[&base, &base]).with_dropped(&[500, 510]);
-    let v = reference.compare_counted(&base, 500);
-    assert!(!v.same);
-    assert!(v.lines.last().unwrap().contains("different numbers"), "{:?}", v.lines);
-}
-
-#[test]
-fn nothing_dropped_anywhere_changes_nothing() {
-    let base = [sql("A", "1")];
-    let v = WriteReference::new(&[&base]).with_dropped(&[0]).compare_counted(&base, 0);
-    assert!(v.same && v.unlisted == 0 && v.lines.is_empty());
 }

@@ -267,19 +267,6 @@ impl Graph {
             .min_by_key(|s| s.lines())
     }
 
-    /// Ids of the project symbols `id` calls directly (resolved calls only), without duplicates.
-    pub fn callees(&self, id: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        if let Some((_, s)) = self.find(id) {
-            for c in s.calls.iter().filter_map(|c| c.resolved.as_ref()) {
-                if !out.contains(c) {
-                    out.push(c.clone());
-                }
-            }
-        }
-        out
-    }
-
     /// Ids of the symbols that call `id` directly, each with the call site.
     pub fn callers(&self, id: &str) -> Vec<(String, &CallSite)> {
         let mut out = Vec::new();
@@ -289,45 +276,6 @@ impl Graph {
             }
         }
         out
-    }
-
-    /// `id` and every project symbol reachable from it through resolved calls, `id` first.
-    pub fn reachable(&self, id: &str) -> Vec<String> {
-        let mut seen = vec![id.to_string()];
-        let mut at = 0;
-        while at < seen.len() {
-            for next in self.callees(&seen[at]) {
-                if !seen.contains(&next) {
-                    seen.push(next);
-                }
-            }
-            at += 1;
-        }
-        seen
-    }
-
-    /// The effects of `id` together with those of everything it reaches.
-    pub fn deep_effects(&self, id: &str) -> Effects {
-        let mut all = Effects::default();
-        for sid in self.reachable(id) {
-            if let Some((_, s)) = self.find(&sid) {
-                let e = &s.effects;
-                all.io.extend(e.io.iter().cloned());
-                all.nondeterministic.extend(e.nondeterministic.iter().cloned());
-                all.writes_global.extend(e.writes_global.iter().cloned());
-                all.reads_global.extend(e.reads_global.iter().cloned());
-                if sid == id {
-                    all.mutates_params.extend(e.mutates_params.iter().cloned());
-                    all.reads_self.extend(e.reads_self.iter().cloned());
-                    all.writes_self.extend(e.writes_self.iter().cloned());
-                }
-            }
-        }
-        for list in [&mut all.io, &mut all.nondeterministic, &mut all.writes_global, &mut all.reads_global] {
-            list.sort();
-            list.dedup();
-        }
-        all
     }
 }
 
@@ -371,12 +319,8 @@ mod tests {
                 imports: vec![],
             }],
         };
-        assert_eq!(g.callees("a.py::main"), ["a.py::mid"]);
         assert_eq!(g.callers("a.py::leaf").len(), 1);
-        assert_eq!(g.reachable("a.py::main"), ["a.py::main", "a.py::mid", "a.py::leaf"]);
         assert_eq!(g.enclosing("a.py", 12).unwrap().name, "mid");
         assert!(g.find("a.py::mid").unwrap().1.effects.is_pure());
-        assert_eq!(g.deep_effects("a.py::main").io, ["open"]);
-        assert!(!g.deep_effects("a.py::main").is_pure());
     }
 }

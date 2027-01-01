@@ -38,18 +38,9 @@ impl Project {
         Project { layout: Layout::new(root), config, langs, bytecode: None }
     }
 
-    pub fn root(&self) -> &Path {
-        self.layout.root()
-    }
-
     /// The setup that runs `language`.
     pub fn lang(&self, language: Language) -> Option<&LangSetup> {
         self.langs.iter().find(|l| l.adapter.languages().contains(&language))
-    }
-
-    /// The setup that runs the source file at `path`, by its extension.
-    pub fn lang_of(&self, path: &str) -> Option<&LangSetup> {
-        self.lang(Language::from_path(path)?)
     }
 
     /// Untracked folders every isolated copy needs linked in: `workspace.link`, then what the
@@ -120,8 +111,6 @@ fn merged<'a>(first: &'a [String], rest: impl Iterator<Item = &'a Vec<String>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::finding::PlayKind;
-    use crate::traits::NativeRecipe;
     use std::path::PathBuf;
 
     struct Fake(&'static str, &'static [Language]);
@@ -156,12 +145,6 @@ mod tests {
                 cwd: tree.into(),
             })
         }
-        fn brief_notes(&self, _play: PlayKind) -> Vec<String> {
-            Vec::new()
-        }
-        fn native_recipe(&self, _root: &Path, _detection: &Detection) -> Option<NativeRecipe> {
-            None
-        }
     }
 
     fn project() -> Project {
@@ -180,15 +163,6 @@ mod tests {
                 lang("node", &[Language::JavaScript, Language::TypeScript], "node_modules", "dist/**"),
             ],
         )
-    }
-
-    #[test]
-    fn a_file_finds_the_adapter_that_runs_it() {
-        let p = project();
-        assert_eq!(p.lang_of("src/app.tsx").map(|l| l.adapter.name()), Some("node"));
-        assert_eq!(p.lang_of("shop/tax.py").map(|l| l.adapter.name()), Some("python"));
-        assert!(p.lang_of("native/src/lib.rs").is_none() && p.lang_of("Makefile").is_none());
-        assert_eq!(p.lang(Language::JavaScript).map(|l| l.adapter.name()), Some("node"));
     }
 
     #[test]

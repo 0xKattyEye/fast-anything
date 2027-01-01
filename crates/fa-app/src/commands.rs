@@ -39,7 +39,7 @@ pub const COMMANDS: &[Command] = &[
             "find --sizes 1000,2000,4000 -- node bench.mjs {n}", "find --leaks --focus app.py::handle --inputs cases.json",
         ],
         own: &[],
-        agent: "Run a trusted command in a private copy and list what makes it slow, most expensive first: slow computing, waits, locks, repeated reads and queries, slow start-up, memory, disk. Each problem has its file, line, share of the run, evidence, certainty and what to try. Without a command it lists what the project can run. Give one of argv, workload, script or scenario.",
+        agent: "Run a trusted command in a private copy and list what makes it slow, most expensive first: computing, waits, locks, repeated reads and queries, start-up, memory, disk. Each problem has its line, share, evidence, certainty and what to try. Give one of argv, script, workload or scenario. With none it lists what the project can run.",
     },
     Command {
         name: "explain",
@@ -49,7 +49,7 @@ pub const COMMANDS: &[Command] = &[
         usage: &["explain [NUMBER | PATH::FUNCTION]"],
         examples: &["explain", "explain 2", "explain src/store.py::load"],
         own: &[],
-        agent: "Everything known about one problem of the last fast_find: line, cause, callers, time lost, how sure it is, what to try and what must stay the same. Runs nothing.",
+        agent: "All about one problem of the last fast_find: cause, callers, time lost, what to try and what must stay the same. Runs nothing.",
     },
     Command {
         name: "compare",
@@ -62,7 +62,7 @@ pub const COMMANDS: &[Command] = &[
         usage: &["compare [BEFORE AFTER]", "compare --base REVISION [-- COMMAND ...]", "compare --find-commit --base REVISION"],
         examples: &["compare", "compare --base main -- python main.py", "compare --find-commit --base v1.2.0 -- node bench.mjs"],
         own: &[],
-        agent: "Without arguments: compare the last two fast_find runs of one command, function by function, running nothing. With base: run the command on that Git revision and on the current files (or head) and say whether time or a resource got worse. With findCommit and a base that was still fast: find the commit that slowed it.",
+        agent: "What got slower. Without arguments: the last two fast_find runs, function by function, running nothing. With base: run the command on that Git revision and on the current files. With findCommit and a base that was still fast: find the commit that slowed it.",
     },
     Command {
         name: "check",
@@ -76,7 +76,7 @@ pub const COMMANDS: &[Command] = &[
         usage: &["check", "check --max-memory 512MiB -- COMMAND ...", "check --plan [FILE]", "check --noise -- COMMAND ..."],
         examples: &["check", "check --goal memory", "check --plan --dry-run", "check --max-time 2s --max-memory 512MiB -- python main.py"],
         own: &[],
-        agent: "After you edit the project: compare its files with the version fast_find measured, both run in private copies. Says faster, not faster, slower or unknown, and whether the result is still the same. Other uses: a command with limits such as maxMemory \"512MiB\" (does every run stay under?), plan (the checks in fast-checks.json, dryRun first), noise with a command (how small a change can be seen here).",
+        agent: "After your edit: compare the files with the version fast_find measured. Says faster, not faster, slower or unknown, and whether the result is the same. Also: a command with limits such as maxMemory (does every run stay under?), plan (dryRun first), noise with a command (how small a change can be seen here).",
     },
     Command {
         name: "report",

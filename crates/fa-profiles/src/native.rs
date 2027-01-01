@@ -32,8 +32,7 @@ impl Patches {
             .create(true)
             .truncate(false)
             .open(ctx.fast.join("backup.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .context("another Fast Anything run is temporarily editing this project")?;
+        lock.try_lock().context("another Fast Anything run is temporarily editing this project")?;
         let dir = ctx.fast.join("backup");
         restore_leftovers(&dir)?;
         fs::create_dir_all(&dir)?;
@@ -106,7 +105,7 @@ impl Patches {
 impl Drop for Patches {
     fn drop(&mut self) {
         let _ = self.restore();
-        let _ = fs2::FileExt::unlock(&self.lock);
+        let _ = self.lock.unlock();
     }
 }
 

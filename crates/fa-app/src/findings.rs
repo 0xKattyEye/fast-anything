@@ -422,6 +422,7 @@ pub struct Explanation {
     pub callees: Vec<Near>,
     pub io: Vec<crate::scan::Io>,
     /// What must stay the same, and what limits the measurement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
     /// Other slow patterns in the same function.
     pub checks: Vec<String>,
@@ -467,7 +468,7 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
     }
     let facts = hot.and_then(|h| scan.facts(h));
     let scale = hot.map_or(1.0, |h| clean(scan, h));
-    let mut watch: Vec<String> = finding.iter().map(|finding| finding.keep.clone()).collect();
+    let mut watch = Vec::new();
     let mut checks = Vec::new();
     if let Some(facts) = facts {
         if !facts.effects.is_empty() {

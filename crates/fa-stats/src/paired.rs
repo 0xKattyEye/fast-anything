@@ -105,11 +105,6 @@ impl Paired {
     pub fn proves(&self) -> bool {
         self.chance <= PAIRED_LEVEL && self.agrees && self.low > 1.0
     }
-
-    /// True when the count is not proof yet but more rounds may make it one.
-    pub fn promising(&self) -> bool {
-        !self.proves() && self.chance <= PAIRED_PROMISING
-    }
 }
 
 /// The 95% interval of the speedup inside a round: the original, taken as the middle of its two runs,
@@ -497,18 +492,15 @@ mod tests {
     #[test]
     fn unchanged_code_is_not_proven_faster_on_a_hostile_machine() {
         let mut rng = fastrand::Rng::with_seed(11);
-        let (mut proven, mut promising) = (0_u64, 0_u64);
+        let mut proven = 0_u64;
         let sessions = 40_000_u64;
         for seed in 0..sessions {
             let [b, c, k] = session(&mut rng, 7, 1.0, seed, true);
             let p = paired(&b, &c, &k, None, 0.03).expect("usable");
             proven += u64::from(p.proves());
-            promising += u64::from(p.promising());
         }
         // the bound is 1 in 2187 per look: about 18 of 40 000, and fewer because of the margin
         assert!(proven <= 30, "{proven}");
-        // and at most about 1 look in 6 is promising by luck, so most sessions are not extended
-        assert!(promising < sessions / 5, "{promising}");
     }
 
     #[test]
@@ -571,25 +563,6 @@ mod tests {
         assert!(l.worth_extending(0.03));
     }
 
-    #[test]
-    fn a_promising_first_look_asks_for_more_rounds() {
-        let speed = [1.0, 2.2, 0.7, 1.6, 3.0, 0.9, 1.3];
-        let base: Vec<f64> = speed.to_vec();
-        let control: Vec<f64> = speed.iter().map(|s| s * 1.01).collect();
-        // five wins and two rounds lost to a hiccup: 4.5% by luck, not proof
-        let candidate: Vec<f64> =
-            speed.iter().enumerate().map(|(i, s)| if i < 2 { s * 1.4 } else { s / 1.12 }).collect();
-        let l = look(&base, &candidate, &control, None, 0.03, 5);
-        assert_eq!(l.standing, Standing::Same);
-        assert!(l.paired.is_some_and(|p| p.wins == 5 && p.promising()));
-        assert!(l.worth_extending(0.03));
-        // three wins are within plain luck
-        let candidate: Vec<f64> =
-            speed.iter().enumerate().map(|(i, s)| if i < 4 { s * 1.4 } else { s / 1.12 }).collect();
-        let l = look(&base, &candidate, &control, None, 0.03, 5);
-        assert!(l.paired.is_some_and(|p| p.wins == 3 && !p.promising()));
-    }
-
     /// Rounds on a machine whose load jumps from run to run: base, candidate and control with their
     /// loads. `speedup` is how much faster the candidate is; `extra` is load it causes elsewhere.
     fn busy(rng: &mut fastrand::Rng, rounds: usize, speedup: f64, extra: f64) -> ([Vec<f64>; 3], [Vec<f64>; 3]) {
@@ -603,6 +576,25 @@ mod tests {
             }
         }
         (times, load)
+    }
+
+    #[test]
+    fn a_promising_first_look_asks_for_more_rounds() {
+        let speed = [1.0, 2.2, 0.7, 1.6, 3.0, 0.9, 1.3];
+        let base: Vec<f64> = speed.to_vec();
+        let control: Vec<f64> = speed.iter().map(|s| s * 1.01).collect();
+        // five wins and two rounds lost to a hiccup: 4.5% by luck, not proof
+        let candidate: Vec<f64> =
+            speed.iter().enumerate().map(|(i, s)| if i < 2 { s * 1.4 } else { s / 1.12 }).collect();
+        let l = look(&base, &candidate, &control, None, 0.03, 5);
+        assert_eq!(l.standing, Standing::Same);
+        assert!(l.paired.is_some_and(|p| p.wins == 5));
+        assert!(l.worth_extending(0.03));
+        // three wins are within plain luck
+        let candidate: Vec<f64> =
+            speed.iter().enumerate().map(|(i, s)| if i < 4 { s * 1.4 } else { s / 1.12 }).collect();
+        let l = look(&base, &candidate, &control, None, 0.03, 5);
+        assert!(l.paired.is_some_and(|p| p.wins == 3));
     }
 
     #[test]

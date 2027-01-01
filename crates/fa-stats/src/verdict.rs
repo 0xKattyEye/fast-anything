@@ -2,7 +2,7 @@
 
 use crate::bootstrap::{RESAMPLES, bootstrap_ratio, mix, noise};
 use crate::describe::median;
-use fa_core::proof::{AbResult, Samples, Standing};
+use fa_core::proof::Standing;
 
 /// Fewest runs on a side before a verdict is attempted. Below this the answer is always "same, run
 /// more": three numbers cannot show their own spread.
@@ -140,46 +140,12 @@ pub fn decide(base: &[f64], candidate: &[f64], control: &[f64], min_gain: f64, s
     }
 }
 
-/// True when an [`AbResult`] holds a real verdict. A `standing` of `Same` with this false means
-/// "could not tell" (too few runs or broken readings), not "no difference". It reads `noise`,
-/// which is 0.0 exactly when nothing was judged (a real noise is never below 0.5%).
-pub fn was_judged(result: &AbResult) -> bool {
-    result.noise > 0.0
-}
-
 /// Median candidate peak memory over median base peak memory, when both sides have real readings
 /// (a median of zero means the platform did not measure it).
 fn memory_ratio(base: &[u64], candidate: &[u64]) -> Option<f64> {
     let as_floats = |xs: &[u64]| xs.iter().map(|x| *x as f64).collect::<Vec<f64>>();
     let (b, c) = (median(&as_floats(base)), median(&as_floats(candidate)));
     (b.is_finite() && c.is_finite() && b > 0.0 && c > 0.0).then_some(c / b)
-}
-
-/// Judge one workload from all its runs and fill an [`AbResult`]: the three sets of samples as
-/// they came (unusable runs included), then the verdict from the wall times (see [`decide`]) and
-/// `memory_ratio` from the medians of `peak_rss_bytes` when both sides have them. An [`AbResult`]
-/// cannot say "could not tell", so check [`was_judged`] before trusting a `Same`.
-pub fn ab_result(
-    workload: &str,
-    base: Samples,
-    candidate: Samples,
-    control: Samples,
-    min_gain: f64,
-    seed: u64,
-) -> AbResult {
-    let d = decide(&base.wall_s, &candidate.wall_s, &control.wall_s, min_gain, seed);
-    AbResult {
-        workload: workload.to_string(),
-        memory_ratio: memory_ratio(&base.peak_rss_bytes, &candidate.peak_rss_bytes),
-        speedup: d.speedup,
-        ci_low: d.ci_low,
-        ci_high: d.ci_high,
-        noise: d.noise,
-        standing: d.standing,
-        base,
-        candidate,
-        control,
-    }
 }
 
 /// Did peak memory stay within the allowed growth? Returns the ratio of the median candidate peak
@@ -375,15 +341,6 @@ mod tests {
         let control = wobble(0.04, 5, 9);
         let a = decide(&base, &candidate, &control, 0.03, 99);
         assert_eq!(a, decide(&base, &candidate, &control, 0.03, 99));
-        let again = ab_result(
-            "w",
-            Samples { wall_s: base.clone(), ..Samples::default() },
-            Samples { wall_s: candidate.clone(), ..Samples::default() },
-            Samples { wall_s: control.clone(), ..Samples::default() },
-            0.03,
-            99,
-        );
-        assert_eq!(again.ci_low, a.ci_low);
     }
 
     #[test]
@@ -474,15 +431,6 @@ mod tests {
         assert!(decide(&xs, &xs, &xs, 0.03, 1).judged);
         assert!(!decide(&xs[..2], &xs, &xs, 0.03, 1).judged);
         assert!(!decide(&[], &[], &[], 0.03, 1).judged);
-        // the same signal in the AbResult, which has no flag of its own
-        let with = |wall: &[f64]| Samples { wall_s: wall.to_vec(), ..Samples::default() };
-        let real = ab_result("w", with(&xs), with(&xs), with(&xs), 0.03, 1);
-        assert!(was_judged(&real) && real.standing == Standing::Same);
-        let broken = ab_result("w", with(&[0.0; 7]), with(&xs), with(&xs), 0.03, 1);
-        assert!(!was_judged(&broken) && broken.standing == Standing::Same);
-        assert!(!was_judged(&ab_result("w", with(&xs[..2]), with(&xs), with(&xs), 0.03, 1)));
-        // the broken samples are kept as they came, for the record
-        assert_eq!(broken.base.wall_s, vec![0.0; 7]);
     }
 
     #[test]
@@ -539,48 +487,6 @@ mod tests {
         let d = decide(&base, &candidate, &loud, 0.03, 1);
         assert_eq!(d.standing, Standing::Same, "{d:?}");
         assert!(d.noise > 0.1, "{d:?}");
-    }
-
-    #[test]
-    fn ab_result_fills_everything() {
-        let base = Samples {
-            wall_s: wobble(0.01, 0, 7),
-            cpu_s: vec![0.9; 7],
-            peak_rss_bytes: vec![100_000_000, 101_000_000, 99_000_000],
-        };
-        let candidate = Samples {
-            wall_s: scaled(&wobble(0.01, 3, 7), 0.5),
-            cpu_s: vec![0.4; 7],
-            peak_rss_bytes: vec![120_000_000, 119_000_000, 121_000_000],
-        };
-        let control = Samples { wall_s: wobble(0.01, 5, 7), ..Samples::default() };
-        let r = ab_result("import", base.clone(), candidate.clone(), control.clone(), 0.03, 5);
-        assert_eq!(r.workload, "import");
-        assert_eq!((&r.base, &r.candidate, &r.control), (&base, &candidate, &control));
-        assert_eq!(r.standing, Standing::Faster);
-        assert!(r.ci_low > 1.9 && r.ci_low < r.speedup && r.speedup < r.ci_high, "{r:?}");
-        assert!(r.noise >= 0.005 && r.noise < 0.05);
-        assert!((r.memory_ratio.unwrap_or(0.0) - 1.2).abs() < 1e-9);
-        assert!((r.gain() - 0.5).abs() < 0.03);
-    }
-
-    #[test]
-    fn ab_result_has_no_memory_ratio_unless_both_sides_have_readings() {
-        let wall = wobble(0.01, 0, 7);
-        let with = |rss: Vec<u64>| Samples { wall_s: wall.clone(), peak_rss_bytes: rss, ..Samples::default() };
-        let none = |a: Samples, b: Samples| ab_result("w", a, b, with(vec![]), 0.03, 1).memory_ratio;
-        assert_eq!(none(with(vec![5]), with(vec![])), None);
-        assert_eq!(none(with(vec![]), with(vec![5])), None);
-        assert_eq!(none(with(vec![0, 0]), with(vec![5])), None);
-        assert_eq!(none(with(vec![100]), with(vec![50])), Some(0.5));
-    }
-
-    #[test]
-    fn ab_result_of_too_few_runs_is_same_and_still_complete() {
-        let r = ab_result("w", Samples::default(), Samples::default(), Samples::default(), 0.03, 1);
-        assert_eq!(r.standing, Standing::Same);
-        assert_eq!((r.speedup, r.ci_low, r.ci_high, r.noise, r.memory_ratio), (0.0, 0.0, 0.0, 0.0, None));
-        assert_eq!(r.gain(), 0.0);
     }
 
     #[test]

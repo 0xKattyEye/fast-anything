@@ -197,38 +197,6 @@ fn copy_file_creates_parents_and_replaces() {
 }
 
 #[test]
-fn a_held_lock_blocks_try_lock_until_it_is_dropped() {
-    let dir = temp();
-    let file = dir.path().join("locks").join("project é.lock");
-    let held = lock(&file).unwrap();
-    assert_eq!(held.path(), file);
-    assert!(try_lock(&file).unwrap().is_none());
-    drop(held);
-    let again = try_lock(&file).unwrap();
-    assert!(again.is_some());
-    assert!(try_lock(&file).unwrap().is_none());
-}
-
-#[test]
-fn lock_waits_for_the_holder() {
-    let dir = temp();
-    let file = Arc::new(dir.path().join("wait.lock"));
-    let held = lock(&file).unwrap();
-    let waiter = {
-        let file = Arc::clone(&file);
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let _lock = lock(&file).unwrap();
-            started.elapsed()
-        })
-    };
-    std::thread::sleep(Duration::from_millis(400));
-    drop(held);
-    let waited = waiter.join().unwrap();
-    assert!(waited >= Duration::from_millis(300), "waited only {waited:?}");
-}
-
-#[test]
 fn glob_match_is_available_from_this_module() {
     assert!(glob_match("**/*.py", "a/b.py"));
 }

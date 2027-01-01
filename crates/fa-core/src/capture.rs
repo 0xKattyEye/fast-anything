@@ -134,14 +134,8 @@ impl Case {
     }
 }
 
-/// Read a `cases.jsonl` file: one case per line, blank lines skipped. A missing file is an empty
-/// list; a line that isn't a case is an error naming the line.
-pub fn read_cases(path: &Path) -> anyhow::Result<Vec<Case>> {
-    case_stream(path)?.collect()
-}
-
 /// Read one case at a time with its file and line attached to any error.
-/// Missing capture files are empty, matching `read_cases`.
+/// A missing capture file is empty.
 pub fn case_stream(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Case>> + use<>> {
     use std::io::BufRead;
     let file = match std::fs::File::open(path) {
@@ -159,11 +153,6 @@ pub fn case_stream(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::R
             Err(e) => Some(Err(anyhow::Error::new(e).context(format!("reading {}: line {}", path.display(), n + 1)))),
         }
     }))
-}
-
-/// Write a `cases.jsonl` file, replacing it in one step (a reader never sees half a file).
-pub fn write_cases(path: &Path, cases: &[Case]) -> anyhow::Result<()> {
-    write_case_stream(path, cases.iter().map(Ok))
 }
 
 /// Atomically replace a case file while decoding only one input at a time.
@@ -293,18 +282,26 @@ mod tests {
     fn case_files_round_trip_and_a_bad_line_is_named() {
         let dir = std::env::temp_dir().join(format!("fa-core-cases-{}-{}", std::process::id(), crate::now_ms()));
         let path = dir.join("deep").join("visible.jsonl");
-        assert!(read_cases(&path).unwrap().is_empty(), "a missing file is no cases");
+        assert!(
+            case_stream(&path).and_then(Iterator::collect::<anyhow::Result<Vec<Case>>>).unwrap().is_empty(),
+            "a missing file is no cases"
+        );
         let cases = vec![
             Case { id: "r1".into(), target: "a.py::f".into(), args: vec![json!("é\nè")], ..Case::default() },
             Case { id: "e1".into(), target: "a.py::f".into(), origin: CaseOrigin::Edge, ..Case::default() },
         ];
-        write_cases(&path, &cases).unwrap();
-        assert_eq!(read_cases(&path).unwrap(), cases);
+        write_case_stream(&path, cases.iter().map(Ok)).unwrap();
+        assert_eq!(case_stream(&path).and_then(Iterator::collect::<anyhow::Result<Vec<Case>>>).unwrap(), cases);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
-        write_cases(&path, &cases[..1]).unwrap();
-        assert_eq!(read_cases(&path).unwrap().len(), 1, "writing replaces the file");
+        write_case_stream(&path, cases[..1].iter().map(Ok)).unwrap();
+        assert_eq!(
+            case_stream(&path).and_then(Iterator::collect::<anyhow::Result<Vec<Case>>>).unwrap().len(),
+            1,
+            "writing replaces the file"
+        );
         std::fs::write(&path, "{\"id\":\"r1\"}\n\nnot json\n").unwrap();
-        let err = format!("{:#}", read_cases(&path).unwrap_err());
+        let err =
+            format!("{:#}", case_stream(&path).and_then(Iterator::collect::<anyhow::Result<Vec<Case>>>).unwrap_err());
         assert!(err.contains("line 3"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -22,17 +22,6 @@ pub enum Exit {
     Rejected,
 }
 
-impl Exit {
-    pub const fn code(self) -> u8 {
-        match self {
-            Exit::Ok => 0,
-            Exit::Failure => 1,
-            Exit::Usage => 2,
-            Exit::Rejected => 3,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fault {
     /// Stable, kebab-case, machine-readable: `no-config`, `workload-failed`, `not-a-git-repo`.
@@ -54,11 +43,6 @@ impl Fault {
     /// A mistake in the command line or the configuration (exit code 2).
     pub fn usage(code: impl Into<String>, message: impl Into<String>) -> Self {
         Fault { exit: Exit::Usage, ..Fault::new(code, message) }
-    }
-
-    /// The tool worked and the answer is no (exit code 3).
-    pub fn rejected(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Fault { exit: Exit::Rejected, ..Fault::new(code, message) }
     }
 
     #[must_use]
@@ -91,7 +75,7 @@ mod tests {
         let err: anyhow::Error = Fault::usage("no-config", "no fast.toml here").hint("run  fast init").into();
         let err = Err::<(), _>(err).context("loading the project").unwrap_err();
         let fault = Fault::of(&err).expect("still there");
-        assert_eq!((fault.code.as_str(), fault.exit.code()), ("no-config", 2));
+        assert_eq!((fault.code.as_str(), fault.exit), ("no-config", Exit::Usage));
         assert_eq!(fault.hint.as_deref(), Some("run  fast init"));
         assert!(Fault::of(&anyhow::anyhow!("plain")).is_none());
     }

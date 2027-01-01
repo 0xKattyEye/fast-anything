@@ -162,17 +162,6 @@ pub fn configured_build(root: &Path) -> bool {
     Saved::read(root).ok().flatten().is_some_and(|saved| saved.check("build").is_some())
 }
 
-/// The project's own checks, counted apart from builds and warm-up.
-pub fn configured_checks(root: &Path, selected: &Execution) -> usize {
-    let saved = Saved::read(root).ok().flatten();
-    let has = |name| saved.as_ref().is_some_and(|s| s.check(name).is_some());
-    let extra = saved.as_ref().and_then(|s| s.check("extra")?.as_array().map(Vec::len)).unwrap_or(0);
-    usize::from(selected.test.is_some() || has("test"))
-        + usize::from(selected.typecheck.is_some() || has("typecheck"))
-        + usize::from(has("lint"))
-        + extra
-}
-
 /// Whether the private copy needs the Rust dependencies: a script in a mixed workspace does not.
 pub fn needs_cargo(root: &Path, selected: &Execution, workload: Option<&str>) -> bool {
     if !root.join("Cargo.lock").exists() {

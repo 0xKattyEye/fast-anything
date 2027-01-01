@@ -8,11 +8,11 @@
 
 use fa_core::Project;
 use fa_core::config::{Cmd, Config};
-use fa_core::finding::PlayKind;
 use fa_core::graph::{FileIndex, Graph, Symbol, SymbolKind};
 use fa_core::lang::Language;
+use fa_core::progress::{Progress, ProgressEvent};
 use fa_core::project::LangSetup;
-use fa_core::traits::{Detection, LanguageAdapter, Launch, NativeRecipe};
+use fa_core::traits::{Detection, LanguageAdapter, Launch};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,14 +136,6 @@ impl LanguageAdapter for FakeLang {
     fn harness(&self, _rt_dir: &Path, tree: &Path, _detection: &Detection) -> anyhow::Result<Launch> {
         Ok(Launch { program: "python".into(), args: vec![], env: vec![], cwd: tree.into() })
     }
-
-    fn brief_notes(&self, _play: PlayKind) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn native_recipe(&self, _root: &Path, _detection: &Detection) -> Option<NativeRecipe> {
-        None
-    }
 }
 
 /// A git repository in a folder whose name has spaces and non-ASCII letters, with a sibling folder
@@ -203,6 +195,14 @@ impl Sandbox {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", message]);
         self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// A checkout of the last commit in a folder of its own, as the vault makes one.
+    pub fn copy(&self, name: &str) -> PathBuf {
+        let dest = self.work.join(name);
+        self.git(&["worktree", "prune"]);
+        self.git(&["worktree", "add", "-q", "--detach", dest.to_str().unwrap(), "HEAD"]);
+        dest
     }
 
     /// A project with the fake language over this repository.
@@ -330,3 +330,19 @@ for path in ("/a", "/b"):
     urllib.request.urlopen("http://127.0.0.1:%s%s" % (port, path)).read()
 sys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)
 "#;
+
+/// The steps a run told, for tests.
+#[derive(Debug, Default)]
+pub(crate) struct Recorded(std::sync::Mutex<Vec<ProgressEvent>>);
+
+impl Progress for Recorded {
+    fn emit(&self, event: ProgressEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl Recorded {
+    pub(crate) fn events(&self) -> Vec<ProgressEvent> {
+        self.0.lock().unwrap().clone()
+    }
+}

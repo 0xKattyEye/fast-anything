@@ -16,7 +16,6 @@ anyhow = { workspace = true }
 which = { workspace = true }
 blake3 = { workspace = true }
 rayon = { workspace = true }
-fs4 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

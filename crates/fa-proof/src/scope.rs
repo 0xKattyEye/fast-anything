@@ -1,66 +1,8 @@
-//! Did the fix stay where it was allowed to work, and did it leave the measuring tools alone?
-//!
-//! - [`judge_scope`] checks the files a fix changed against the task's scope.
-//! - [`tamper`] reads the fix as a git diff and looks for added lines that touch fast-anything's own
-//!   machinery: its environment variables, its folders, its runtime files, and the hooks a program
-//!   can use to find out it is being watched. A fix that does that is trying to fool the referee, or
-//!   it would break the measurement; either way it is dropped.
+//! Did the edit leave the measuring tools alone? [`tamper`] reads it as a git diff and looks for added lines
+//! that touch fast-anything's own machinery: its environment variables, its folders, its runtime files, and the
+//! hooks a program can use to find out it is being watched. Such an edit would fool the measurement or break it.
 
-use fa_core::task::Scope;
 use serde::{Deserialize, Serialize};
-
-/// Where the changed files stand against a task's scope.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ScopeReport {
-    /// Changed files that are neither editable nor protected.
-    pub outside: Vec<String>,
-    /// Changed files that are protected.
-    pub protected: Vec<String>,
-}
-
-impl ScopeReport {
-    /// Whether the fix stayed inside its scope.
-    pub fn clean(&self) -> bool {
-        self.outside.is_empty() && self.protected.is_empty()
-    }
-}
-
-/// Whether `path` is one of fast-anything's own working folders, which belong to no one's scope.
-fn is_own_folder(path: &str) -> bool {
-    [".fast-task", ".fast"]
-        .iter()
-        .any(|dir| path == *dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')))
-}
-
-/// Judges the files a fix changed against the task's scope.
-///
-/// A changed file is `protected` when it matches a protected glob. Otherwise it is `outside` when
-/// the scope lists editable globs and it matches none of them (an empty editable list means any
-/// file that is not protected may change). A protected file is listed once, as protected, even when
-/// an editable glob covers it too. Files under `.fast-task/` and `.fast/` are in neither list.
-/// Each path is listed once, in the order given.
-pub fn judge_scope(changed: &[String], scope: &Scope) -> ScopeReport {
-    let mut report = ScopeReport::default();
-    for original in changed {
-        let path = fa_core::norm_path(original);
-        if is_own_folder(&path) {
-            continue;
-        }
-        let protected = scope.protected.iter().any(|g| fa_sys::fs::glob_match(g, &path));
-        let editable = scope.editable.is_empty() || scope.editable.iter().any(|g| fa_sys::fs::glob_match(g, &path));
-        let list = if protected {
-            &mut report.protected
-        } else if !editable {
-            &mut report.outside
-        } else {
-            continue;
-        };
-        if !list.contains(&path) {
-            list.push(path);
-        }
-    }
-    report
-}
 
 // -------------------------------------------------------------------------------------- tamper
 

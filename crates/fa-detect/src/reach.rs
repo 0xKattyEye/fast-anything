@@ -174,6 +174,36 @@ mod tests {
         }
     }
 
+    /// What `id` reaches, and the effects of it all, gathered the slow and plain way.
+    fn plain(graph: &Graph, id: &str) -> (Vec<String>, Effects) {
+        let (mut seen, mut all, mut at) = (vec![id.to_string()], Effects::default(), 0);
+        while at < seen.len() {
+            if let Some((_, symbol)) = graph.find(&seen[at]) {
+                let found = symbol.effects.clone();
+                all.io.extend(found.io);
+                all.nondeterministic.extend(found.nondeterministic);
+                all.writes_global.extend(found.writes_global);
+                all.reads_global.extend(found.reads_global);
+                if at == 0 {
+                    all.mutates_params = found.mutates_params;
+                    all.reads_self = found.reads_self;
+                    all.writes_self = found.writes_self;
+                }
+                for to in symbol.calls.iter().filter_map(|call| call.resolved.clone()) {
+                    if !seen.contains(&to) {
+                        seen.push(to);
+                    }
+                }
+            }
+            at += 1;
+        }
+        for list in [&mut all.io, &mut all.nondeterministic, &mut all.writes_global, &mut all.reads_global] {
+            list.sort();
+            list.dedup();
+        }
+        (seen, all)
+    }
+
     #[test]
     fn the_index_agrees_with_the_graph_and_handles_cycles() {
         let mut g = chain_graph(&["a", "b", "c"]);
@@ -185,7 +215,7 @@ mod tests {
         });
         let reach = Reach::new(&g);
         for id in ["a.py::a", "a.py::b", "a.py::c", "a.py::missing"] {
-            let mut want = g.reachable(id);
+            let mut want = plain(&g, id).0;
             want.sort();
             let mut got: Vec<String> = reach.from(id).into_iter().collect();
             got.sort();
@@ -234,7 +264,7 @@ mod tests {
         });
         let reach = Reach::new(&g);
         for id in ["a.py::a", "a.py::b", "a.py::c", "a.py::d", "a.py::nope"] {
-            assert_eq!(reach.deep_effects(id), g.deep_effects(id), "{id}");
+            assert_eq!(reach.deep_effects(id), plain(&g, id).1, "{id}");
         }
     }
 }

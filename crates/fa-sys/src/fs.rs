@@ -264,57 +264,5 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An exclusive advisory lock on a file, released when this value is dropped (or the process ends).
-#[derive(Debug)]
-pub struct Lock {
-    file: File,
-    path: PathBuf,
-}
-
-impl Lock {
-    /// The file that is locked.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs4::FileExt::unlock(&self.file);
-    }
-}
-
-fn open_lock_file(path: &Path) -> Result<File> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("could not open the lock file {}", path.display()))
-}
-
-/// Takes an exclusive lock on `path` (created when missing), waiting until nobody else holds it.
-pub fn lock(path: &Path) -> Result<Lock> {
-    let file = open_lock_file(path)?;
-    fs4::FileExt::lock(&file).with_context(|| format!("could not lock {}", path.display()))?;
-    Ok(Lock { file, path: path.to_path_buf() })
-}
-
-/// Like [`lock`], but returns `Ok(None)` at once when someone else holds the lock.
-pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
-    let file = open_lock_file(path)?;
-    match fs4::FileExt::try_lock(&file) {
-        Ok(()) => Ok(Some(Lock { file, path: path.to_path_buf() })),
-        Err(fs4::TryLockError::WouldBlock) => Ok(None),
-        Err(fs4::TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("could not lock {}", path.display()))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

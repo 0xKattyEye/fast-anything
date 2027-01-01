@@ -1,8 +1,8 @@
 use super::*;
+use crate::testkit::Recorded;
 use crate::testkit::{Sandbox, need_python, py, py_code, read_in};
 use fa_core::capture::Effect;
 use fa_core::config::Cmd;
-use fa_core::progress::Recorded;
 use fa_core::{Config, Fault, NoProgress, ProgressEvent};
 use serde_json::{Value, json};
 
@@ -397,8 +397,7 @@ fn the_tests_start_from_the_same_tree_the_workload_did() {
     s.sandbox.write("app.py", "open('data.txt', 'a').write('workload')\nopen('workload-ran.txt', 'w').write('yes')\n");
     s.sandbox.write("tests.py", "import shutil\nshutil.copy('data.txt', 'seen-by-tests.txt')\n");
     s.sandbox.commit("files");
-    let copy = s.sandbox.work.join("copy");
-    crate::copies::make(&s.project, &copy, "HEAD", "fa/capture-hygiene", &NoProgress).unwrap();
+    let copy = s.sandbox.copy("copy");
     s.workload = Workload::new("main", py(&python, "app.py", &[]));
     let targets = targets(&[F]);
     let opts = CaptureOptions {
@@ -414,4 +413,8 @@ fn the_tests_start_from_the_same_tree_the_workload_did() {
 
     assert_eq!(read_in(&copy, "workload-ran.txt"), "yes", "the workload ran");
     assert_eq!(read_in(&copy, "seen-by-tests.txt"), "orig", "the tests did not see what the workload wrote");
+}
+
+fn read_cases(path: &Path) -> anyhow::Result<Vec<Case>> {
+    fa_core::capture::case_stream(path)?.collect()
 }

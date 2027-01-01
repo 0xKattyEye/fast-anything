@@ -1,6 +1,6 @@
 //! Building the whole map, reusing what did not change.
 
-use crate::discover::{Candidate, IndexOptions, has_long_line, walk};
+use crate::discover::{Candidate, has_long_line};
 use crate::facts::{EXTRACTOR_VERSION, Facts};
 use crate::text::hash16;
 use anyhow::Result;
@@ -10,9 +10,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+#[cfg(test)]
+use {
+    crate::discover::{IndexOptions, walk},
+    std::path::Path,
+};
 
 /// What one [`build`] did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +77,7 @@ enum Outcome {
     Skipped(String),
 }
 
+#[cfg(test)]
 /// Maps the project under `root`.
 ///
 /// Every file whose content hash (16 hex characters of the blake3 hash of its bytes) is unchanged, and
@@ -85,6 +90,7 @@ pub fn build(root: &Path, opts: &IndexOptions, previous: &Graph, progress: &dyn 
     build_matching(root, opts, previous, progress, |_| true)
 }
 
+#[cfg(test)]
 /// Limit parsing to selected project paths, keeping the same exclusions, symlink
 /// handling and size limits as a full index. A partial graph cannot prove purity.
 /// Previously indexed paths outside the selection are not removals.

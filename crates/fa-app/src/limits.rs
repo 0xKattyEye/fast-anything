@@ -1,7 +1,6 @@
 //! Hard limits a person sets, such as `--max-memory 512MiB`. Every measured run has to stay under them.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::options::{self, Kind, LIMITS, Options};
 
@@ -189,11 +188,6 @@ pub fn check(options: &Options, read: impl Fn(&str) -> Vec<f64>) -> Option<Repor
 
 pub fn any(options: &Options) -> bool {
     options.any(LIMITS)
-}
-
-/// The numbers of a JSON list.
-pub fn series(value: &Value) -> Vec<f64> {
-    value.as_array().into_iter().flatten().filter_map(Value::as_f64).collect()
 }
 
 #[cfg(test)]

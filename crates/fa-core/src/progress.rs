@@ -50,10 +50,12 @@ impl Progress for NoProgress {
     fn emit(&self, _event: ProgressEvent) {}
 }
 
+#[cfg(test)]
 /// Collects events, for tests.
 #[derive(Debug, Default)]
 pub struct Recorded(pub std::sync::Mutex<Vec<ProgressEvent>>);
 
+#[cfg(test)]
 impl Progress for Recorded {
     fn emit(&self, event: ProgressEvent) {
         if let Ok(mut events) = self.0.lock() {
@@ -62,6 +64,7 @@ impl Progress for Recorded {
     }
 }
 
+#[cfg(test)]
 impl Recorded {
     pub fn events(&self) -> Vec<ProgressEvent> {
         self.0.lock().map(|e| e.clone()).unwrap_or_default()

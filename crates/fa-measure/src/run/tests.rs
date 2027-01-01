@@ -1,10 +1,9 @@
 use super::*;
-use crate::copies;
+use crate::testkit::Recorded;
 use crate::testkit::{
     DRIVE_PY, SERVER_PY, Sandbox, fake, free_port, listening, need_python, py, py_code, read_in, write_in,
 };
 use fa_core::config::Config;
-use fa_core::progress::Recorded;
 use fa_core::protocol::ProbeSpec;
 use fa_core::traits::Detection;
 use fa_core::{NoProgress, Seconds};
@@ -480,8 +479,7 @@ fn in_a_copy_tracked_files_are_put_back_and_in_a_checkout_they_are_left_alone() 
     let python = need_python!();
     let sandbox = Sandbox::new(&[("data.txt", "orig"), ("gone.txt", "here"), ("bump.py", BUMP_PY)]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/hygiene", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let workload = Workload::new("bump", py(&python, "bump.py", &[]));
     let go = |tree: &Path, hygiene: Hygiene, name: &str| {
         let out = sandbox.work.join(name);
@@ -510,8 +508,7 @@ fn outputs_are_removed_before_a_run_and_saved_after_it() {
     let python = need_python!();
     let sandbox = Sandbox::new(&[("write_out.py", WRITE_OUT_PY)]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/out", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let mut workload = Workload::new("out", py(&python, "write_out.py", &["big"]));
     workload.outputs = vec!["out/**".into()];
     let go = |tree: &Path, hygiene: Hygiene, name: &str| {
@@ -548,11 +545,9 @@ fn outputs_inside_a_linked_folder_are_never_removed() {
     let python = need_python!();
     let sandbox = Sandbox::new(&[("noop.py", "print('ok')\n")]);
     write_in(&sandbox.root, "data/keep.db", "the user's database");
-    let mut cfg = Config::default();
-    cfg.workspace.link = vec!["data".into()];
-    let project = sandbox.bare_project(cfg);
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/linked-out", &NoProgress).unwrap();
+    let project = sandbox.bare_project(Config::default());
+    let copy = sandbox.copy("copy");
+    fa_sys::fs::link_dir(&sandbox.root.join("data"), &copy.join("data")).unwrap();
     assert_eq!(read_in(&copy, "data/keep.db"), "the user's database");
     let mut workload = Workload::new("noop", py(&python, "noop.py", &[]));
     workload.outputs = vec!["data/*.db".into(), "data/keep.db".into()];
@@ -1261,8 +1256,7 @@ fn an_output_pattern_that_points_outside_the_tree_never_touches_that_file() {
     let project = sandbox.bare_project(Config::default());
     let victim = sandbox.work.join("victim.txt");
     std::fs::write(&victim, "the user's file").unwrap();
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/abs", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let mut workload = Workload::new("noop", py(&python, "noop.py", &[]));
     workload.outputs = vec![victim.display().to_string(), "../victim.txt".into(), ".git/HEAD".into()];
 
@@ -1285,8 +1279,7 @@ fn output_patterns_are_read_from_the_workloads_folder_and_folders_and_odd_names_
     let python = need_python!();
     let sandbox = Sandbox::new(&[("sub/w.py", SUB_WRITER_PY)]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/sub-out", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let mut workload = Workload::new("sub", py(&python, "w.py", &[]));
     workload.cwd = Some("sub".into());
     workload.outputs = vec!["out.txt".into(), "outdir".into(), "report[1].csv".into(), "never.txt".into()];
@@ -1323,8 +1316,7 @@ fn files_a_copy_run_leaves_behind_that_nothing_declares_are_told() {
     let python = need_python!();
     let sandbox = Sandbox::new(&[("bump.py", BUMP_PY), ("data.txt", "orig"), ("gone.txt", "here")]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/leftovers", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let mut workload = Workload::new("bump", py(&python, "bump.py", &[]));
     let go = |tree: &Path, hygiene: Hygiene, workload: &Workload, name: &str| {
         let out = sandbox.work.join(name);
@@ -1360,8 +1352,7 @@ fn ignored_results_are_reported_but_ignored_build_scratch_is_not() {
                   open('notes.log', 'a').write('n')\nopen('scratch.txt', 'a').write('s')\nopen('build/report.csv','w').write('data')\nprint('done')\n";
     let sandbox = Sandbox::new(&[("make.py", script), (".gitignore", "build/\n")]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/ignored", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let workload = Workload::new("make", py(&python, "make.py", &[]));
     let run =
         run(&project, &RunSpec::new(&copy, &workload, Hygiene::copy(), &sandbox.work.join("c1")), &NoProgress).unwrap();
@@ -1389,8 +1380,7 @@ fn a_tracked_file_rewritten_with_other_line_endings_is_put_back_as_it_was_checke
     ]);
     sandbox.git(&["config", "core.autocrlf", "true"]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/crlf", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let workload = Workload::new("rewrite", py(&python, "rewrite.py", &[]));
     let seen = |name: &str| {
         let out = sandbox.work.join(name);
@@ -1428,9 +1418,7 @@ fn reset_and_state_commands_run_where_the_workload_runs() {
 #[test]
 fn the_index_of_a_copy_is_refreshed_once_and_an_edit_of_the_same_size_is_still_put_back() {
     let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
-    let project = sandbox.bare_project(Config::default());
-    let tree = sandbox.work.join("copy");
-    copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+    let tree = sandbox.copy("copy");
     let git = git_in(&tree).unwrap();
     let index = git(&["rev-parse", "--git-path", "index"]).run().unwrap().stdout;
     let index = tree.join(index.trim_end());
@@ -1453,10 +1441,8 @@ fn the_index_of_a_copy_is_refreshed_once_and_an_edit_of_the_same_size_is_still_p
 #[test]
 fn the_refresh_is_tried_again_after_a_failure_and_done_again_for_a_new_copy() {
     let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
-    let project = sandbox.bare_project(Config::default());
-    let tree = sandbox.work.join("copy");
     for _ in 0..2 {
-        copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+        let tree = sandbox.copy("copy");
         let folder = git_folder(&tree).unwrap();
         let marker = folder.join(REFRESHED);
         assert!(!marker.exists(), "a new copy at the same path starts unmarked");
@@ -1477,9 +1463,7 @@ fn the_refresh_is_tried_again_after_a_failure_and_done_again_for_a_new_copy() {
 fn other_line_endings_are_put_back_after_the_index_is_refreshed() {
     let sandbox =
         Sandbox::new(&[("fast.toml", "[project]\n"), (".gitattributes", "* text=auto\n"), ("data.txt", "a\nb\n")]);
-    let project = sandbox.bare_project(Config::default());
-    let tree = sandbox.work.join("copy");
-    copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+    let tree = sandbox.copy("copy");
     std::thread::sleep(Duration::from_millis(1100));
     let checked_out = read_in(&tree, "data.txt");
     let other = if checked_out.contains('\r') { "a\nb\n" } else { "a\r\nb\r\n" };
@@ -1499,10 +1483,8 @@ fn a_project_inside_a_bigger_repository_is_put_back_below_its_own_folder() {
         ("outside.txt", "orig"),
     ]);
     let project = fa_core::Project::new(sandbox.root.join("proj"), Config::default(), Vec::new());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/mono-run", &NoProgress).unwrap();
-    let tree = copies::project_root_in(&project, &copy).unwrap();
-    assert_eq!(tree, copy.join("proj"));
+    let copy = sandbox.copy("copy");
+    let tree = copy.join("proj");
     let workload = Workload::new("bump", py(&python, "bump.py", &[]));
     for n in 0..2 {
         let out = sandbox.work.join(format!("o{n}"));
@@ -1525,8 +1507,7 @@ fn files_a_later_run_can_read_back_and_work_left_running_are_reported() {
                   if len(sys.argv) > 1:\n    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nprint('done')\n";
     let sandbox = Sandbox::new(&[("make.py", script), (".gitignore", ".cache/\n")]);
     let project = sandbox.bare_project(Config::default());
-    let copy = sandbox.work.join("copy");
-    copies::make(&project, &copy, "HEAD", "fa/kept", &NoProgress).unwrap();
+    let copy = sandbox.copy("copy");
     let go = |args: &[&str], name: &str| {
         let workload = Workload::new("make", py(&python, "make.py", args));
         let out = sandbox.work.join(name);

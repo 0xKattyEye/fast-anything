@@ -17,7 +17,6 @@ use crate::lang::Language;
 use crate::units::{ByteSize, Fraction, Seconds};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 pub const CONFIG_FILE: &str = "fast.toml";
 
@@ -416,8 +415,9 @@ pub struct Limits {
 }
 
 impl Config {
+    #[cfg(test)]
     /// Read and validate `<root>/fast.toml`.
-    pub fn load(root: &Path) -> anyhow::Result<Config> {
+    pub fn load(root: &std::path::Path) -> anyhow::Result<Config> {
         let path = root.join(CONFIG_FILE);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -613,7 +613,7 @@ max_memory = "500MB"
         );
         assert!(fault("[[workload]]\nname = \"s\"\nkind = \"server\"\nrun = \"x\"\n").message.contains("drive"));
         assert!(fault("[[budget]]\nworkload = \"nope\"\n").message.contains("doesn't exist"));
-        assert_eq!(fault("x = 1").exit.code(), 2);
+        assert_eq!(fault("x = 1").exit, crate::Exit::Usage);
         let c = Config::parse("[[workload]]\nname = \"a\"\nrun = \"x\"\n").unwrap();
         let err = c.workload(Some("b")).unwrap_err();
         assert!(Fault::of(&err).unwrap().hint.as_deref().unwrap().contains("a"));

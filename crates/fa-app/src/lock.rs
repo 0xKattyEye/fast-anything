@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode};
 
 /// The lock of a project, held until this is dropped. 4.5.0 takes the same one.
 #[derive(Debug)]
@@ -34,13 +34,14 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
     /// Whether another process holds the lock. Asking does not take it.
     pub fn is_taken(home: &Path) -> bool {
         let Ok(path) = file(home) else { return false };
         if !path.exists() {
             return false;
         }
-        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .and_then(|found| {
                 found.busy_timeout(std::time::Duration::ZERO)?;
                 found.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))

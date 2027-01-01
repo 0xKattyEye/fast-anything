@@ -12,7 +12,6 @@
 #![cfg_attr(test, allow(clippy::too_many_lines))]
 
 mod attrib;
-mod caveats;
 mod ctx;
 mod dedupe;
 pub mod hot_compute;
@@ -20,7 +19,6 @@ mod io;
 pub mod library_hotspot;
 pub mod memory_churn;
 pub mod n_plus_one;
-mod plan;
 mod reach;
 pub mod repeated_call;
 pub mod repeated_io;
@@ -31,9 +29,6 @@ pub mod slow_tests;
 #[cfg(test)]
 mod testkit;
 pub mod waiting;
-
-pub use caveats::caveats;
-pub use plan::plan;
 
 use fa_core::finding::Finding;
 use fa_core::traits::{DetectInput, Detector};
@@ -178,17 +173,6 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_adds_up_the_findings_that_do_not_overlap() {
-        let w = shop();
-        let found = detect(&w.input());
-        let p = plan(&found, &w.profile, &w.graph);
-        assert_eq!(p.findings.len(), 2);
-        close(p.low, found.iter().map(|f| f.estimate.low).sum::<f64>());
-        close(p.high, found.iter().map(|f| f.estimate.high).sum::<f64>().min(1.0 - p.untouchable));
-        assert!(p.high <= 1.0 && p.low <= p.high);
-    }
-
-    #[test]
     fn a_play_the_project_turned_off_is_taken_out_and_the_rest_reordered() {
         let mut w = shop();
         // The counts suggest repeated parameters but do not establish which reads are reusable.
@@ -235,15 +219,11 @@ mod tests {
     }
 
     #[test]
-    fn independent_waits_on_one_call_chain_are_all_reported_and_all_planned() {
+    fn independent_waits_on_one_call_chain_are_all_reported() {
         let w = chain_of_loops(30, 0);
         let found = detect(&w.input());
         assert_eq!(found.len(), 30, "{:?}", found.iter().map(|f| &f.id).collect::<Vec<_>>());
         assert!(found.iter().all(|f| f.detector == "n-plus-one" && f.targets.len() == 1));
-        let p = plan(&found, &w.profile, &w.graph);
-        assert_eq!(p.findings.len(), 30);
-        close(p.low, found.iter().map(|f| f.estimate.low).sum::<f64>());
-        close(p.high, found.iter().map(|f| f.estimate.high).sum::<f64>());
     }
 
     #[test]
@@ -251,14 +231,12 @@ mod tests {
         let w = chain_of_loops(30, 4000);
         let began = std::time::Instant::now();
         let found = detect(&w.input());
-        let planned = plan(&found, &w.profile, &w.graph);
         assert_eq!(found.len(), 30);
-        assert_eq!(planned.findings.len(), 30);
         assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     #[test]
-    fn time_in_a_serializer_below_project_code_is_inside_the_plan() {
+    fn time_in_a_serializer_below_project_code_counts_for_its_caller() {
         // handler has 0.1 s of its own and 6 s of JSON encoding below it, in a 10 s run.
         let mut w = World::new(10.0);
         let handler = w.project(SHOP, "handler", 0.1, 6.1);
@@ -269,10 +247,6 @@ mod tests {
         let found = detect(&w.input());
         assert_eq!(found.len(), 1);
         close(found[0].share, 0.6);
-        let p = plan(&found, &w.profile, &w.graph);
-        close(p.untouchable, 0.39);
-        close(p.low, 0.12);
-        close(p.high, 0.42);
     }
 
     #[test]

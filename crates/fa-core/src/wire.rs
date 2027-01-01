@@ -179,52 +179,6 @@ fn write_preview(value: &Value, max: usize, out: &mut String) {
     }
 }
 
-/// A copy of `value` with every field whose key contains one of `needles` (case-insensitive)
-/// replaced by `"«redacted»"`. Applied before a value is shown to an agent or written to a report.
-pub fn redact(value: &Value, needles: &[String]) -> Value {
-    let needles: Vec<String> = needles.iter().map(|n| n.to_ascii_lowercase()).collect();
-    redact_with(value, &needles)
-}
-
-fn redact_with(value: &Value, needles: &[String]) -> Value {
-    let secret = |key: &str| {
-        let key = key.to_ascii_lowercase();
-        needles.iter().any(|n| !n.is_empty() && key.contains(n.as_str()))
-    };
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(|v| redact_with(v, needles)).collect()),
-        Value::Object(map) if matches!(tag(value), Some("dict") | Some("map")) => {
-            // pairs: the key is the first element of each
-            let pairs = map.get("v").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-            let pairs: Vec<Value> = pairs
-                .iter()
-                .map(|pair| match pair.as_array().map(Vec::as_slice) {
-                    Some([Value::String(k), _]) if secret(k) => {
-                        Value::Array(vec![Value::String(k.clone()), Value::String("«redacted»".into())])
-                    }
-                    Some([k, v]) => Value::Array(vec![k.clone(), redact_with(v, needles)]),
-                    _ => pair.clone(),
-                })
-                .collect();
-            let mut out = map.clone();
-            out.insert("v".into(), Value::Array(pairs));
-            Value::Object(out)
-        }
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    if k != TAG && secret(k) {
-                        (k.clone(), Value::String("«redacted»".into()))
-                    } else {
-                        (k.clone(), redact_with(v, needles))
-                    }
-                })
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,28 +206,5 @@ mod tests {
         assert_eq!(type_name(&json!({"$t": "object", "class": "a.b.Cart", "fields": {}})), "Cart");
         assert!(contains_opaque(&json!([1, {"x": {"$t": "opaque", "class": "socket", "repr": ""}}])));
         assert!(!contains_opaque(&json!([1, {"x": 2}])));
-    }
-
-    #[test]
-    fn secrets_are_masked_by_key() {
-        let v = json!({"user": "ada", "Password": "hunter2", "nested": [{"api_key": "k", "n": 1}]});
-        let r = redact(&v, &["password".into(), "api_key".into()]);
-        assert_eq!(r, json!({"user": "ada", "Password": "«redacted»", "nested": [{"api_key": "«redacted»", "n": 1}]}));
-    }
-
-    #[test]
-    fn a_dict_with_its_own_key_order_reads_and_masks_like_a_dict() {
-        let v = json!({"$t": "dict", "v": [["zeta", 1], ["token", "abc"], ["alpha", [{"password": "x"}]]]});
-        assert_eq!(type_name(&v), "dict");
-        assert_eq!(preview(&v, 80), r#"{"zeta": 1, "token": "abc", "alpha": [{"password": "x"}]}"#);
-        let r = redact(&v, &["token".into(), "password".into()]);
-        assert_eq!(
-            r,
-            json!({"$t": "dict", "v": [["zeta", 1], ["token", "«redacted»"], ["alpha", [{"password": "«redacted»"}]]]})
-        );
-        assert_eq!(
-            preview(&json!({"$t": "shared", "id": 1, "v": [1, {"$t": "ref", "id": 1}]}), 80),
-            "[1, <same as above>]"
-        );
     }
 }

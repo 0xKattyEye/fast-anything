@@ -75,52 +75,6 @@ pub fn mad(xs: &[f64]) -> f64 {
     median(&deviations)
 }
 
-/// A short description of one set of runs.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Summary {
-    /// How many numbers there were.
-    pub n: usize,
-    /// The median.
-    pub median: f64,
-    /// The smallest.
-    pub min: f64,
-    /// The largest.
-    pub max: f64,
-    /// The median absolute deviation (see [`mad`]).
-    pub mad: f64,
-    /// Coefficient of variation: sample standard deviation over the absolute mean. 0.0 when there
-    /// are fewer than two numbers or the mean is zero. A quick "how jumpy are these runs" figure.
-    pub cv: f64,
-}
-
-/// Describe `xs`. An empty list gives a `Summary` of zeros with `n == 0`, so it can always be
-/// stored and shown. A list holding a NaN keeps its `n` and gives NaN for every figure.
-pub fn summarize(xs: &[f64]) -> Summary {
-    if xs.is_empty() {
-        return Summary::default();
-    }
-    let sorted = sorted_copy(xs);
-    if has_nan_at_ends(&sorted) {
-        let n = f64::NAN;
-        return Summary { n: xs.len(), median: n, min: n, max: n, mad: n, cv: n };
-    }
-    let m = mean(xs);
-    let cv = if xs.len() < 2 || m == 0.0 {
-        0.0
-    } else {
-        let var = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (xs.len() - 1) as f64;
-        var.sqrt() / m.abs()
-    };
-    Summary {
-        n: xs.len(),
-        median: median_of_sorted(&sorted),
-        min: sorted[0],
-        max: sorted[sorted.len() - 1],
-        mad: mad(xs),
-        cv,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +160,6 @@ mod tests {
                 sorted.sort_unstable_by(f64::total_cmp);
                 assert!(quantile(&sorted, 0.5).is_nan(), "{xs:?}");
                 assert!(quantile(&sorted, 0.0).is_nan(), "{xs:?}");
-                let s = summarize(&xs);
-                assert_eq!(s.n, 3);
-                assert!(s.median.is_nan() && s.min.is_nan() && s.max.is_nan() && s.mad.is_nan() && s.cv.is_nan());
             }
         }
         // an even count too
@@ -230,29 +181,5 @@ mod tests {
         let wild = [1.00, 1.01, 0.99, 1.02, 90.0];
         assert!(mad(&wild) <= 0.02 + 1e-12);
         assert!(close(mad(&calm), 0.01));
-    }
-
-    #[test]
-    fn a_summary_gives_every_figure() {
-        let s = summarize(&[4.0, 2.0, 8.0, 6.0]);
-        assert_eq!((s.n, s.median, s.min, s.max), (4, 5.0, 2.0, 8.0));
-        assert_eq!(s.mad, 2.0);
-        // mean 5, sample variance (9+1+1+9)/3, sd sqrt(20/3)
-        assert!(close(s.cv, (20.0f64 / 3.0).sqrt() / 5.0));
-    }
-
-    #[test]
-    fn a_summary_of_identical_runs_has_no_spread() {
-        let s = summarize(&[3.0; 6]);
-        assert_eq!((s.mad, s.cv), (0.0, 0.0));
-        assert_eq!((s.min, s.max, s.median), (3.0, 3.0, 3.0));
-    }
-
-    #[test]
-    fn a_summary_of_one_run_or_none_is_safe_to_show() {
-        let one = summarize(&[2.5]);
-        assert_eq!((one.n, one.median, one.cv, one.mad), (1, 2.5, 0.0, 0.0));
-        assert_eq!(summarize(&[]), Summary::default());
-        assert_eq!(summarize(&[]).n, 0);
     }
 }

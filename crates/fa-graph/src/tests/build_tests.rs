@@ -1,9 +1,10 @@
 //! Incremental builds and what they report.
 
+use super::Recorded;
 use super::*;
 use crate::{IndexOptions, build};
 use fa_core::graph::Graph;
-use fa_core::progress::{NoProgress, ProgressEvent, Recorded};
+use fa_core::progress::{NoProgress, ProgressEvent};
 
 fn rebuild(p: &Project, previous: &Graph) -> crate::Built {
     build(p.root(), &IndexOptions::default(), previous, &NoProgress).expect("build")

@@ -13,8 +13,6 @@ pub const MIN_COUNT: u64 = 5;
 /// At least this many calls per different parameter set: below that, the calls are mostly
 /// different from each other and batching (`n-plus-one`) is the better story.
 pub const REPEAT_FACTOR: u64 = 5;
-/// Historical threshold for recognizing a repeated pattern, independent of cache savings.
-pub const SURE_COUNT: u64 = 20;
 /// A batched version still needs a couple of calls, so the saving is never total.
 pub const CALLS_LEFT: u64 = 2;
 /// Parameter counts alone cannot guarantee a positive saving from a cache.

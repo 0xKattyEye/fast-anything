@@ -82,6 +82,7 @@ pub struct ProfileMeta {
     pub clean_usage: Option<CleanUsage>,
 }
 
+#[cfg(test)]
 /// Measures `workload` in `tree`: warm-up runs, `clean_runs` runs without the probe, one run under
 /// the probe, and (with `census`) one run that counts calls of the busiest project functions.
 ///
@@ -96,21 +97,7 @@ pub fn measure(
     opts: &MeasureOptions,
     progress: &dyn Progress,
 ) -> anyhow::Result<Profile> {
-    measure_with_index(project, workload, tree, |_| graph, opts, progress)
-}
-
-/// The additional indexing hook runs after the sampled run, before resolving
-/// anonymous frames and collecting counts. Builds can generate modules that
-/// were absent from the source index and not every emitted module is loaded.
-pub fn measure_with_index<'g>(
-    project: &Project,
-    workload: &Workload,
-    tree: &Path,
-    index: impl FnOnce(&[ProbeReport]) -> Option<&'g Graph>,
-    opts: &MeasureOptions,
-    progress: &dyn Progress,
-) -> anyhow::Result<Profile> {
-    measure_with_observation(project, workload, tree, |run| index(&run.reports), opts, progress)
+    measure_with_observation(project, workload, tree, |_| graph, opts, progress)
 }
 
 /// The indexing hook also receives any OS observations from this same sampled run.

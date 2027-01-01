@@ -301,7 +301,7 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
     let mut problems: Vec<String> = Vec::new();
     // Inherited, then the hermetic defaults, then the adapters' tree variables, then the
     // workload's own, then this run's; the probe's come last. Later wins.
-    let mut plain_env = crate::copies::env(project, &tree);
+    let mut plain_env = crate::exec::tree_env(project, &tree);
     plain_env.extend(workload.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     plain_env.extend(spec.env.iter().cloned());
     let temp = spec.temp.as_ref().filter(|_| !TEMP_NAMES.iter().any(|n| workload.env.contains_key(*n)));
@@ -679,7 +679,7 @@ fn run_check_inner(
     count: bool,
 ) -> anyhow::Result<(CheckRun, Option<testcount::TestCount>)> {
     let tree = std::path::absolute(tree).with_context(|| format!("could not resolve {}", tree.display()))?;
-    let mut env = crate::copies::env(project, &tree);
+    let mut env = crate::exec::tree_env(project, &tree);
     env.push(("CI".to_string(), "1".to_string()));
     // Recent Cargo can redirect intermediate outputs separately from final
     // executables. Keep inferred builds private on both sides of a comparison.
@@ -726,43 +726,6 @@ fn run_check_inner(
     Ok((CheckRun { ok, summary, sample: done.sample }, reported))
 }
 
-/// Prepare the normal workload environment for a disposable instrumented copy.
-/// A separate driver runs from the project root. Reset commands, outputs and the
-/// program itself still use the workload's working directory. Restoring the Git
-/// index here would erase the injected code and the candidate under test.
-pub fn probe_command(
-    project: &Project,
-    tree: &Path,
-    workload: &Workload,
-    driver: Option<&Cmd>,
-    progress: &dyn Progress,
-) -> anyhow::Result<Command> {
-    let (cwd, _) = workload_cwd(tree, workload)?;
-    anyhow::ensure!(cwd.canonicalize()?.starts_with(tree.canonicalize()?), "probe directory escapes checkout");
-    let mut env = crate::copies::env(project, tree);
-    env.extend(workload.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    if !workload.reset.is_empty() || !workload.outputs.is_empty() {
-        let mut problems = Vec::new();
-        prepare(
-            project,
-            tree,
-            &cwd,
-            workload,
-            Hygiene { restore_tracked: false, ..Hygiene::copy() },
-            &env,
-            &skip_folders(&project.links()),
-            workload.timeout.map_or(DEFAULT_TIMEOUT, |s| s.duration()),
-            &mut problems,
-            progress,
-        )?;
-        anyhow::ensure!(problems.is_empty(), "probe preparation failed");
-    }
-    Ok(match driver {
-        Some(cmd) => exec::command(cmd, tree, &env),
-        None => exec::command(&workload.run, &cwd, &env),
-    })
-}
-
 // ---------------------------------------------------------------------------------- hygiene
 
 /// Does to a tree what `hygiene` says, before something is run in it: the same steps a run of
@@ -775,7 +738,7 @@ pub fn tidy(
     progress: &dyn Progress,
 ) -> anyhow::Result<Vec<String>> {
     let tree = std::path::absolute(tree).with_context(|| format!("could not resolve {}", tree.display()))?;
-    let mut env = crate::copies::env(project, &tree);
+    let mut env = crate::exec::tree_env(project, &tree);
     env.extend(workload.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     let (cwd, _) = workload_cwd(&tree, workload)?;
     let timeout = workload.timeout.map_or(DEFAULT_TIMEOUT, |s| s.duration());

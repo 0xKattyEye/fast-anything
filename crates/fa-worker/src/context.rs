@@ -373,11 +373,38 @@ mod tests {
         Graph { files }
     }
 
+    /// What `id` reaches, and the effects of it all, gathered the slow and plain way.
+    fn plain(graph: &Graph, id: &str) -> (Vec<String>, Effects) {
+        let (mut seen, mut all, mut at) = (vec![id.to_string()], Effects::default(), 0);
+        while at < seen.len() {
+            if let Some((_, symbol)) = graph.find(&seen[at]) {
+                let found = symbol.effects.clone();
+                all.io.extend(found.io);
+                all.nondeterministic.extend(found.nondeterministic);
+                all.writes_global.extend(found.writes_global);
+                all.reads_global.extend(found.reads_global);
+                if at == 0 {
+                    all.mutates_params = found.mutates_params;
+                    all.reads_self = found.reads_self;
+                    all.writes_self = found.writes_self;
+                }
+                for to in symbol.calls.iter().filter_map(|call| call.resolved.clone()) {
+                    if !seen.contains(&to) {
+                        seen.push(to);
+                    }
+                }
+            }
+            at += 1;
+        }
+        for list in [&mut all.io, &mut all.nondeterministic, &mut all.writes_global, &mut all.reads_global] {
+            list.sort();
+            list.dedup();
+        }
+        (seen, all)
+    }
+
     fn reference_labels(graph: &Graph, id: &str) -> Vec<&'static str> {
-        effects(&graph.deep_effects(id), true)
-            .into_iter()
-            .filter_map(|(name, present)| present.then_some(name))
-            .collect()
+        effects(&plain(graph, id).1, true).into_iter().filter_map(|(name, present)| present.then_some(name)).collect()
     }
 
     #[test]

@@ -226,6 +226,7 @@ impl Rules {
         }
     }
 
+    #[cfg(test)]
     /// One plain line for the proof: `exactly`, or for example
     /// `floats within 1e-9, lists in any order, ignoring $.created_at`.
     pub fn describe(&self) -> String {
@@ -412,6 +413,7 @@ pub struct ValueDiff {
     pub got: String,
 }
 
+#[cfg(test)]
 /// The first difference between `expected` and `got` under `rules`, or `None` when they are the
 /// same. The rules of the module doc apply: numbers by kind, order and key order, sets as bags,
 /// sharing, and the `ignore` paths on both sides.
@@ -420,6 +422,7 @@ pub fn first_difference(expected: &Value, got: &Value, rules: &Rules) -> Option<
     Walker::new(rules, &ignore).root(expected, got)
 }
 
+#[cfg(test)]
 /// Whether `a` and `b` are the same under `rules`.
 pub fn same(a: &Value, b: &Value, rules: &Rules) -> bool {
     first_difference(a, b, rules).is_none()

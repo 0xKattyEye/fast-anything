@@ -237,9 +237,10 @@ fn explain(p: &mut Page, answer: &Answer, e: &Explanation, details: bool) {
     for line in &e.checks {
         p.say(Tone::Plain, line);
     }
-    if !e.watch.is_empty() {
+    let keep: Vec<&String> = e.finding.iter().map(|f| &f.keep).chain(&e.watch).collect();
+    if !keep.is_empty() {
         p.head("Keep");
-        for line in &e.watch {
+        for line in keep {
             p.say(Tone::Warn, line);
         }
     }

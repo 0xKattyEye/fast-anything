@@ -1,8 +1,8 @@
 use super::*;
+use crate::testkit::Recorded;
 use crate::testkit::{Sandbox, graph, need_python, py, read_in, report_with, write_in};
 use fa_core::config::Config;
 use fa_core::graph::{CallSite, Symbol, SymbolKind};
-use fa_core::progress::Recorded;
 use fa_core::protocol::{ProbeAlloc, ProbeFunction, ProbeImport, ProbeIo};
 use fa_core::{Fault, NoProgress};
 use serde_json::json;

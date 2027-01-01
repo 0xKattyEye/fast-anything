@@ -8,7 +8,6 @@
 //! - [`resolve`] connects imports and calls across files;
 //! - [`build`] does all of that for a project, in parallel, reusing every file whose content hash
 //!   did not change since the previous map;
-//! - [`excerpt`] quotes a symbol's source for a brief;
 //! - [`plant_bugs`] makes small wrong versions of one function, for the referee's control;
 //! - [`diff_trees`] says which functions a candidate changed.
 //!
@@ -58,17 +57,16 @@ mod treediff;
 mod build;
 mod cache;
 mod discover;
-mod excerpt;
 mod resolve;
 
-pub use build::{Built, Contents, IndexReport, build, build_matching};
+pub use build::{Built, Contents, IndexReport};
 pub use cache::{CacheStatus, Scope, build_cached, build_cached_with};
-pub use discover::{IndexOptions, discover};
-pub use excerpt::excerpt;
+pub use discover::IndexOptions;
 pub use facts::is_fact_import;
 pub use mutate::{Mutant, plant_bugs};
-pub use resolve::resolve;
 pub use treediff::{ChangeKind, SymbolChange, TreeDiff, diff_trees};
+#[cfg(test)]
+pub(crate) use {build::build, build::build_matching, discover::discover, resolve::resolve};
 
 use fa_core::graph::FileIndex;
 use fa_core::lang::Language;

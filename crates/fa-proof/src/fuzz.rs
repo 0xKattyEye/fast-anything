@@ -55,6 +55,7 @@ const NEIGHBOURS: f64 = 0.7;
 const NON_ASCII: [&str; 7] =
     ["é", "ß", "İ", "日本", "e\u{301}", "\u{1F600}", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"];
 
+#[cfg(test)]
 /// Generates up to `count` new cases for `target` from the usable recorded ones in `seeds`.
 ///
 /// Only seed cases of that target that can be replayed and made no outside calls are used: a call
