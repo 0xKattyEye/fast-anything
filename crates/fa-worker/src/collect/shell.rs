@@ -446,7 +446,17 @@ mod tests {
     #[test]
     fn a_real_script_is_seen_to_wait() {
         let dir = tempfile::tempdir().unwrap();
-        // Looked up on PATH as the profiled program is. Rust's own Command would take Windows' bash.
+        // The bash.exe that Windows brings starts a Linux system, or installs one: it is never run.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let first = std::env::split_paths(&path).find(|folder| folder.join("bash.exe").is_file());
+        let brought = |folder: &Path| {
+            let folder = folder.to_string_lossy().to_ascii_lowercase();
+            ["system32", "sysnative", "windowsapps"].iter().any(|part| folder.contains(part))
+        };
+        if cfg!(windows) && first.is_none_or(|folder| brought(&folder)) {
+            eprintln!("no bash of its own on PATH, skipping");
+            return;
+        }
         let modern = fa_sys::proc::Command::new("bash", dir.path())
             .args(["-c", "[ -n \"$EPOCHREALTIME\" ]"])
             .run()
