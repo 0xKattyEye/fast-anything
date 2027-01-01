@@ -1,7 +1,8 @@
 //! PowerShell backend: apps run as  pwsh app.ps1  (PowerShell 7+) or  powershell -File app.ps1
 //! (Windows PowerShell 5.1). Read with PowerShell's own parser; profiled through a line put after
 //! each function for one run, which swaps in a wrapper with the same parameters (see
-//! powershell/Bridge.cs).
+//! powershell/Bridge.cs). For that run each statement also gets a mark in front of it, on its own
+//! line, which gives the time of every line and what lines waited for.
 
 use crate::backend::{Profile, Wait, WaitKind};
 use crate::hotspot::{Hotspot, hottest};
