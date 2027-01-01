@@ -56,7 +56,13 @@ function connect(command, args) {
       child.once('exit', () => fail(new Error('The MCP server stopped')));
       send({ id, method, params });
     });
-  return { ask, send, close: () => child.stdin.end() };
+  // The program cannot be deleted while it runs: wait for its end.
+  const close = () =>
+    new Promise((done) => {
+      child.once('exit', done);
+      child.stdin.end();
+    });
+  return { ask, send, close };
 }
 
 try {
@@ -123,7 +129,7 @@ try {
   );
   const explained = await server.ask('tools/call', { name: 'fast_explain', arguments: { focus: '1' } });
   assert.ok(!explained.result.isError, JSON.stringify(explained));
-  server.close();
+  assert.equal(await server.close(), 0, 'the MCP server must end with its input');
   console.log(`${version} · installed from npm archives: commands, find, check and ${tools.length} MCP tools work`);
 } finally {
   rmSync(temp, { force: true, recursive: true, maxRetries: 5 });

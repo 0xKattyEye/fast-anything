@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::answer::{Action, Answer};
 use crate::command::{line, shown, split};
+use crate::engine::{self, Engine};
 use crate::menu::{Item, ask, choose, confirm};
 use crate::options::{self, GOALS, LIMITS, Options};
 use crate::page::Tone;
@@ -14,7 +15,7 @@ use crate::project::{self, Inspection, Request};
 use crate::terminal::{clip, look, width, wrap};
 use crate::vault::Vault;
 use crate::words::{self, percent_1};
-use crate::{cli, engine, findings, problems};
+use crate::{cli, findings, problems};
 
 type Choice = (&'static str, &'static str, &'static str);
 type Job = (&'static str, Options);
@@ -156,12 +157,18 @@ fn what_runs(root: &Path, options: &Options) -> Result<Vec<String>> {
 }
 
 /// Chooses a command to measure from what the project has, or takes a typed one.
-fn workload(root: &Path, scenarios: bool) -> Result<Option<Options>> {
-    let (works, other) = workloads(&project::inspect(root)?, scenarios);
+/// `last` is the typed command of the latest run, offered again.
+fn workload(root: &Path, scenarios: bool, last: Option<&[String]>) -> Result<Option<Options>> {
+    let (mut works, other) = workloads(&project::inspect(root)?, scenarios);
     let intro = match works.is_empty() && other.is_empty() {
         true => quiet("No saved command here. Enter one you normally run in this folder."),
         false => Vec::new(),
     };
+    if let Some(argv) = last {
+        let again = Options::default().with("argv", argv);
+        works.retain(|(_, options)| *options != again);
+        works.insert(0, (Item::new(shown(&argv.join(" ")), "The last run"), again));
+    }
     loop {
         let mut list: Vec<Item> = works.iter().map(|(item, _)| item.clone()).collect();
         if !other.is_empty() {
@@ -169,13 +176,23 @@ fn workload(root: &Path, scenarios: bool) -> Result<Option<Options>> {
         }
         list.push(Item::new("Enter a command", "For example, python main.py"));
         let typed = list.len() - 1;
-        let Some(at) = choose("What should run?", list, Vec::new(), &intro)? else { return Ok(None) };
+        // A list with one entry is no choice.
+        let at = if typed == 0 {
+            println!("{}", intro.join("\n"));
+            0
+        } else {
+            let Some(at) = choose("What should run?", list, Vec::new(), &intro)? else { return Ok(None) };
+            at
+        };
         let options = if at < works.len() {
             works[at].1.clone()
         } else if at == typed {
             let question = "Enter a command that ends by itself and prints the same result every time";
-            let Some(argv) = command_line(question, "Example  python main.py", "")? else { continue };
-            Options::default().with("argv", argv)
+            match command_line(question, "Example  python main.py", "")? {
+                Some(argv) => Options::default().with("argv", argv),
+                None if typed == 0 => return Ok(None),
+                None => continue,
+            }
         } else {
             let list = other.iter().map(|(item, _)| item.clone()).collect();
             let Some(at) = choose("Choose a script that ends by itself", list, Vec::new(), &[])? else { continue };
@@ -199,7 +216,7 @@ fn with_goal(options: Options, goal: &str) -> Options {
     if goal == "speed" { options } else { options.with("goal", goal) }
 }
 
-fn comparison(root: &Path, saved: usize) -> Result<Option<Options>> {
+fn comparison(root: &Path, saved: usize, last: Option<&[String]>) -> Result<Option<Options>> {
     let git = root.ancestors().any(|folder| folder.join(".git").exists());
     let mut kinds: Vec<Choice> = Vec::new();
     if saved > 1 {
@@ -219,7 +236,7 @@ fn comparison(root: &Path, saved: usize) -> Result<Option<Options>> {
     };
     let (kind, Some(base)) = base else { return Ok(None) };
     let Some(goal) = goal()? else { return Ok(None) };
-    let Some(options) = workload(root, true)? else { return Ok(None) };
+    let Some(options) = workload(root, true, last)? else { return Ok(None) };
     let options = with_goal(options.with("base", base), goal);
     Ok(Some(if kind == "commit" { options.with("findCommit", true) } else { options }))
 }
@@ -274,7 +291,9 @@ fn leaks(root: &Path) -> Result<Option<Options>> {
     }
     kinds.push(("manual", "Choose a function", "Node.js or Python"));
     loop {
-        let Some(kind) = pick("What should we repeat?", &kinds, &[])? else { return Ok(None) };
+        let only = kinds.len() == 1;
+        let picked = if only { Some("manual") } else { pick("What should we repeat?", &kinds, &[])? };
+        let Some(kind) = picked else { return Ok(None) };
         let mut options = Options::default().with("leaks", true);
         match kind {
             "service" | "resident" => options.set("scenario", "fast-service.json"),
@@ -283,6 +302,9 @@ fn leaks(root: &Path) -> Result<Option<Options>> {
                     |text: &str| (!text.contains("::")).then(|| "Use file::function, such as app.py::handle.".into());
                 let Some(focus) = ask("Source file and function name", "Example  app.mjs::processRequest", "", wrong)?
                 else {
+                    if only {
+                        return Ok(None);
+                    }
                     continue;
                 };
                 let wrong =
@@ -320,6 +342,8 @@ struct Menu<'a> {
     /// The run that the next command is about.
     session: Option<String>,
     saved: usize,
+    /// The command of the latest run, when it was typed.
+    last: Option<Vec<String>>,
 }
 
 impl Menu<'_> {
@@ -355,10 +379,11 @@ impl Menu<'_> {
             None => Options::default(),
         };
         let root = self.root;
+        let last = self.last.as_deref();
         let find = |options: Option<Options>| options.map(|options| ("find", options));
         Ok(match choice {
-            "find" => find(workload(root, true)?),
-            "resources" => find(workload(root, false)?.map(|o| o.with("resources", true))),
+            "find" => find(workload(root, true, last)?),
+            "resources" => find(workload(root, false, last)?.map(|o| o.with("resources", true))),
             "leaks" => find(leaks(root)?),
             "sizes" => find(sizes()?),
             "service" => {
@@ -376,16 +401,16 @@ impl Menu<'_> {
                     .map(|at| ("explain", session.with("focus", found[at].number.to_string())))
             }
             "check" => goal()?.map(|goal| ("check", with_goal(session, goal))),
-            "compare" => comparison(root, self.saved)?.map(|options| ("compare", options)),
+            "compare" => comparison(root, self.saved, last)?.map(|options| ("compare", options)),
             "limits" => match limits()? {
-                Some(limits) => workload(root, true)?.map(|mut options| {
+                Some(limits) => workload(root, true, last)?.map(|mut options| {
                     options.0.extend(limits.0);
                     ("check", options)
                 }),
                 None => None,
             },
-            "noise" => workload(root, false)?.map(|options| ("check", options.with("noise", true))),
-            "init" => workload(root, false)?.map(|options| ("init", options)),
+            "noise" => workload(root, false, last)?.map(|options| ("check", options.with("noise", true))),
+            "init" => workload(root, false, last)?.map(|options| ("init", options)),
             "report" => Some(("report", session)),
             "all" => Some(("report", Options::default().with("all", true))),
             "plan" => {
@@ -411,7 +436,8 @@ impl Menu<'_> {
 
     fn findings(&self) -> Option<Vec<findings::Finding>> {
         let session = Vault::open(self.root, None).ok()?.load(self.session.as_deref()).ok()?;
-        Some(findings::findings(&engine::read(&session).ok()?).findings).filter(|found| !found.is_empty())
+        let engine = Engine { vault: Vault::open(self.root, None).ok()?, progress: &|_| {} };
+        Some(engine.findings(&session, &engine::read(&session).ok()?).ok()?.findings).filter(|found| !found.is_empty())
     }
 
     /// The first screen. Nothing means that the person wants to leave.
@@ -423,6 +449,7 @@ impl Menu<'_> {
             self.session = ids.first().cloned();
         }
         let command = self.session.as_deref().and_then(|id| vault.load(Some(id)).ok());
+        self.last = command.as_ref().and_then(|s| serde_json::from_value(s.request["argv"].clone()).ok());
         let command = command.and_then(|session| Some(shown(session.scan["command"].as_str()?)));
         let title = command.map_or("What would you like to do?".into(), |command| format!("Last run · {command}"));
         let top = self.findings().and_then(|found| found.into_iter().next());
@@ -528,7 +555,7 @@ pub fn open(folder: &Path) -> Result<i32> {
     let project = root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let saved = Vault::open(&root, None).and_then(|vault| vault.list()).map_or(0, |ids| ids.len());
     header(&root, &project, saved);
-    let mut menu = Menu { root: &root, project, session: None, saved };
+    let mut menu = Menu { root: &root, project, session: None, saved, last: None };
     let mut next: Option<Action> = None;
     loop {
         let job = match next.take() {

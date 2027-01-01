@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use crate::answer::{Answer, Outcome};
 use crate::compare::{proven, table};
 use crate::engine::{Engine, Timer, read};
-use crate::findings::findings;
 use crate::options::Options;
 use crate::page::{Page, Tone};
 use crate::problems::Problem;
@@ -433,11 +432,12 @@ fn function(review: &Review, folder: &Path, w: &Workload, progress: Progress) ->
         options.set("workload", name.as_str());
     }
     let engine = Engine { vault: Vault::open(&tree, Some(&folder.join("runs")))?, progress };
-    let scan = read(&engine.scan(&options)?)?;
+    let session = engine.scan(&options)?;
+    let scan = read(&session)?;
     let mut hot: Vec<_> =
         scan.hot.iter().filter(|h| h.known && h.own > 0.0 && review.changed.contains(&h.symbol.file)).collect();
     hot.sort_by(|a, b| b.own.total_cmp(&a.own));
-    let found = findings(&scan);
+    let found = engine.findings(&session, &scan)?;
     for h in hot.into_iter().take(40) {
         let (first, last) =
             (h.symbol.line, scan.facts(h).map_or(h.symbol.line, |facts| facts.end_line.max(h.symbol.line)));

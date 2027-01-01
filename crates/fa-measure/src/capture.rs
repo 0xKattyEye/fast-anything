@@ -71,7 +71,7 @@ pub fn capture(project: &Project, opts: &CaptureOptions<'_>, progress: &dyn Prog
     }
 
     // 1. the workload
-    progress.detail(&format!("running {} under the recorder", opts.workload.name));
+    progress.detail(&format!("running {} under the recorder", crate::run::named(opts.workload)));
     let probe = ProbeSpec {
         mode: ProbeMode::Capture,
         targets: targets.clone(),

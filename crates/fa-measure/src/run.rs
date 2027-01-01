@@ -296,7 +296,7 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
     let tree = std::path::absolute(spec.tree).with_context(|| format!("could not resolve {}", spec.tree.display()))?;
     std::fs::create_dir_all(&out_dir).with_context(|| format!("could not create {}", out_dir.display()))?;
     clear_stale(&out_dir)?;
-    progress.step(&format!("running {}", workload.name));
+    progress.step(&format!("running {}", named(workload)));
 
     let mut problems: Vec<String> = Vec::new();
     // Inherited, then the hermetic defaults, then the adapters' tree variables, then the
@@ -578,11 +578,14 @@ pub fn workload_failed(run: &Run, workload: &Workload) -> Fault {
     let end = run.output_end(12);
     let end = if end.is_empty() { "it printed nothing".to_string() } else { end };
     let extra = run.problems.first().map(|p| format!(" ({p})")).unwrap_or_default();
-    // A command typed after `--` has no name of its own; the one it is filed under means nothing to a person.
-    let who =
-        if workload.name == "adhoc" { "the command".to_string() } else { format!("the workload `{}`", workload.name) };
+    let who = named(workload);
     Fault::new("workload-failed", format!("{who} {how}{extra}: {end}"))
         .hint(format!("run  {}  by hand first, and fix what it reports", workload.run.display()))
+}
+
+/// A command typed after `--` has no name of its own; the one it is filed under means nothing to a person.
+pub(crate) fn named(workload: &Workload) -> String {
+    if workload.name == "adhoc" { "the command".into() } else { format!("the workload `{}`", workload.name) }
 }
 
 // ---------------------------------------------------------------------------------- checks

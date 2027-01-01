@@ -10,6 +10,8 @@ use crate::words::percent;
 /// Below this part of the run a problem is counted, not listed.
 const SMALL: f64 = 0.02;
 const MOST: usize = 12;
+/// The best possible gain is not told beyond this: there a few milliseconds of noise change it a lot.
+pub const MOST_GAIN: f64 = 10.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Place {
@@ -64,7 +66,7 @@ pub struct Finding {
     pub place: Option<Place>,
     pub share: f64,
     pub seconds: f64,
-    /// The most the whole run could speed up if this cost nothing.
+    /// The most the whole run could speed up if this cost nothing. 10 means 10 or more.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub up_to: Option<f64>,
     pub certainty: Certainty,
@@ -348,7 +350,7 @@ pub fn findings(scan: &Scan) -> Findings {
     for (at, row) in rows.iter_mut().enumerate() {
         row.number = at + 1;
         row.seconds = row.share * scan.seconds;
-        row.up_to = (row.share < 0.99).then_some(1.0 / (1.0 - row.share));
+        row.up_to = Some((1.0 / (1.0 - row.share).max(0.01)).min(MOST_GAIN));
     }
     Findings {
         summary: summary(scan, &rows),

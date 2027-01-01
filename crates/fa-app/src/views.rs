@@ -5,7 +5,7 @@ use crate::answer::Answer;
 use crate::cause::output_warnings;
 use crate::check::{Attempt, Same, Speed, Timing};
 use crate::command::{argument, shown};
-use crate::findings::{Certainty, Explanation, Finding};
+use crate::findings::{Certainty, Explanation, Finding, MOST_GAIN};
 use crate::limits;
 use crate::page::{Block, Page, Problem, Row, Tone};
 use crate::scan::Scan;
@@ -179,8 +179,8 @@ fn explain(p: &mut Page, answer: &Answer, e: &Explanation, details: bool) {
         p.say(Tone::Quiet, spot(f));
         p.fact_in(Tone::Bad, "Costs", format!("{}, {} of the run", seconds(f.seconds), percent_1(f.share)));
         if let Some(most) = f.up_to {
-            let most = if most < 10.0 { format!("{most:.1}") } else { format!("{most:.0}") };
-            p.fact("At best", format!("the whole run gets about {most}× faster"));
+            let most = if most < MOST_GAIN { format!("about {most:.1}×") } else { "10× or more".into() };
+            p.fact("At best", format!("the whole run gets {most} faster"));
         }
         p.fact("Cause", &f.label);
         let tone = if f.certainty == Certainty::Unknown { Tone::Warn } else { Tone::Plain };

@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::answer::{Action, Answer, Outcome, Past, Support, Tool};
 use crate::check::{self, Attempt, Same, Speed, drop_empty};
-use crate::findings::{explain, findings};
+use crate::findings::{Findings, explain, findings};
 use crate::languages::{self, LANGUAGES};
 use crate::lock::Writer;
 use crate::options::{self, Options, WORKLOAD};
@@ -135,11 +135,17 @@ impl Engine<'_> {
         Ok(answer)
     }
 
+    /// The problems of a saved run, with the causes its code shows.
+    pub fn findings(&self, session: &Session, scan: &Scan) -> Result<Findings> {
+        let mut found = findings(scan);
+        code::quote(&mut found, scan, &self.vault.dir(&session.id)?.join("base"));
+        Ok(found)
+    }
+
     /// What a saved run found, ready to show.
     pub fn found(&self, session: &Session) -> Result<Answer> {
         let scan = read(session)?;
-        let mut found = findings(&scan);
-        code::quote(&mut found, &scan, &self.vault.dir(&session.id)?.join("base"));
+        let found = self.findings(session, &scan)?;
         let here = || Options::default().with("session", session.id.as_str());
         let mut next = Vec::new();
         if let Some(top) = found.findings.first() {

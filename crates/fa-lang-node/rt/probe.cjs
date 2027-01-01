@@ -94,7 +94,7 @@ function start() {
   // Loaders such as tsx keep the .ts URL while collapsing many methods onto
   // the same generated line. Resolve the column in the loader's in-memory
   // map. Only accept coordinates in this exact module. Emitted .js files
-  // are handled separately by the coordinator after builds.
+  // are handled separately by the app after builds.
   const sourceMaps = new Map();
   const laidOut = new Map(); // modules that got their lines back (layout.cjs), by file
   const layout = (file, text, lead) => {

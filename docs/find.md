@@ -17,6 +17,8 @@ fast find -- node bench.mjs
 | Serial waits, Await inside a loop | Waits that may be able to overlap |
 | Polling, Idle wait, Waiting | Time spent sleeping or waiting |
 | Lock wait | Waiting for a lock |
+| Built again each time | An object such as a formatter or a pattern is made for every item |
+| Top level | Time spent in a file outside any function |
 | Startup, Loading modules | Slow imports and start-up |
 | Allocations, Garbage collection | Many short-lived objects |
 | Starting and ending the runtime | The command is very short, so give it more work |

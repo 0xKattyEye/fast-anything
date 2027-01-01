@@ -52,7 +52,8 @@ A big update. Fast Anything now finds and explains slow code and checks your edi
 ### Fixes
 
 - A made-up input that both versions fail on no longer counts as a changed result.
-- Import time no longer includes the work a module does at its top level.
+- Import time no longer includes the work a module does at its top level. Slow code outside functions is named by its file and line.
+- Shares and the best possible gain are measured against the real run time, not one that includes a slower start under the probe.
 - A timer set inside a library, such as a database driver, is no longer read as a pause of your program.
 
 ### Upgrade

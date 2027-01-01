@@ -109,7 +109,7 @@ pub fn measure_with_observation<'g>(
     opts: &MeasureOptions,
     progress: &dyn Progress,
 ) -> anyhow::Result<Profile> {
-    progress.step(&format!("measuring {}", workload.name));
+    progress.step(&format!("measuring {}", crate::run::named(workload)));
     let started_ms = fa_core::now_ms();
     let (id, dir) = fresh_run_dir(project, started_ms)?;
     let (commit, dirty) = if opts.commit { git_state(tree) } else { (None, false) };
