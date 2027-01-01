@@ -1,6 +1,0 @@
-[[workload]]
-name = "encoded-length"
-run = ["./length"]
-
-[checks]
-build = ["mojo", "build", "length.mojo", "-o", "length"]

@@ -1,142 +1,38 @@
-# Language support
+# Languages
 
-Run `fast languages --json` to check this build. The `support` object lists integrated replay, automatic call probes, function profilers and recognized source families separately. A file extension identifies potential source code. Run `doctor` to check the local tools and inspect the evidence on the actual run.
+What `find` can say depends on the language. `fast languages` shows this on your computer, and whether each program is installed. `fast languages go` shows one.
 
-| Level returned by scan | What is measured                                                  | What verification covers                                                                                                                 |
-| ---------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `replay`               | Python and Node.js JavaScript or TypeScript with supported probes | Recorded and generated calls, observed writes, project checks, stable output, declared files, state, peak memory and timing              |
-| `profile`              | Named functions from a bundled profiler or a custom collector  | Project checks, stable output, declared files, state, peak memory and timing. A validated `callReplay` can add an independent call check |
-| `workload`             | Any runnable command, including an unknown runtime                | The same whole-program checks, with optional `callReplay`. A listed file alone gives no function timing                                  |
+## Complete: function, line, cause and waits
 
-A profiler can be absent, have no usable samples or require a specific project layout. Check `scan.level`, `scan.notes` and `scan.callReplay`. A trial's `result.replay` identifies the cases actually checked. Read [call replay](call-replay.md) for examples, storage and constraints.
+Python, JavaScript and TypeScript (Node.js). `check` can also repeat single function calls on both versions, see [check](check.md#repeated-calls).
 
-## Automatic probes and explicit drivers
+## Functions: the time of each function
 
-Use `fast languages --language rust`, `--language .cs` or `--language Card.vue` to check one entry. Use `languages --details` for the complete table. PATH matches indicate a potential launcher. They cannot establish that the project builds, its dependencies resolve or its workload reaches an eligible function.
+| Language | Needs |
+|---|---|
+| Ruby, PHP | the interpreter |
+| Java | a JDK with Flight Recorder (`jfr`) |
+| Kotlin | a Gradle application and a JDK with `jfr`. Android is not covered |
+| Go | `go` |
+| Rust | `rustc`, `cargo` |
+| C, C++ | `clang`, `gcc` or `cl` |
+| CUDA | `nvcc` and a compatible GPU. Times the host functions only |
+| Swift | a SwiftPM program or a supported Xcode scheme |
+| C# | `dotnet run` with an SDK project. The first run fetches two packages from NuGet |
+| R | `Rscript` |
+| PowerShell | `pwsh` or `powershell` |
+| Lua | a Lua 5.3 or later script run directly |
+| Scala | a JDK with `jfr` |
+| Dart | a script on the Dart VM whose `main` returns |
+| Shell | Bash 5 or later |
+| Blood | a Blood package with Clang 16 or later |
 
-The integrated engines for Python, JavaScript and TypeScript include call sampling, write checks and generated inputs. Additional probes work on supported declarations reached by the original workload. They compare return values and represented arguments, without the integrated write trace. Use `--calls` to require them and `--whole` to disable them.
+## Command: the whole command only
 
-| Source family                               | Supported route                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rust                                        | [Typed functions and methods](calls-native.md), with the project's own structs, and [membership edits](calls-collections.md)                                                                                                                                                                                                                                                              |
-| Go                                          | [Typed functions and methods](calls-native.md), with the package's own structs, private fields included, maps, pointers and error results, and [membership edits](calls-collections.md). Generic functions, channels, functions and interface values stay in the full workload                                                                                                            |
-| Java and Kotlin                             | [Methods of a class, static and top-level functions](calls-managed.md)                                                                                                                                                                                                                                                                                                                    |
-| C#                                          | [Static and top-level methods](calls-managed.md), plus instance methods and methods over the project's own classes, records, structs, enums, tuples, lists, sets and dictionaries, private state included. Generic, virtual and async methods, delegates and values of a derived type stay in the full workload                                                                           |
-| F# and Visual Basic                         | [Typed .NET functions](calls-dotnet.md)                                                                                                                                                                                                                                                                                                                                                   |
-| Ruby                                        | [Script probes](calls-scripting.md) for top-level methods and methods of classes, with the program's own objects, structs, hashes, sets, symbols and floats. Methods that take a block, call `super` or rescue as a whole stay in the full workload                                                                                                                                       |
-| PHP                                         | [Script probes](calls-scripting.md) for functions and methods of classes, static or not, with the program's own objects, private state included, enums, keyed arrays and floats, in one namespace. Closures, generators and variadic or default parameters stay in the full workload                                                                                                      |
-| PowerShell                                  | [Script probes](calls-scripting.md) for top-level functions, with hashtables, ordered dictionaries, custom objects and doubles. Advanced functions and class methods stay in the full workload                                                                                                                                                                                            |
-| Perl, Lua, Luau and Tcl                     | [Dynamic runtimes](calls-dynamic.md)                                                                                                                                                                                                                                                                                                                                                      |
-| C, C++, Objective-C and CUDA                | Free functions with numbers, text, enums, the project's own structs (also from the headers a file includes), a pointer with its length, one value behind a pointer and, in C++, `std::vector`, `std::array`, `std::span` and `std::string` at any depth. Methods, templates, classes with private data and structs that hold pointers stay in the full workload, as does device execution |
-| Zig, Fortran, Nim and Pascal                | [Scalar and array probes](calls-scientific.md)                                                                                                                                                                                                                                                                                                                                            |
-| D, Odin and V                               | [Systems probes](calls-systems.md)                                                                                                                                                                                                                                                                                                                                                        |
-| Blood                                       | Functions that need no service and cannot fail, with numbers, text, options, lists and the file's own structs that derive `std.Json`. Functions with `needs`, `fails` or type parameters stay in the full workload                                                                                                                                                                        |
-| Clojure, Erlang, Elixir, Haxe and Gleam     | [Runtime-specific signatures](calls-functional.md)                                                                                                                                                                                                                                                                                                                                        |
-| Racket, Scheme and Common Lisp              | [Numeric procedures and lists](calls-lisps.md)                                                                                                                                                                                                                                                                                                                                            |
-| Swift                                       | Functions at file scope and methods of the structs, classes and enums the file declares, with their stored fields, private ones included. Values are built again through the type's own initializer. Dictionaries keyed by `String` or `Int`, sets and arrays of them work. Generic types, subclasses, lazy or observed properties and optional arguments are left out                    |
-| Dart, Scala, Groovy and GDScript            | Dart: functions and methods, with the file's plain classes. Scala: object and case class methods, with case classes, text and decimals. GDScript uses Godot 4 headless scripts                                                                                                                                                                                                            |
-| R                                           | Top-level functions, with vectors, lists, data frames, factors and matrices as arguments and results. The types seen at the first call settle what JSON cannot say                                                                                                                                                                                                                        |
-| Julia and shell                             | Selected top-level definitions. Shell probes observe exit status and stdout with string arguments                                                                                                                                                                                                                                                                                         |
-| Haskell, OCaml and Crystal                  | Monomorphic typed functions, typed top-level `let` declarations and typed Crystal definitions respectively. Use GHC, ocamlc or Crystal                                                                                                                                                                                                                                                    |
-| Vue and Svelte | [Synchronous JS and TS functions](calls-components.md) in eligible scripts reached during server-side rendering on Node. A focused probe can check the original component function. CPU samples can still point to the compiled JavaScript, even with source maps enabled. |
-| SQL and WebAssembly                         | Working [SQL query](../examples/v4-driver) and [WebAssembly export](calls-wasm.md) drivers                                                                                                                                                                                                                                                                                                |
-| Windows Batch and x86-64 Assembly           | [Parcel classification and flag counting](calls-command.md) using individual command inputs                                                                                                                                                                                                                                                                                               |
-| CSS                                         | [Computed layout at four viewport widths](calls-css.md) in a local browser                                                                                                                                                                                                                                                                                                                |
-| Solidity                                    | [Pure contract function](calls-solidity.md) on an in-memory EVM                                                                                                                                                                                                                                                                                                                           |
-| Elm and JVM assembly                        | [Elm ports](calls-elm.md) and [Jasmin bytecode](calls-jvm.md) with local hosts                                                                                                                                                                                                                                                                                                            |
-| COBOL                                       | [Per-order invoice charges](calls-cobol.md) built with GnuCOBOL                                                                                                                                                                                                                                                                                                                           |
-| VHDL and SystemVerilog                      | [Simulator test vectors](calls-hdl.md) using GHDL and Icarus Verilog                                                                                                                                                                                                                                                                                                                      |
-| Mojo                                        | [UTF-8 input cases](calls-mojo.md) for a compiled command                                                                                                                                                                                                                                                                                                                                 |
-| Any other language or unsupported signature | [Stdin cases or a local driver](call-replay.md), an optional custom profile and the ordinary command                                                                                                                                                                                                                                                                                      |
+Zig, Luau, Julia, Elixir, Erlang, Haskell, OCaml, Clojure, F#, Visual Basic, Perl, Batch, Fortran, Nim, Groovy, Crystal, Objective-C, D, Odin, Pascal, GDScript, Solidity, SQL, CSS, Vue, Svelte, Assembly, WebAssembly, JVM, COBOL, Racket, Scheme, Lisp, Haxe, V, Tcl, Gleam, Elm, VHDL, Verilog and Mojo.
 
-The registry lists 62 source families. The 21 entries with `profile: "builtin"` have function timing for supported commands. Vue and Svelte use `profile: "node"` for generated JavaScript. The other 39 use `profile: "custom"` for external function data. These flags describe available integrations. Check the actual scan for measured time. Three families have integrated replay and 47 have probes for compatible declarations. The other 12 have an example driver or a set of stdin cases. Run `languages --language NAME` for the relevant command when an example is available. The examples require the toolchain and dependencies in their own guides.
+For Vue and Svelte, the JavaScript generated from the components is timed. Any other program can be measured as a command too.
 
-Language support is independent of automatic edits. Use `plan` to inspect recognized edits and `prepare` to try an application-specific change.
+## Compiled programs
 
-See [TypeScript projects](typescript.md) for compiled NodeNext applications, workspace links, benchmarks and loader support.
-
-## Commands to try
-
-Pass the command after `fast scan --`. Use each application's usual working directory.
-
-| Language               | Example                                                       | Constraints                                                                                                                                                                                                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Python                 | `python app.py`                                               | Importable named functions for replay                                                                                                                                                                                                                                                                                             |
-| JavaScript, TypeScript | `node src/main.ts`                                            | Node loader and supported syntax for replay. Bun and Deno can use the additional profiler                                                                                                                                                                                                                                         |
-| Ruby                   | `ruby main.rb`                                                | Local Ruby runtime. The code map names slow patterns                                                                                                                                                                                                                                                                              |
-| PHP                    | `php main.php`                                                | PHP CLI. The code map names slow patterns                                                                                                                                                                                                                                                                                         |
-| Go                     | `go run .`                                                    | Use a module. Separate build and execution for precise benchmarks. The build runs outside the timer and the code map names slow patterns                                                                                                                                                                                          |
-| Java                   | `java Main.java`                                              | A JDK is required. Maven and Gradle project layouts are also recognized. The code map names slow patterns and methods of a class are replayed                                                                                                                                                                                     |
-| Kotlin                 | `gradle run`                                                  | JVM Gradle project. A JDK and Gradle are required. A plain `gradle run` of a single project is installed first, so the timer holds the program and not Gradle. The code map names slow patterns and methods of a class are replayed                                                                                               |
-| C                      | `clang -O2 main.c` or `cl /O2 main.c`                         | Direct compilation of an executable with GCC, Clang or, from a Developer Command Prompt, Microsoft's `cl`. The build runs outside the timer and the code map names slow patterns                                                                                                                                                  |
-| C++                    | `clang++ -O2 mix.cpp` or `cl /O2 /EHsc mix.cpp`               | Use a compiler compatible with the project's standard library                                                                                                                                                                                                                                                                     |
-| C#                     | `dotnet run -c Release`                                       | Use a .csproj and .NET SDK 8+. The profiling helper needs Roslyn and TraceEvent from NuGet on first use. The build runs outside the timer and the built program is timed directly, unless a launch profile shapes the run. The code map names slow patterns. File-based execution can fall back to workload mode                                                                                           |
-| CUDA                   | `nvcc -O2 app.cu`                                             | Host functions only: the profile, the code map and call replay read them as C++, and kernels run on the device as they are. Requires the CUDA toolkit and a compatible machine                                                                                                                                                    |
-| Swift                  | `swift run -c release Product`                                | Supported SwiftPM layout and toolchain. Single files can use `swiftc`. `swift run` is built first so the timer holds the program alone. The code map names slow patterns                                                                                                                                                          |
-| R                      | `Rscript main.R`                                              | Rscript on PATH. The code map names slow patterns                                                                                                                                                                                                                                                                                 |
-| PowerShell             | `pwsh -NoProfile -File main.ps1`                              | PowerShell or Windows PowerShell. The code map names slow patterns                                                                                                                                                                                                                                                                |
-| Rust                   | `cargo run --release`                                         | Functions are timed on Windows, Linux and macOS, for `cargo run`, a program under `target/` and the program a `rustc` build command writes. The build runs outside the timer. The code map names slow patterns. Free functions and methods replay with the project's own structs, unit enums, options, tuples and results         |
-| Blood                  | `blood run`                                                   | Blood 0.0.22 or newer, with the Clang 16+ it builds with. A package's program is built outside the timer. Functions are timed with `blood profile` on Linux and macOS, and by sampling the program from outside on Windows, where Blood has no profiler. The code map names slow patterns. A single `.blood` file runs as a whole |
-| Dart                   | `dart run`                                                    | Functions are timed with the Dart VM's profiler, which runs a short program a few times to collect enough samples. Let `main` return: `exit()` leaves no profile. The code map names slow patterns and methods of a class are replayed                                                                                            |
-| Scala                  | `scala run app.scala`, or `java` on a build of `.scala` files | Functions are timed with Java Flight Recorder (a JDK with `jfr`). Compile in `checks.build` to keep it outside the timer. The code map names slow patterns and case classes are replayed                                                                                                                                          |
-| Lua                    | `lua app.lua`                                                 | Lua 5.3 or newer. Functions are timed, the code map names slow patterns and methods are replayed                                                                                                                                                                                                                                  |
-| Shell                  | `bash script.sh`                                              | Functions are timed with Bash 5 tracing. The code map names slow patterns. Replay covers functions of their positional parameters                                                                                                                                                                                                 |
-| Julia and Elixir       | `julia main.jl`, `elixir main.exs`                            | Eligible functions can add replay. A custom collector can supply timings                                                                                                                                                                                                                                                          |
-| Unknown language       | `your-runtime input.ext`                                      | Use `--whole` and select a text file with `--focus input.ext`                                                                                                                                                                                                                                                                     |
-
-The clean run must complete and provide observable behavior. Print a deterministic result or checksum, declare output files via `outputs`, or supply `state` commands. A process that only exits successfully provides insufficient evidence for a whole-workload win. A new file the run leaves behind must be listed in `outputs`. Build folders the project's own `.gitignore` covers, such as `.gradle/`, `build/`, `bin/` and `obj/`, are not counted. Arbitrary external effects are not monitored in this mode. Work against disposable services and fixtures.
-
-## Build separately
-
-For a direct compiler invocation the runner compiles an executable in the private tree and times that executable. For build systems, commands like `cargo run` and `go run` include launcher overhead. To separate them, use a project configuration and a distinct profiling command.
-
-```toml
-[[workload]]
-name = "catalog"
-run = ["./catalog.exe"]
-profile = ["go", "run", "."]
-warmup = 1
-
-[checks]
-build = ["go", "build", "-o", "catalog.exe", "."]
-test = ["go", "test", "./..."]
-```
-
-```sh
-fast scan --calls --focus main.go::unique
-fast plan --native
-fast prepare --native --focus main.go::unique
-```
-
-The optional `profile` array names the command for function attribution. The configuration's `run` command remains the timed executable. A CLI `--profile-command` takes precedence. The extra command is skipped under `--whole`.
-
-The same configuration works with an arbitrary compiler, interpreter, test suite or benchmark harness. The executable and profiler should exercise the same data and code path. Avoid hard-coded paths back to the original checkout.
-
-## Add a function profiler without changing the engine
-
-Use `--profile-command '["@json","python","collect.py"]'` or the corresponding MCP `profileCommand` array. The executable runs in the private baseline tree. Its standard input contains `{"version":1,"workload":{...}}`. It should profile the declared workload and return a single JSON object to stdout. Log diagnostics on stderr. The response is limited to 4 MiB and 5,000 functions.
-
-An example response has this shape.
-
-```json
-{
-  "functions": [
-    {
-      "file": "src/main.lua",
-      "name": "reduce",
-      "line": 12,
-      "self": 0.41,
-      "total": 0.53,
-      "calls": 240,
-      "share": 0.32,
-      "portable": true
-    }
-  ]
-}
-```
-
-Use seconds for `self` and `total` and a fraction for `share`. Required fields are the path, name and self time. The engine can derive the share from clean time when absent. Set `portable` only when a computation is self-contained. Unrecognized or protected paths are excluded from candidates. This interface cannot dictate a winner, control the judge or claim per-call replay.
-
-## Pick an output language
-
-`--native` keeps the source language. `--port` ranks a short list of alternative toolchains. `--target NAME` can also request one of the source families in `languages --json` or a custom language described in [the agent guide](agents.md). Some names are file-format families such as SQL, CSS or WebAssembly. Their execution steps are project-specific. Automatic generation exists for a small set of matching patterns. Use `prepare` to obtain a workspace and supply missing integrations yourself or through an agent. The validator requires an actual target source and a reproducible build or syntax check before accepting a port.
+Build before you measure, or let Fast Anything do it. A `cargo run` or `go run` command is understood. For other compilers set `build` under `[checks]` in [fast.toml](configuration.md), so an edit to the sources reaches the program. If a program was already built before it was measured, `check` asks you to set this.

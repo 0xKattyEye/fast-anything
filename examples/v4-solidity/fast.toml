@@ -1,9 +1,0 @@
-[[workload]]
-name = "tiles"
-run = ["node", "check.mjs"]
-
-[checks]
-test = ["node", "check.mjs", "--test"]
-
-[proof]
-runs = 5

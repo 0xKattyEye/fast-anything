@@ -1,8 +1,68 @@
 # Changelog
 
+## 4.5.1
+
+A big update. Fast Anything now finds and explains slow code and checks your edit. It no longer edits code. See the [upgrade guide](docs/upgrading.md) and the [contributors](CONTRIBUTORS.md).
+
+### New way of working
+
+- Four functions, the same on the command line and as MCP tools: `find`, `explain`, `compare` and `check`. You or your agent edit the code.
+- One Rust program, `fast`. npm only installs it and starts it. `fast` and `fast-anything` are both command names.
+- `fast` alone opens a menu. `report`, `history`, `init`, `languages`, `doctor`, `mcp` and `pr` are there too.
+
+### Find
+
+- One problem for each cause, with its line, share of the run, evidence, what to try and what must stay the same. Each says whether the cause was measured, read from the code or unknown.
+- Waiting is named as such: polling, lock waits, idle pauses, serial waits and repeated reads.
+- Searches through a list and lists matched one by one are named. Idea and case for the matching by Jaikishan Bagul (ProNoob-Dev) in #267.
+- Three language levels: complete, functions only, whole command. `fast languages` lists them.
+- Options for resources, allocations, input sizes (`--sizes`), memory leaks (`--leaks`) and local services (`--scenario`).
+
+### Explain
+
+- Line, cause, callers and callees, time lost, best possible gain and how sure it is.
+- When a heavy computation in an interpreted language takes half the run or more, it can ask whether to prepare a port to Rust. It never does it.
+
+### Check
+
+- Compares your files with the copy that `find` measured, in private copies, with the runs taken in turns. Answers whether it is faster and whether the result is the same.
+- For Python, JavaScript and TypeScript it can repeat single calls, and says how many planted errors those calls caught, with a warning when they missed some. Reported by FelicioX in #265, proposed by Guailoudou in #266.
+- Also limits (`--max-time`, `--max-memory` and more), a check plan (`--plan`) and noise (`--noise`).
+
+### Compare
+
+- Compare saved runs function by function, or two versions with `--base`.
+- `--find-commit` names the commit that slowed the command.
+
+### For agents
+
+- Four MCP tools replace the earlier catalog. Answers carry an `outcome` of `found`, `passed`, `failed`, `unclear`, `needs-input` or `error`.
+- One short skill, `fast-anything`, replaces the five skills.
+
+### Removed
+
+- Automatic optimization, ports to other languages, apply and undo, and file-size measurement. Run `undo` with 4.5.0 before upgrading if you want to take an applied change back.
+- The TypeScript engine, the older examples and the older documentation pages.
+
+### Faster and lighter
+
+- The npm package no longer brings JavaScript libraries. It installs one program for your system.
+- A private copy is no longer read again, file by file, after each run. Investigated by maralski in #263 and #264.
+
+### Fixes
+
+- A made-up input that both versions fail on no longer counts as a changed result.
+- Import time no longer includes the work a module does at its top level.
+- A timer set inside a library, such as a database driver, is no longer read as a pause of your program.
+
+### Upgrade
+
+- Old command names say what replaced them. In `fast-checks.json`, remove checks of kind `size`. `.github/fast-anything.json` stays valid.
+- Run `fast mcp --config json` again and update your agent's settings.
+
 ## 4.5.0
 
-See the [upgrade guide](docs/migrating-from-v4.md), [agent setup](docs/agents.md) and [contributor credits](CONTRIBUTORS.md).
+See [agent setup](docs/agents.md) and [contributor credits](CONTRIBUTORS.md).
 
 ### Profiling and diagnosis
 
