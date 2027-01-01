@@ -3,10 +3,12 @@
 //! (no tools to install), and reads the sources with Roslyn. A small helper
 //! (src/csharp/Program.cs) is built once per machine.
 
-use crate::backend::Profile;
+mod waits;
+
+use crate::backend::{Profile, Wait, WaitKind};
 use crate::called::Called;
 use crate::hotspot::Param;
-use crate::hotspot::{Hotspot, credit};
+use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
 use crate::util::{self, combined, output, tail};
@@ -18,6 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use waits::{Seen, Tally, Trace};
 
 const TOOLS_PROJECT: &str = include_str!("csharp/Tools.csproj");
 const TOOLS_PROGRAM: &str = include_str!("csharp/Program.cs");
@@ -244,13 +247,6 @@ struct Method {
     params: Vec<Param>,
     blockers: Vec<String>,
     calls: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Stack {
-    thread: i64,
-    frames: Vec<String>,
-    count: u64,
 }
 
 /// The project file and those of the projects it is built with, also through each other. In a real program
@@ -549,7 +545,9 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             .env("DOTNET_EventPipeOutputStreaming", "1")
             .env(
                 "DOTNET_EventPipeConfig",
-                "Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:0x4c14fccbd:5",
+                // the last one tells when an await waits, and for which task
+                "Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:0x4c14fccbd:5,\
+                 System.Threading.Tasks.TplEventSource:0x3:5",
             )
             .env(DISABLE_ENV, "1")
             .stdin(Stdio::null()),
@@ -574,7 +572,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     );
     let stacks_path = ctx.fast.join("cs-stacks.json");
     helper(ctx, dotnet, "trace", &trace_dir, &stacks_path)?;
-    let stacks: Vec<Stack> = serde_json::from_str(&fs::read_to_string(&stacks_path)?).context("reading the samples")?;
+    let trace: Trace = serde_json::from_str(&fs::read_to_string(&stacks_path)?).context("reading the samples")?;
     let _ = fs::remove_dir_all(&trace_dir);
 
     let proj = run.csproj(&ctx.root)?;
@@ -585,7 +583,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     }
     // each distinct frame once: an overload is picked by comparing parameter lists
     let mut frames = HashMap::<&str, Option<usize>>::new();
-    for f in stacks.iter().flat_map(|s| &s.frames) {
+    for f in trace.stacks.iter().flat_map(|s| &s.frames) {
         frames.entry(f.as_str()).or_insert_with(|| {
             let plain = without_generics(f);
             let same_name = split_frame(&plain).and_then(|k| by_name.get(&k))?;
@@ -593,37 +591,23 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         });
     }
     let resolve = |f: &str| frames.get(f).copied().flatten();
-    // threads that ran the app's own code; the runtime's idle threads don't count, nor do samples of a thread
-    // that was waiting (a Main blocked on a task, a thread-pool worker with nothing to do)
-    let app_threads: HashSet<i64> =
-        stacks.iter().filter(|s| s.frames.iter().any(|f| resolve(f).is_some())).map(|s| s.thread).collect();
-    let (mut total, mut own, mut incl) = (0u64, HashMap::<usize, u64>::new(), HashMap::<usize, u64>::new());
-    let mut libraries = HashMap::<String, u64>::new();
-    for s in stacks.iter().filter(|s| app_threads.contains(&s.thread) && !idle(&s.frames)) {
-        total += s.count;
-        // library work that only code which can't be ported leads to (Main, async methods, I/O): porting won't
-        // touch it, so the ranking alone can't say where the time went
-        let ported_from = |f: &String| resolve(f).is_some_and(|i| methods[i].blockers.is_empty());
-        if resolve(&s.frames[0]).is_none() && !s.frames.iter().any(ported_from) {
-            *libraries.entry(library(&s.frames[0])).or_default() += s.count;
-        }
-        // A sample that stopped inside a library (List.Contains, a LINQ operator) is the cost of the app's
-        // method that called it. Counting only samples that stopped in the method's own instructions ranked
-        // a loop over a list at under 1% of a run it filled.
-        credit(s.frames.iter().map(|f| resolve(f)), s.count, &mut own, &mut incl);
-    }
-    if total == 0 {
+    let seen = read_stacks(&trace, &methods, resolve);
+    let Tally { own, total: incl, lines, waits: waited, busy } = waits::tally(&trace.ticks, &seen, wall);
+    if incl.is_empty() {
         // say where the time went instead
-        let mut seen = HashMap::<String, u64>::new();
-        let busy: Vec<&Stack> = stacks.iter().filter(|s| !idle(&s.frames)).collect();
-        for s in &busy {
-            *seen.entry(library(&s.frames[0])).or_default() += s.count;
+        let mut seen = HashMap::<String, f64>::new();
+        for tick in &trace.ticks {
+            for (_, s) in &tick.samples {
+                let stack = &trace.stacks[*s];
+                if !stack.awaited && !idle(&stack.frames) {
+                    *seen.entry(library(&stack.frames[0])).or_default() += tick.weight;
+                }
+            }
         }
-        let all: u64 = busy.iter().map(|s| s.count).sum();
-        let mut seen: Vec<(String, u64)> = seen.into_iter().collect();
-        seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let top: Vec<String> =
-            seen.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", *n as f64 / all.max(1) as f64 * 100.0)).collect();
+        let all: f64 = seen.values().sum();
+        let mut seen: Vec<(String, f64)> = seen.into_iter().collect();
+        seen.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top: Vec<String> = seen.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", n / all * 100.0)).collect();
         bail!(
             "no samples landed in the app's own methods (top-level statements don't count: move the work into a method){}{}",
             if duration.is_some() {
@@ -634,16 +618,29 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             if top.is_empty() { String::new() } else { format!("\nThe time went to: {}", top.join(", ")) }
         );
     }
+    // library work that only code which can't be ported leads to (Main, async methods, I/O): porting won't
+    // touch it, so the ranking alone can't say where the time went
+    let mut libraries = HashMap::<String, f64>::new();
+    // what the runtime does to start the app is not work of the app's
+    let of_app = |s: &&usize| !seen[**s].app.is_empty();
+    let total: f64 = busy.iter().filter(|b| of_app(&b.0)).map(|b| b.1).sum();
+    for (&s, seconds) in busy.iter().filter(|b| of_app(&b.0)) {
+        let frames = &trace.stacks[s].frames;
+        let ported_from = |f: &String| resolve(f).is_some_and(|i| methods[i].blockers.is_empty());
+        if resolve(&frames[0]).is_none() && !frames.iter().any(ported_from) {
+            *libraries.entry(library(&frames[0])).or_default() += seconds;
+        }
+    }
     let mut notes = Vec::new();
-    let mut libs: Vec<(String, u64)> = libraries.into_iter().filter(|(l, _)| !l.is_empty()).collect();
-    libs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let in_libs: u64 = libs.iter().map(|l| l.1).sum();
-    if in_libs * 2 >= total {
-        let top: Vec<String> =
-            libs.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", *n as f64 / total as f64 * 100.0)).collect();
+    let mut libs: Vec<(String, f64)> = libraries.into_iter().filter(|(l, _)| !l.is_empty()).collect();
+    libs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let in_libs: f64 = libs.iter().map(|l| l.1).sum();
+    // most of the computing, and not the little a program that mostly waits does to start
+    if in_libs * 2.0 >= total && in_libs >= 0.2 * wall {
+        let top: Vec<String> = libs.iter().take(3).map(|(l, n)| format!("{l} {:.0}%", n / total * 100.0)).collect();
         notes.push(format!(
             "{:.0}% of the app's time is spent inside libraries ({}): look at how your code calls them",
-            in_libs as f64 / total as f64 * 100.0,
+            in_libs / total * 100.0,
             top.join(", ")
         ));
     }
@@ -666,7 +663,9 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         .iter()
         .map(|&i| {
             let m = &methods[i];
-            let (o, n) = (own.get(&i).copied().unwrap_or(0), incl.get(&i).copied().unwrap_or(0));
+            let spent = |of: &std::collections::BTreeMap<usize, f64>| of.get(&i).copied().unwrap_or(0.0).min(wall);
+            let cumtime = spent(&incl);
+            let at = lines.range((i, 0)..=(i, u32::MAX)).map(|(&(_, line), &s)| (line, s));
             Hotspot {
                 file: rel(ctx, &m.path),
                 line: m.line,
@@ -674,8 +673,9 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
                 name: m.name.clone(),
                 qualname: m.name.clone(),
                 kind: "function".into(),
-                tottime: o as f64 / total as f64 * wall,
-                cumtime: n as f64 / total as f64 * wall,
+                tottime: spent(&own),
+                cumtime,
+                lines: hottest(at.filter(|(line, _)| (m.line..=m.end_line).contains(line)), cumtime, wall),
                 blockers: m.blockers.clone(),
                 calls: m.calls.clone(),
                 owner: Some(m.owner.clone()),
@@ -683,18 +683,77 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             }
         })
         .collect();
-    let each = wall / total as f64;
     let called = Some(Called::new(
-        stacks
-            .iter()
-            .filter(|s| app_threads.contains(&s.thread) && !idle(&s.frames))
-            .map(|s| (s.count as f64 * each, s.frames.iter().map(String::as_str).collect())),
+        busy.iter().map(|(&s, &seconds)| (seconds, trace.stacks[s].frames.iter().map(String::as_str).collect())),
         &functions,
         |frame| keep.binary_search(&resolve(frame)?).ok(),
         // What everything is made of, texts and lists of the language itself, says nothing by its name.
         |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
     ));
-    Ok(Profile { wall, functions, notes, called, waits: Vec::new() })
+    let waits = waited
+        .into_iter()
+        .map(|((kind, i, line), seconds)| Wait {
+            kind,
+            file: rel(ctx, &methods[i].path),
+            name: methods[i].name.clone(),
+            line,
+            seconds: seconds.min(wall),
+            count: None,
+            distinct: None,
+            what: None,
+        })
+        .collect();
+    Ok(Profile { wall, functions, notes, called, waits })
+}
+
+/// Each stack with the app's methods on it, and what it waits for.
+fn read_stacks(trace: &Trace, methods: &[Method], resolve: impl Fn(&str) -> Option<usize>) -> Vec<Seen> {
+    let mut sources = HashMap::<&Path, Vec<String>>::new();
+    let mut seen: Vec<Seen> = trace
+        .stacks
+        .iter()
+        .map(|stack| {
+            let mut out = Seen::default();
+            let mut below = None;
+            for (depth, (frame, &line)) in stack.frames.iter().zip(&stack.lines).enumerate() {
+                let Some(method) = resolve(frame) else { continue };
+                below.get_or_insert(depth);
+                if out.at.is_none() && line > 0 {
+                    out.at = Some((method, line));
+                }
+                match out.app.iter_mut().find(|f| f.0 == method) {
+                    // the method's own code can sit under the stub the compiler wrote for it
+                    Some(known) if known.1 == 0 => known.1 = line,
+                    Some(_) => {}
+                    None => out.app.push((method, line)),
+                }
+            }
+            out.idle = !stack.awaited && idle(&stack.frames);
+            out.wait = match (stack.awaited, out.at) {
+                (true, Some((method, line))) => {
+                    let path = methods[method].path.as_path();
+                    let text = sources.entry(path).or_insert_with(|| {
+                        fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
+                    });
+                    Some(waits::awaited(text.get(line as usize - 1).map_or("", String::as_str)))
+                }
+                (true, None) => None,
+                (false, _) => below.and_then(|depth| waits::classify(&stack.frames[..depth])),
+            };
+            // an await that says nothing about where it is must not count as computing
+            out.idle |= stack.awaited && out.wait.is_none();
+            out
+        })
+        .collect();
+    // A child process is read through a pipe, with the calls that read a file.
+    let processes: HashSet<usize> =
+        seen.iter().filter(|s| s.wait == Some(WaitKind::Process)).filter_map(|s| s.at.map(|at| at.0)).collect();
+    for s in &mut seen {
+        if s.wait == Some(WaitKind::Read) && s.at.is_some_and(|at| processes.contains(&at.0)) {
+            s.wait = Some(WaitKind::Process);
+        }
+    }
+    seen
 }
 
 // ------------------------------------------------------------------ editing the source
@@ -815,5 +874,48 @@ mod tests {
         assert_eq!(pick("Work.Score(class Unknown)"), Some(0));
         assert_eq!(overload(&methods, &[3], "Work.Score(int32)"), Some(3));
         assert_eq!(overload(&methods, &[], "Work.Score(int32)"), None);
+    }
+
+    #[test]
+    fn a_real_run_tells_what_it_waited_for() {
+        if !Command::new("dotnet").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("no dotnet on PATH, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType>\
+            <TargetFramework>net8.0</TargetFramework><RollForward>Major</RollForward></PropertyGroup></Project>";
+        let app = r#"using System.Threading;
+using System.Threading.Tasks;
+
+class Program
+{
+    static void Fetch()
+    {
+        Thread.Sleep(40);
+    }
+
+    static async Task Poll()
+    {
+        await Task.Delay(40);
+    }
+
+    static async Task Main()
+    {
+        for (int i = 0; i < 10; i++) Fetch();
+        for (int i = 0; i < 10; i++) await Poll();
+    }
+}
+"#;
+        fs::write(dir.path().join("app.csproj"), project).unwrap();
+        fs::write(dir.path().join("Program.cs"), app).unwrap();
+        let ctx = Ctx::new(dir.path()).unwrap();
+        let p = profile(&ctx, "dotnet", &["run".into()], None).unwrap();
+        for (name, line) in [("Fetch", 8), ("Poll", 13)] {
+            let wait = p.waits.iter().find(|w| w.name == name && w.kind == WaitKind::Sleep).expect(name);
+            assert!(wait.line == line && wait.seconds > 0.25 && wait.file == "Program.cs", "{wait:?}");
+            let row = p.functions.iter().find(|f| f.name == name).expect(name);
+            assert!(row.cumtime > 0.25 && row.lines.first().is_some_and(|l| l.0 == line), "{row:?}");
+        }
     }
 }

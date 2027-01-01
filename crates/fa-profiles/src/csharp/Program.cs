@@ -1,8 +1,11 @@
 // C# side of fast-anything's scan. The CLI runs it as
 //     FastAnythingTools describe <file list> <out.json>   every method in the app's sources (Roslyn)
-//     FastAnythingTools trace <dir> <out.json>            sampled stacks from the .nettrace files in dir
+//     FastAnythingTools trace <dir> <out.json>            sampled and awaiting stacks of the .nettrace files in dir
 // and loads it into the app as a startup hook to stop it after scan --duration.
 // Not meant to be run by hand.
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
@@ -10,6 +13,8 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Etlx;
+using Microsoft.Diagnostics.Tracing.Parsers;
+using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 
 static class Tools
 {
@@ -40,31 +45,167 @@ public static class StartupHook
 
 static class Trace
 {
+    sealed record Stack(List<string> frames, List<int> lines, bool awaited);
+
+    // The stacks seen, and the ticks of the sampler: how long each stood for, and which thread was where.
+    // A task that is awaited holds no thread, so it counts as one of its own while the wait lasts.
     public static object Run(string dir)
     {
-        var stacks = new Dictionary<string, (int thread, List<string> frames, int count)>();
+        var stacks = new List<Stack>();
+        var known = new Dictionary<string, int>();
+        var ticks = new Dictionary<string, (double weight, List<int[]> samples)>();
         int files = 0;
         foreach (var path in Directory.GetFiles(dir, "*.nettrace"))
         {
             files++;
             var etlx = Path.ChangeExtension(path, ".etlx");
             using var log = new TraceLog(TraceLog.CreateFromEventPipeDataFile(path, etlx));
-            foreach (var ev in log.Events)
+            using var source = new Lines(path);
+            int Id(TraceEvent ev, bool awaited)
             {
-                if (ev.ProviderName != "Microsoft-DotNETCore-SampleProfiler") continue;
                 var frames = new List<string>();
+                var lines = new List<int>();
                 for (var cs = ev.CallStack(); cs != null; cs = cs.Caller)
                 {
                     var m = cs.CodeAddress.Method;
-                    if (m != null) frames.Add(m.FullMethodName);
+                    if (m == null) continue;
+                    frames.Add(m.FullMethodName);
+                    lines.Add(source.Of(cs.CodeAddress));
                 }
-                if (frames.Count == 0) continue;
-                int thread = ev.ThreadID + 1_000_000 * files;
-                var key = thread + "|" + string.Join("|", frames);
-                stacks[key] = stacks.TryGetValue(key, out var s) ? (s.thread, s.frames, s.count + 1) : (thread, frames, 1);
+                if (frames.Count == 0) return -1;
+                var key = awaited + "|" + string.Join("|", frames) + "|" + string.Join(",", lines);
+                if (!known.TryGetValue(key, out var id))
+                {
+                    known[key] = id = stacks.Count;
+                    stacks.Add(new Stack(frames, lines, awaited));
+                }
+                return id;
+            }
+            var open = new Dictionary<int, (double from, int stack, int number)>();
+            var awaits = new List<(double from, double to, int stack, int number)>();
+            var samples = new List<(double time, int thread, int stack)>();
+            int number = 0;
+            foreach (var ev in log.Events)
+            {
+                if (ev.ProviderName == "Microsoft-DotNETCore-SampleProfiler")
+                {
+                    int id = Id(ev, false);
+                    if (id >= 0) samples.Add((ev.TimeStampRelativeMSec, ev.ThreadID + 1_000_000 * files, id));
+                }
+                else if (ev.ProviderName == "System.Threading.Tasks.TplEventSource" && ev.EventName.StartsWith("TaskWait/"))
+                {
+                    int task = (int)ev.PayloadByName("TaskID");
+                    if (ev.EventName == "TaskWait/Stop")
+                    {
+                        if (open.Remove(task, out var w)) awaits.Add((w.from, ev.TimeStampRelativeMSec, w.stack, w.number));
+                    }
+                    // A thread that blocks on a task is seen by the sampler.
+                    else if (ev.PayloadStringByName("Behavior") == "Asynchronous")
+                    {
+                        int id = Id(ev, true);
+                        if (id >= 0) open[task] = (ev.TimeStampRelativeMSec, id, ++number);
+                    }
+                }
+            }
+            if (samples.Count == 0) continue;
+            double last = samples[^1].time;
+            awaits.AddRange(open.Values.Select(w => (w.from, last, w.stack, w.number)));
+            awaits.Sort((x, y) => x.from.CompareTo(y.from));
+            var running = new List<(double from, double to, int stack, int number)>();
+            int next = 0;
+            double before = samples[0].time - 1;
+            // The threads of one tick are read within microseconds of each other.
+            for (int i = 0, end; i < samples.Count; i = end)
+            {
+                double now = samples[i].time;
+                for (end = i + 1; end < samples.Count && samples[end].time - now < 0.5; end++) { }
+                while (next < awaits.Count && awaits[next].from <= now) running.Add(awaits[next++]);
+                running.RemoveAll(w => w.to <= now);
+                var seen = samples.GetRange(i, end - i).Select(s => new[] { s.thread, s.stack })
+                    .Concat(running.Select(w => new[] { -w.number - 1_000_000 * files, w.stack })).OrderBy(s => s[0]).ToList();
+                var key = string.Join(";", seen.Select(s => s[0] + ":" + s[1]));
+                var weight = (now - before) / 1000;
+                ticks[key] = ticks.TryGetValue(key, out var t) ? (t.weight + weight, t.samples) : (weight, seen);
+                before = now;
             }
         }
-        return stacks.Values.Select(s => new { thread = s.thread, frames = s.frames, count = s.count }).ToList();
+        return new { stacks, ticks = ticks.Values.Select(t => new { t.weight, t.samples }) };
+    }
+}
+
+// The source line of a sampled address. A method compiled again (tiered compilation) has a map of its own from
+// machine code to IL, which TraceLog mixes up, so they are read here. The portable PDB gives the line of the IL.
+sealed class Lines : IDisposable
+{
+    readonly List<(ulong start, ulong end, (long, long) version)> code = [];
+    readonly Dictionary<(long, long), (int native, int il)[]> maps = [];
+    readonly Dictionary<string, (MetadataReaderProvider pdb, MetadataReader reader)?> modules = [];
+    readonly Dictionary<ulong, int> found = [];
+
+    public Lines(string path)
+    {
+        using var source = new EventPipeEventSource(path);
+        void Load(MethodLoadUnloadVerboseTraceData d) =>
+            code.Add((d.MethodStartAddress, d.MethodStartAddress + (ulong)d.MethodSize, (d.MethodID, d.ReJITID)));
+        void Map(MethodILToNativeMapTraceData d) =>
+            maps[(d.MethodID, d.ReJITID)] = Enumerable.Range(0, d.CountOfMapEntries)
+                .Select(i => (native: d.NativeOffset(i), il: d.ILOffset(i))).Where(e => e.il >= 0).OrderBy(e => e.native).ToArray();
+        source.Clr.MethodLoadVerbose += Load;
+        source.Clr.MethodILToNativeMap += Map;
+        var rundown = new ClrRundownTraceEventParser(source);
+        rundown.MethodDCStopVerbose += Load;
+        rundown.MethodILToNativeMapDCStop += Map;
+        source.Process();
+        code.Sort((x, y) => x.start.CompareTo(y.start));
+    }
+
+    public int Of(TraceCodeAddress address)
+    {
+        if (found.TryGetValue(address.Address, out var line)) return line;
+        int low = 0, high = code.Count;
+        while (low < high)
+        {
+            int mid = (low + high) / 2;
+            if (code[mid].start <= address.Address) low = mid + 1; else high = mid;
+        }
+        if (low > 0 && address.Address < code[low - 1].end && maps.TryGetValue(code[low - 1].version, out var map))
+        {
+            // The address is that of the next instruction after a call, so the entry before it counts.
+            int offset = (int)(address.Address - code[low - 1].start);
+            var before = map.LastOrDefault(e => e.native < offset);
+            line = LineOf(address.ModuleFile?.FilePath, address.Method.MethodToken, before.il);
+        }
+        return found[address.Address] = line;
+    }
+
+    int LineOf(string? dll, int token, int il)
+    {
+        if (dll == null || token == 0) return 0;
+        if (!modules.TryGetValue(dll, out var module))
+        {
+            module = null;
+            if (File.Exists(dll))
+            {
+                using var pe = new PEReader(File.OpenRead(dll));
+                if (pe.TryOpenAssociatedPortablePdb(dll, p => File.Exists(p) ? File.OpenRead(p) : null, out var pdb, out _))
+                    module = (pdb!, pdb!.GetMetadataReader());
+            }
+            modules[dll] = module;
+        }
+        if (module == null) return 0;
+        var method = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
+        int line = 0;
+        foreach (var point in module.Value.reader.GetMethodDebugInformation(method.ToDebugInformationHandle()).GetSequencePoints())
+        {
+            if (point.Offset > il) break;
+            if (!point.IsHidden) line = point.StartLine;
+        }
+        return line;
+    }
+
+    public void Dispose()
+    {
+        foreach (var module in modules.Values) module?.pdb.Dispose();
     }
 }
 
