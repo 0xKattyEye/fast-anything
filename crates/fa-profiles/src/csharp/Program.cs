@@ -182,7 +182,11 @@ sealed class Lines : IDisposable
     static string? Real(string path)
     {
         if (File.Exists(path)) return path;
-        var any = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, IgnoreInaccessible = true };
+        // Hidden folders count as well: they are left out unless told otherwise.
+        var any = new EnumerationOptions
+        {
+            MatchCasing = MatchCasing.CaseInsensitive, IgnoreInaccessible = true, AttributesToSkip = 0,
+        };
         IEnumerable<string> found = [Path.GetPathRoot(path) ?? ""];
         foreach (var part in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
             found = found.Where(Directory.Exists).SelectMany(dir =>
