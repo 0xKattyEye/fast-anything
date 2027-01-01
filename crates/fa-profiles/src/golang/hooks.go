@@ -61,6 +61,9 @@ var (
 	fastAnythingLock sync.Mutex
 	// Time by what was seen: a wait at a line, a function or a line of it on a waiting stack.
 	fastAnythingSpent = map[string]time.Duration{}
+	// What the last look saw and when, for the time between it and the end.
+	fastAnythingLast time.Time
+	fastAnythingSeen map[string]bool
 	// The calls that are counted have a lock of their own, so that none waits while the goroutines are read.
 	fastAnythingCounting sync.Mutex
 	fastAnythingSites    = map[fastAnythingSite]*fastAnythingAsked{}
@@ -69,10 +72,13 @@ var (
 )
 
 // Looks at what every goroutine waits for, each 10 ms, and less often when looking takes long (many
-// goroutines), so that it stays within 2% of the run.
+// goroutines), so that looking stays within 2% of the run.
 func fastAnythingSample(root string) {
 	buf := make([]byte, 1<<16)
-	pause, last := 10*time.Millisecond, time.Now()
+	pause, before := 10*time.Millisecond, time.Duration(0)
+	fastAnythingLock.Lock()
+	fastAnythingLast = time.Now()
+	fastAnythingLock.Unlock()
 	for {
 		time.Sleep(pause)
 		start := time.Now()
@@ -87,10 +93,19 @@ func fastAnythingSample(root string) {
 			n = runtime.Stack(buf, true)
 		}
 		now := time.Now()
-		fastAnythingTick(string(buf[:n]), root, now.Sub(last))
-		last = now
+		fastAnythingTick(string(buf[:n]), root, now.Sub(fastAnythingLast))
+		fastAnythingLast = now
 		fastAnythingLock.Unlock()
-		pause = max(10*time.Millisecond, 50*time.Since(start))
+		// one slow look is the computer doing something else: two in a row are many goroutines
+		cost := time.Since(start)
+		pause = 50 * cost
+		if before < cost {
+			pause = 50 * before
+		}
+		before = cost
+		if pause < 10*time.Millisecond {
+			pause = 10 * time.Millisecond
+		}
 	}
 }
 
@@ -98,10 +113,15 @@ func fastAnythingSample(root string) {
 func fastAnythingTick(dump, root string, took time.Duration) {
 	seen := map[string]bool{}
 	for _, goroutine := range strings.Split(dump, "\n\n") {
-		header, stack, _ := strings.Cut(goroutine, "\n")
-		_, state, _ := strings.Cut(header, "[")
-		state, _, _ = strings.Cut(state, "]")
-		state, _, _ = strings.Cut(state, ",")
+		// goroutine 7 [chan receive, 2 minutes]:
+		header, stack := goroutine, ""
+		if at := strings.IndexByte(goroutine, '\n'); at >= 0 {
+			header, stack = goroutine[:at], goroutine[at+1:]
+		}
+		state := header[strings.IndexByte(header, '[')+1:]
+		if at := strings.IndexAny(state, ",]"); at >= 0 {
+			state = state[:at]
+		}
 		if state == "running" || state == "runnable" ||
 			strings.Contains(stack, "main.fastAnythingSample(") || strings.Contains(stack, "main.fastAnythingNote(") {
 			continue
@@ -118,9 +138,13 @@ func fastAnythingTick(dump, root string, took time.Duration) {
 				}
 				continue
 			}
-			place, _, _ := strings.Cut(line[1:], " +0x")
+			place := line[1:]
+			if at := strings.Index(place, " +0x"); at >= 0 {
+				place = place[:at]
+			}
 			colon := strings.LastIndexByte(place, ':')
-			if colon < 0 || strings.HasSuffix(place[:colon], "/fast_anything_hooks.go") {
+			if colon < 0 || strings.HasSuffix(place[:colon], "/fast_anything_hooks.go") ||
+				strings.Contains(place[:colon], "/fast_anything_hooks_") {
 				continue
 			}
 			file, number := place[:colon], place[colon+1:]
@@ -148,6 +172,7 @@ func fastAnythingTick(dump, root string, took time.Duration) {
 	for key := range seen {
 		fastAnythingSpent[key] += took
 	}
+	fastAnythingSeen = seen
 }
 
 type fastAnythingSite struct {
@@ -180,32 +205,23 @@ func fastAnythingNote(kind, program string, args ...string) {
 		asked.program = ""
 	}
 	if len(asked.distinct) < 10000 {
-		asked.distinct[maphash.String(fastAnythingSeed, strings.Join(args, "\x00"))] = true
+		var hash maphash.Hash
+		hash.SetSeed(fastAnythingSeed)
+		hash.WriteString(strings.Join(args, "\x00"))
+		asked.distinct[hash.Sum64()] = true
 	}
 }
 
-// Stand in for the calls that take a name: os.ReadFile, os.Open, http.Get.
-func fastAnythingRead[R any](call func(string) (R, error)) func(string) (R, error) {
-	return func(name string) (R, error) {
-		fastAnythingNote("read", "", name)
-		return call(name)
-	}
+// Stand in for the calls that take a name. Plain functions, so that they compile with the language version
+// of any go.mod.
+func fastAnythingReadFile(name string) ([]byte, error) {
+	fastAnythingNote("read", "", name)
+	return os.ReadFile(name)
 }
 
-func fastAnythingNet[R any](call func(string) (R, error)) func(string) (R, error) {
-	return func(url string) (R, error) {
-		fastAnythingNote("net", "", url)
-		return call(url)
-	}
-}
-
-// Stands in for exec.Command. Of the command only the program's name is kept.
-func fastAnythingRun[R any](call func(string, ...string) R) func(string, ...string) R {
-	return func(name string, args ...string) R {
-		program := name[strings.LastIndexAny(name, "/\\")+1:]
-		fastAnythingNote("process", program, append([]string{name}, args...)...)
-		return call(name, args...)
-	}
+func fastAnythingOpen(name string) (*os.File, error) {
+	fastAnythingNote("read", "", name)
+	return os.Open(name)
 }
 
 func fastAnythingSave() {
@@ -218,10 +234,15 @@ func fastAnythingSave() {
 	fastAnythingSaved = true
 	fastAnythingCounting.Lock()
 	defer fastAnythingCounting.Unlock()
+	// With many goroutines the looks are far apart: the end of the run is like the last one.
+	for key := range fastAnythingSeen {
+		fastAnythingSpent[key] += time.Since(fastAnythingLast)
+	}
 	var out strings.Builder
 	for key, spent := range fastAnythingSpent {
-		kind, rest, _ := strings.Cut(key, "\t")
-		out.WriteString(kind + "\t" + strconv.FormatInt(int64(spent), 10) + "\t" + rest + "\n")
+		// the time goes after the kind of the record
+		at := strings.IndexByte(key, '\t')
+		out.WriteString(key[:at] + "\t" + strconv.FormatInt(int64(spent), 10) + key[at:] + "\n")
 	}
 	for site, asked := range fastAnythingSites {
 		out.WriteString("S\t" + site.file + "\t" + strconv.Itoa(site.line) + "\t" + site.kind + "\t" +

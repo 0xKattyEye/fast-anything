@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 
 const DESCRIBE: &str = include_str!("golang/describe.go");
 const HOOKS: &str = include_str!("golang/hooks.go");
+/// Hooks that need an import of their own, written when the program makes the call they stand in for.
+const MORE_HOOKS: [(&str, &str, &str); 2] = [
+    ("fastAnythingGet", "fast_anything_hooks_net.go", include_str!("golang/hooks_net.go")),
+    ("fastAnythingCommand", "fast_anything_hooks_exec.go", include_str!("golang/hooks_exec.go")),
+];
 /// go build flags that take the next argument as their value.
 const VALUE_FLAGS: &[&str] = &[
     "-C",
@@ -274,11 +279,18 @@ fn instrument(
     // os.Exit ends the program without the deferred call, and some calls are counted: both go through the hooks.
     for file in fs::read_dir(&main_dir)?.filter_map(|e| Some(e.ok()?.path())) {
         let name = file.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
-        if !name.ends_with(".go") || name.ends_with("_test.go") || name == "fast_anything_hooks.go" {
+        if !name.ends_with(".go") || name.ends_with("_test.go") || name.starts_with("fast_anything_hooks") {
             continue;
         }
         if let Some(text) = fs::read_to_string(&file).ok().and_then(|text| hooked_calls(&text)) {
             patches.write(&file, &text)?;
+            for (hook, name, source) in MORE_HOOKS {
+                let path = main_dir.join(name);
+                if text.contains(hook) && !created.contains(&path) {
+                    patches.write(&path, source)?;
+                    created.push(path);
+                }
+            }
         }
     }
     Ok((patches, created))
@@ -289,10 +301,10 @@ fn instrument(
 fn hooked_calls(text: &str) -> Option<String> {
     const CALLS: [(&str, &str, &str); 5] = [
         ("os", "os.Exit", "fastAnythingExit"),
-        ("os", "os.ReadFile", "fastAnythingRead(os.ReadFile)"),
-        ("os", "os.Open", "fastAnythingRead(os.Open)"),
-        ("net/http", "http.Get", "fastAnythingNet(http.Get)"),
-        ("os/exec", "exec.Command", "fastAnythingRun(exec.Command)"),
+        ("os", "os.ReadFile", "fastAnythingReadFile"),
+        ("os", "os.Open", "fastAnythingOpen"),
+        ("net/http", "http.Get", "fastAnythingGet"),
+        ("os/exec", "exec.Command", "fastAnythingCommand"),
     ];
     let code = code_only(text);
     code.lines().any(|line| line.split("//").next().unwrap_or("").trim_end() == "package main").then_some(())?;
@@ -327,8 +339,10 @@ fn hooked_calls(text: &str) -> Option<String> {
     }
     out.push_str(&text[done..]);
     // Go refuses an import that nothing uses.
-    if found.iter().any(|f| f.1 == "os.Exit") {
-        out.push_str("\nvar _ = os.Exit\n");
+    for (_, call, _) in CALLS {
+        if found.iter().any(|f| f.1 == call) {
+            out.push_str(&format!("\nvar _ = {call}\n"));
+        }
     }
     Some(out)
 }
@@ -790,6 +804,9 @@ mod tests {
         );
         assert!(got.ends_with("\nvar _ = os.Exit\n"));
         assert_eq!(got.lines().count(), text.lines().count() + 2);
+        let read = "package main\n\nimport \"os\"\n\nfunc main() { os.ReadFile(\"a\"); _ = os.Open }\n";
+        let got = hooked_calls(read).unwrap();
+        assert!(got.contains("fastAnythingReadFile(\"a\"); _ = os.Open }") && got.ends_with("\nvar _ = os.ReadFile\n"));
         assert!(hooked_calls(&text.replace("\"os\"", "os \"example.com/os\"")).is_none());
         assert!(hooked_calls(&text.replace("package main", "package other")).is_none());
         assert!(hooked_calls("package main\n\nimport \"os\"\n\nfunc main() { os.Getenv(\"A\") }\n").is_none());
@@ -814,6 +831,25 @@ mod tests {
         assert!(row.cumtime > 0.25 && row.lines.first().is_some_and(|l| l.0 == 9), "{row:?}");
         let read = p.waits.iter().find(|w| w.kind == WaitKind::Read).expect("read");
         assert_eq!((read.line, read.count, read.distinct), (14, Some(2000), Some(1)), "{read:?}");
+        assert_eq!(fs::read_to_string(root.join("main.go")).unwrap(), main);
+    }
+
+    /// The hooks must compile with the language version of the module: `go 1.16` has no generics.
+    #[test]
+    fn a_module_of_an_old_go_can_be_profiled() {
+        if !have_go() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = if cfg!(windows) { dir.path().to_path_buf() } else { dir.path().canonicalize().unwrap() };
+        let main = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\t\"os/exec\"\n)\n\nfunc load() {\n\tfor i := 0; i < 300; i++ {\n\t\tos.ReadFile(\"go.mod\")\n\t\tif f, err := os.Open(\"go.mod\"); err == nil {\n\t\t\tf.Close()\n\t\t}\n\t}\n\texec.Command(\"go\", \"version\").Output()\n\thttp.Get(\"http://127.0.0.1:1/\")\n}\n\nfunc main() {\n\tload()\n}\n";
+        fs::write(root.join("go.mod"), "module demo\n\ngo 1.16\n").unwrap();
+        fs::write(root.join("main.go"), main).unwrap();
+        let ctx = Ctx::new(&root).unwrap();
+        let p = profile(&ctx, "go", &["run".into(), ".".into()], None).unwrap();
+        let run = p.waits.iter().find(|w| w.kind == WaitKind::Process).expect("process");
+        assert_eq!((run.line, run.count, run.what.as_deref()), (16, Some(1), Some("go")), "{run:?}");
+        assert!(!root.join("fast_anything_hooks_exec.go").exists());
         assert_eq!(fs::read_to_string(root.join("main.go")).unwrap(), main);
     }
 

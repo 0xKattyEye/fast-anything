@@ -155,6 +155,24 @@ pub(super) struct Tally {
     pub ran: BTreeMap<usize, f64>,
 }
 
+/// The time of the run without what the system held it up for before any code of the app ran: a program that
+/// was just built is scanned at its first start, which can take seconds and is not of the program.
+pub(super) fn without_stalls(ticks: &mut [Tick], seen: &[Seen], wall: f64) -> f64 {
+    // the sampler looks every few ms, from the start of the runtime to its end
+    const LOOK: f64 = 0.05;
+    const START: f64 = 0.3;
+    let own = |t: &Tick| t.samples.iter().any(|(_, s)| !seen[*s].app.is_empty());
+    let Some(began) = ticks.iter().position(own) else { return wall };
+    let sampled: f64 = ticks.iter().map(|t| t.weight).sum();
+    let mut stalled = (wall - sampled - START).max(0.0);
+    for tick in &mut ticks[..began] {
+        let over = (tick.weight - LOOK).max(0.0);
+        tick.weight -= over;
+        stalled += over;
+    }
+    wall - stalled
+}
+
 /// Computing adds up over the threads, and is cut down to `wall` when they had more of it than that.
 /// Waiting counts once however many threads wait, and not where another thread computed.
 pub(super) fn tally(ticks: &[Tick], seen: &[Seen], wall: f64) -> Tally {
@@ -252,6 +270,20 @@ mod tests {
         assert_eq!(awaited("await gate.WaitAsync();"), WaitKind::Lock);
         assert_eq!(awaited("var t = await File.ReadAllTextAsync(path);"), WaitKind::Read);
         assert_eq!(awaited("t += await Fetch(i); // not Task.Delay("), WaitKind::Join);
+    }
+
+    #[test]
+    fn a_stall_before_the_app_runs_is_not_of_the_run() {
+        let seen = [Seen::default(), Seen { app: vec![(0, 5)], ..Seen::default() }];
+        let tick = |weight, stack| Tick { weight, samples: vec![(1, stack)] };
+        let mut ticks = [tick(0.01, 0), tick(3.05, 0), tick(1.2, 1), tick(0.5, 0)];
+        let wall = without_stalls(&mut ticks, &seen, 4.96);
+        assert!((wall - 1.96).abs() < 1e-9, "{wall}");
+        assert_eq!(ticks.map(|t| (t.weight * 100.0).round()), [1.0, 5.0, 120.0, 50.0]);
+        // two seconds before the runtime looked at anything
+        assert!((without_stalls(&mut [tick(1.0, 1)], &seen, 3.3) - 1.3).abs() < 1e-9);
+        // no code of the app: nothing to compare with
+        assert_eq!(without_stalls(&mut [tick(3.0, 0)], &seen, 3.0), 3.0);
     }
 
     #[test]
