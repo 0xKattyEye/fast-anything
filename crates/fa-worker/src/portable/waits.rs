@@ -342,6 +342,73 @@ fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait
     out
 }
 
+/// The names a line calls.
+fn called(code: &str) -> Vec<&str> {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let before = code.match_indices('(').map(|(at, _)| code[..at].trim_end());
+    before.map(|text| &text[text.trim_end_matches(part).len()..]).filter(|name| !name.is_empty()).collect()
+}
+
+/// A compiler turns the last call of a function into a jump, and the function is on no stack while it waits.
+/// Its caller seems to wait, on a line that only calls it. The source tells the two apart.
+pub(super) fn jumped(
+    base: &Path,
+    rows: &mut Vec<Value>,
+    waits: &mut [Wait],
+    profiled: f64,
+    graph: impl Fn() -> Option<Graph>,
+) {
+    const COMPILED: [&str; 7] = ["rs", "c", "cc", "cpp", "h", "hpp", "swift"];
+    let compiled = |file: &str| file.rsplit_once('.').is_some_and(|(_, ext)| COMPILED.contains(&ext));
+    let read = |file: &str| std::fs::read_to_string(base.join(file)).ok();
+    let mut map: Option<Option<Graph>> = None;
+    for wait in waits.iter_mut().filter(|wait| compiled(&wait.file) && wait.line > 0) {
+        let Some(words) = words(&wait.file) else { continue };
+        let names = match wait.kind {
+            WaitKind::Sleep => words.sleeps,
+            WaitKind::Lock => words.locks,
+            WaitKind::Read => words.reads,
+            WaitKind::Process => words.programs,
+            _ => continue,
+        };
+        let Some(text) = read(&wait.file) else { continue };
+        let line = code(text.lines().nth(wait.line as usize - 1).unwrap_or_default(), words.comment);
+        let asked = called(&line);
+        if asked.is_empty() || calls(&line, names) {
+            continue;
+        }
+        let Some(graph) = map.get_or_insert_with(&graph) else { return };
+        let mut found = graph.files.iter().filter(|file| compiled(&file.path)).flat_map(|file| {
+            let named = file.symbols.iter().filter(|s| s.is_callable() && asked.contains(&last(&s.name)));
+            named.filter_map(move |s| {
+                let text = read(&file.path)?;
+                let inside = text.lines().enumerate().skip(s.line as usize - 1).take(s.lines() as usize);
+                let mut at = inside.filter(|(_, line)| calls(&code(line, words.comment), names));
+                let first = at.next()?.0;
+                at.next().is_none().then(|| (file.path.clone(), s, u32::try_from(first + 1).unwrap_or(0)))
+            })
+        });
+        let (Some((file, symbol, line)), None) = (found.next(), found.next()) else { continue };
+        let share = wait.seconds / profiled;
+        let caller = rows.iter_mut().find(|row| {
+            row["file"] == wait.file.as_str() && row["name"].as_str().is_some_and(|name| last(name) == last(&wait.name))
+        });
+        if let Some(row) = caller {
+            for (key, part) in [("self", wait.seconds), ("share", share)] {
+                if let Some(all) = row[key].as_f64() {
+                    row[key] = json!((all - part).max(0.0));
+                }
+            }
+        }
+        let same = |row: &Value| row["file"] == file.as_str() && row["name"].as_str() == Some(&symbol.name);
+        if !rows.iter().any(same) {
+            rows.push(json!({"file": file, "name": symbol.name, "line": symbol.line, "self": wait.seconds,
+                "total": wait.seconds, "share": share, "lines": [[line, share]]}));
+        }
+        (wait.file, wait.name, wait.line) = (file, symbol.name.clone(), line);
+    }
+}
+
 /// The functions of the project in the files the profile names.
 fn bodies(base: &Path, graph: &Graph, rows: &[Value], waits: &[Wait]) -> Vec<Body> {
     let mut out = Vec::new();
@@ -516,6 +583,39 @@ mod tests {
         let source = "work() { local i; for ((i=0;i<10;i++)); do grep x file.txt; sleep 0.05; done; }\n";
         let rows = json!([{"file": "a.sh", "name": "work", "line": 1, "share": 0.6}]);
         assert!(scan("a.sh", Language::Shell, source, rows, 0.9).is_empty());
+    }
+
+    #[test]
+    fn a_wait_goes_to_the_function_whose_last_call_became_a_jump() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = "fn main() {\n    for i in 0..3 {\n        notify::send(i);\n    }\n}\n";
+        let notify = "pub fn send(i: u32) {\n    sleep(Duration::from_millis(50));\n}\n";
+        for (name, text) in [("main.rs", main), ("notify.rs", notify)] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let files = [("main.rs", main), ("notify.rs", notify)]
+            .map(|(name, text)| fa_graph::index_file(name, text, fa_core::Language::Rust));
+        let graph = Graph { files: files.to_vec() };
+        let wait = |line| Wait {
+            kind: WaitKind::Sleep,
+            file: "main.rs".into(),
+            name: "main".into(),
+            line,
+            seconds: 0.6,
+            count: None,
+            distinct: None,
+            what: None,
+        };
+        let mut rows = vec![json!({"file":"main.rs","name":"main","line":1,"self":0.7,"total":1.0,"share":0.7})];
+        let mut waits = [wait(3)];
+        jumped(dir.path(), &mut rows, &mut waits, 1.0, || Some(graph.clone()));
+        assert_eq!((waits[0].file.as_str(), waits[0].name.as_str(), waits[0].line), ("notify.rs", "send", 2));
+        assert!((rows[0]["share"].as_f64().unwrap() - 0.1).abs() < 1e-9 && rows[1]["name"] == "send", "{rows:?}");
+        // A line that calls nothing of the project that waits keeps its time.
+        let mut waits = [wait(2)];
+        jumped(dir.path(), &mut rows, &mut waits, 1.0, || Some(graph.clone()));
+        assert_eq!(waits[0].name, "main");
+        assert_eq!(called("total += notify::send(i, f (x));"), ["send", "f"]);
     }
 
     #[test]

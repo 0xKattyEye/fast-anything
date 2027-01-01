@@ -774,10 +774,19 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     }
     notes.extend(data["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)));
     let mut functions = data["functions"].clone();
+    let mut waits: Vec<fa_profiles::Wait> = serde_json::from_value(data["waits"].clone()).unwrap_or_default();
+    let profiled = data["profileSeconds"].as_f64().filter(|&s| s > 0.0).unwrap_or(sample.sample.wall_s);
+    if let Some(rows) = functions.as_array_mut().filter(|_| !r.quick) {
+        let options = index_options(p);
+        let home = r.state.parent().unwrap_or(&r.base);
+        waits::jumped(&r.base, rows, &mut waits, profiled, || {
+            fa_graph::build_cached(&r.base, &options, home, &Events, fa_graph::Scope::Full)
+                .ok()
+                .map(|(built, _)| built.graph)
+        });
+    }
     let (index, links, graph) =
         if r.quick { (Value::Null, Value::Null, None) } else { describe(p, r, &data, &mut functions) };
-    let waits: Vec<fa_profiles::Wait> = serde_json::from_value(data["waits"].clone()).unwrap_or_default();
-    let profiled = data["profileSeconds"].as_f64().filter(|&s| s > 0.0).unwrap_or(sample.sample.wall_s);
     if let Some(rows) = functions.as_array_mut() {
         waits::without_joins(rows, &waits, profiled);
     }
@@ -902,6 +911,10 @@ fn flame(data: &Value) -> Vec<Value> {
     profile.stacks.iter().take(400).map(row).collect()
 }
 
+fn index_options(p: &Project) -> fa_graph::IndexOptions {
+    fa_graph::IndexOptions { include: p.config.project.include.clone(), exclude: p.exclude(), languages: Vec::new() }
+}
+
 /// Reads the measured source files into the code map and adds to each timed function what the
 /// map knows about it: where it ends, its loops and the slow patterns in its body. Returns the
 /// numbers of the map, or null when no measured file is in a language the map reads, and what is known
@@ -919,11 +932,7 @@ fn describe(p: &Project, r: &Request, data: &Value, functions: &mut Value) -> (V
         return none;
     }
     let paths: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
-    let options = fa_graph::IndexOptions {
-        include: p.config.project.include.clone(),
-        exclude: p.exclude(),
-        languages: Vec::new(),
-    };
+    let options = index_options(p);
     let home = r.state.parent().unwrap_or(&r.base);
     let Ok((built, cache)) =
         fa_graph::build_cached(&r.base, &options, home, &Events, fa_graph::Scope::Observed(&paths))
