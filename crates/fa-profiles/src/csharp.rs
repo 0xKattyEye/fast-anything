@@ -572,7 +572,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     );
     let stacks_path = ctx.fast.join("cs-stacks.json");
     helper(ctx, dotnet, "trace", &trace_dir, &stacks_path)?;
-    let trace: Trace = serde_json::from_str(&fs::read_to_string(&stacks_path)?).context("reading the samples")?;
+    let mut trace: Trace = serde_json::from_str(&fs::read_to_string(&stacks_path)?).context("reading the samples")?;
     let _ = fs::remove_dir_all(&trace_dir);
 
     let proj = run.csproj(&ctx.root)?;
@@ -592,6 +592,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     }
     let resolve = |f: &str| frames.get(f).copied().flatten();
     let seen = read_stacks(&trace, &methods, resolve);
+    let wall = waits::without_stalls(&mut trace.ticks, &seen, wall);
     let Tally { own, total: incl, lines, waits: waited, ran } = waits::tally(&trace.ticks, &seen, wall);
     if incl.is_empty() {
         // say where the time went instead
