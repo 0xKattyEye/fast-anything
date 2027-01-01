@@ -1,8 +1,11 @@
-//! Waiting seen by the profilers of other languages. Their timers or samples say where the time is, the
-//! source says which lines only wait. What no line timing shows is marked as inferred.
+//! Waiting in the runs of other languages. Where the profiler measured it, its word counts: what for, at
+//! which line, how often. Else its line times say where the time is and the source which lines only wait.
+//! What no line time shows is marked as inferred.
 
 use fa_core::graph::Graph;
+use fa_profiles::{Wait, WaitKind};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// A function below this share of the run is not named.
@@ -12,30 +15,67 @@ const MIN_RUN_SHARE: f64 = 0.2;
 const MIN_RUN_SECONDS: f64 = 0.2;
 /// The most functions named as candidates.
 const MAX_CANDIDATES: usize = 5;
+/// This many of the same are a habit, and no single request.
+const MANY: u64 = 5;
 
-/// How a language writes a sleep and a lock, and where its comments begin.
+/// How a language writes what it waits for, and where its comments begin.
 struct Words {
     sleeps: &'static [&'static str],
     locks: &'static [&'static str],
+    /// Calls that read a whole file.
+    reads: &'static [&'static str],
+    /// Calls that start another program and wait for it.
+    programs: &'static [&'static str],
     comment: &'static str,
 }
 
 fn words(file: &str) -> Option<Words> {
     let ext = Path::new(file).extension()?.to_str()?.to_ascii_lowercase();
-    let w = |sleeps, locks, comment| Some(Words { sleeps, locks, comment });
+    let w = |sleeps, locks, reads, programs, comment| Some(Words { sleeps, locks, reads, programs, comment });
     match ext.as_str() {
-        "go" => w(&["time.Sleep("], &[".Lock()", ".RLock()"], "//"),
-        "rs" => w(&["sleep("], &[".lock()"], "//"),
-        "cs" => w(&["Thread.Sleep(", "Task.Delay("], &["lock (", "lock("], "//"),
-        "java" | "kt" => w(&["Thread.sleep("], &["synchronized"], "//"),
-        "ps1" | "psm1" => w(&["Start-Sleep", "Thread]::Sleep("], &[], "#"),
-        "sh" | "bash" => w(&["sleep "], &[], "#"),
-        "rb" => w(&["sleep ", "sleep("], &[".synchronize"], "#"),
-        "php" => w(&["sleep(", "usleep("], &[], "//"),
-        "c" | "cpp" | "cc" | "h" | "hpp" => {
-            w(&["sleep(", "usleep(", "Sleep(", "sleep_for("], &[".lock()", "_lock("], "//")
-        }
-        "swift" => w(&["Thread.sleep(", "Task.sleep(", "sleep("], &[".lock()"], "//"),
+        "go" => w(&["time.Sleep("], &[".Lock()", ".RLock()"], &["os.ReadFile("], &["exec.Command("], "//"),
+        "rs" => w(&["sleep("], &[".lock()"], &["fs::read(", "fs::read_to_string("], &["Command::new("], "//"),
+        "cs" => w(
+            &["Thread.Sleep(", "Task.Delay("],
+            &["lock (", "lock("],
+            &["File.ReadAllText(", "File.ReadAllLines(", "File.ReadAllBytes("],
+            &["Process.Start("],
+            "//",
+        ),
+        "java" | "kt" | "scala" => w(
+            &["Thread.sleep(", "delay("],
+            &["synchronized", ".lock()"],
+            &["Files.readString(", "Files.readAllLines(", "Files.readAllBytes(", "Files.lines(", ".readText("],
+            &["ProcessBuilder(", ".exec("],
+            "//",
+        ),
+        "ps1" | "psm1" => w(&["Start-Sleep", "Thread]::Sleep("], &["Monitor]::Enter("], &["Get-Content"], &[], "#"),
+        "sh" | "bash" => w(&["sleep "], &["flock "], &[], &[], "#"),
+        "rb" => w(
+            &["sleep ", "sleep("],
+            &[".synchronize"],
+            &["File.read(", "File.readlines(", "IO.read("],
+            &["system(", "Open3.capture"],
+            "#",
+        ),
+        "php" => w(
+            &["sleep(", "usleep("],
+            &["flock("],
+            &["file_get_contents(", "file("],
+            &["shell_exec(", "exec(", "proc_open("],
+            "//",
+        ),
+        "c" | "cpp" | "cc" | "h" | "hpp" => w(
+            &["sleep(", "usleep(", "Sleep(", "sleep_for("],
+            &[".lock()", "_lock(", "lock_guard", "unique_lock"],
+            &["fopen(", "ifstream"],
+            &["system(", "popen("],
+            "//",
+        ),
+        "swift" => w(&["Thread.sleep(", "Task.sleep(", "sleep("], &[".lock()"], &["(contentsOf"], &["Process()"], "//"),
+        "r" => w(&["Sys.sleep("], &[], &["readLines(", "read.csv(", "readRDS("], &["system(", "system2("], "#"),
+        "lua" => w(&["sleep("], &[], &["io.open("], &["os.execute(", "io.popen("], "--"),
+        "dart" => w(&["sleep(", "Future.delayed("], &[], &["readAsString"], &["Process.run"], "//"),
         _ => None,
     }
 }
@@ -50,9 +90,16 @@ fn code(line: &str, comment: &str) -> String {
             Some(q) if c == '\\' && q != '\'' => {
                 chars.next();
             }
-            Some(q) if c == q => quote = None,
+            // What a text says is left out, and that there is one stays.
+            Some(q) if c == q => {
+                quote = None;
+                out.push(c);
+            }
             Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                out.push(c);
+            }
             None => out.push(c),
         }
         // `$#` and `${#x}` are not comments in a shell.
@@ -81,6 +128,18 @@ struct Body {
     line: u32,
     /// (line number, code)
     lines: Vec<(u32, String)>,
+}
+
+impl Body {
+    fn holds(&self, line: u32) -> bool {
+        self.lines.iter().any(|(at, _)| *at == line)
+    }
+
+    /// Whether the line names what it asks for in a text that never changes.
+    fn fixed(&self, line: u32) -> bool {
+        let text = |code: &str| ["\"\"", "''"].iter().any(|fixed| code.contains(fixed));
+        self.lines.iter().any(|(at, code)| *at == line && text(code))
+    }
 }
 
 fn loop_word(statement: &str) -> Option<&'static str> {
@@ -140,28 +199,153 @@ fn polls(body: &Body, at: u32) -> bool {
     matches!(loop_word(header), Some("while" | "until" | "loop")) || go_condition || leaves
 }
 
-fn issue(
-    kind: &str,
-    id: String,
-    title: String,
-    targets: &[&Body],
+/// What is known of one wait.
+struct Told<'a> {
+    kind: &'static str,
+    body: &'a Body,
+    line: u32,
     share: f64,
-    locations: Vec<Value>,
-    (seconds, certainty): (f64, &str),
-) -> Value {
-    let targets: Vec<Value> = targets.iter().map(|b| json!({"file": b.file, "name": b.name, "line": b.line})).collect();
-    json!({"id": id, "kind": kind, "title": title, "targets": targets, "share": share.clamp(0.0, 1.0),
-        "strategies": ["concurrency"], "portable": false, "locations": locations,
-        "evidence": [{"label": "time waiting", "value": format!("{seconds:.3}s")}],
-        "risk": "medium", "blockers": [], "certainty": certainty})
+    seconds: f64,
+    /// Said by the profiler, or read from the source.
+    measured: bool,
+    evidence: Vec<(&'static str, String)>,
+}
+
+/// The name of the problem that much waiting of one kind makes. `again`: it happens many times.
+fn problem(kind: WaitKind, again: bool, same: bool, polls: bool) -> Option<&'static str> {
+    Some(match kind {
+        WaitKind::Sleep if polls => "polling",
+        WaitKind::Sleep => "idle-wait",
+        WaitKind::Lock => "lock-wait",
+        WaitKind::Process => "process",
+        WaitKind::Read if again && same => "repeated-io",
+        WaitKind::Read | WaitKind::Write if again => "io-in-loop",
+        WaitKind::Read | WaitKind::Write => "disk",
+        WaitKind::Query | WaitKind::Net if again => "n-plus-one",
+        WaitKind::Query => "query",
+        WaitKind::Net => "network",
+        // The other thread is told where it works.
+        WaitKind::Join => return None,
+    })
+}
+
+fn note(kind: &str) -> &'static str {
+    match kind {
+        "lock-wait" => "waits here for the lock",
+        "process" => "waits here for another program",
+        "repeated-io" => "reads the same file again",
+        "disk" | "io-in-loop" => "waits here for the disk",
+        "n-plus-one" | "query" | "network" => "waits here for the answer",
+        _ => "the time of this line is spent asleep",
+    }
+}
+
+fn issue(told: &Told) -> Value {
+    let Told { kind, body, line, share, seconds, measured, evidence } = told;
+    let mut rows = vec![json!({"label": "time waiting", "value": format!("{seconds:.3}s")})];
+    rows.extend(evidence.iter().map(|(label, value)| json!({"label": label, "value": value})));
+    json!({"id": format!("{kind}:{}::{}", body.file, body.name), "kind": kind,
+        "title": format!("{} · {:.1}% of the run", body.name, share.min(1.0) * 100.0),
+        "targets": [{"file": body.file, "name": body.name, "line": body.line}], "share": share.clamp(0.0, 1.0),
+        "strategies": ["concurrency"], "portable": false,
+        "locations": [{"file": body.file, "line": line, "end_line": line, "note": note(kind)}],
+        "evidence": rows, "risk": "medium", "blockers": [],
+        "certainty": if *measured { "measured" } else { "inferred" }})
+}
+
+/// The last part of a name that a profiler may write with its class or package.
+fn last(name: &str) -> &str {
+    name.rsplit(['.', ':']).next().unwrap_or(name)
+}
+
+/// Whether `line` of `body` runs many times in one run: in a loop of its own, or its function is called in one.
+fn repeats(graph: &Graph, body: &Body, line: u32) -> bool {
+    let own = last(&body.name);
+    graph.files.iter().flat_map(|file| file.symbols.iter().map(move |s| (file, s))).any(|(file, s)| {
+        let here = file.path == body.file && s.line == body.line;
+        here && s.loops.iter().any(|l| (l.line..=l.end_line).contains(&line))
+            || s.calls.iter().any(|call| call.loop_depth > 0 && last(&call.callee) == own)
+    })
+}
+
+/// The share of the run at a line.
+fn on_line(rows: &[Value], body: &Body, line: u32) -> f64 {
+    let lines = row(rows, body).and_then(|row| row["lines"].as_array());
+    let here = |at: &&Value| at[0].as_u64() == Some(line.into());
+    lines.into_iter().flatten().filter(here).filter_map(|at| at[1].as_f64()).sum()
+}
+
+/// Takes the time a function only waited for other threads out of its row: it is told where they work.
+pub(super) fn without_joins(rows: &mut [Value], waits: &[Wait], profiled: f64) {
+    for wait in waits.iter().filter(|wait| wait.kind == WaitKind::Join) {
+        let same = |row: &&mut Value| {
+            row["file"].as_str() == Some(&wait.file)
+                && row["name"].as_str().is_some_and(|name| last(name) == last(&wait.name))
+        };
+        let Some(row) = rows.iter_mut().find(same) else { continue };
+        for (key, spent) in [("self", wait.seconds), ("share", wait.seconds / profiled)] {
+            if let Some(all) = row[key].as_f64() {
+                row[key] = json!((all - spent).max(0.0));
+            }
+        }
+        if let Some(lines) = row["lines"].as_array_mut() {
+            lines.retain(|at| at[0].as_u64() != Some(wait.line.into()));
+        }
+    }
+}
+
+/// The waits the profiler measured, one problem for each function: the heaviest, but a lock before what is
+/// done while others wait for it.
+fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait], profiled: f64) -> Vec<Told<'a>> {
+    let mut by_function: BTreeMap<(&str, &str), Vec<&Wait>> = BTreeMap::new();
+    for wait in waits.iter().filter(|wait| wait.kind != WaitKind::Join) {
+        by_function.entry((&wait.file, last(&wait.name))).or_default().push(wait);
+    }
+    let mut out = Vec::new();
+    for ((file, name), waits) in by_function {
+        let of = |kind: WaitKind| waits.iter().filter(move |wait| wait.kind == kind);
+        let spent = |kind: WaitKind| of(kind).map(|wait| wait.seconds).sum::<f64>().min(profiled);
+        let Some(heaviest) = waits.iter().map(|wait| wait.kind).max_by(|a, b| spent(*a).total_cmp(&spent(*b))) else {
+            continue;
+        };
+        let kind = if spent(WaitKind::Lock) >= 0.3 * spent(heaviest) { WaitKind::Lock } else { heaviest };
+        let (seconds, share) = (spent(kind), spent(kind) / profiled);
+        let Some(top) = of(kind).max_by(|a, b| a.seconds.total_cmp(&b.seconds)).filter(|_| share >= MIN_SHARE) else {
+            continue;
+        };
+        let holds = |body: &&Body| body.file == file && last(&body.name) == name && body.holds(top.line);
+        let Some(body) = bodies.iter().find(holds) else { continue };
+        // What the line does with what it got is part of asking for it.
+        let share = share.max(on_line(rows, body, top.line)).min(1.0);
+        let again = top.count.map_or_else(|| repeats(graph, body, top.line), |count| count >= MANY);
+        let same = match (top.count, top.distinct) {
+            (Some(count), Some(distinct)) => distinct * 2 <= count,
+            _ => body.fixed(top.line),
+        };
+        let Some(kind) = problem(kind, again, same, polls(body, top.line)) else { continue };
+        let mut evidence = Vec::new();
+        if let Some(count) = top.count.filter(|count| *count > 1) {
+            evidence.push(("times", count.to_string()));
+            let of = if matches!(kind, "repeated-io" | "io-in-loop" | "disk") {
+                "different files"
+            } else {
+                "different requests"
+            };
+            evidence.extend(top.distinct.map(|distinct| (of, distinct.to_string())));
+        }
+        evidence.extend(top.what.as_ref().map(|what| ("program", what.clone())));
+        out.push(Told { kind, body, line: top.line, share, seconds, measured: true, evidence });
+    }
+    out
 }
 
 /// The functions of the project in the files the profile names.
-fn bodies(base: &Path, graph: &Graph, rows: &[Value]) -> Vec<Body> {
+fn bodies(base: &Path, graph: &Graph, rows: &[Value], waits: &[Wait]) -> Vec<Body> {
     let mut out = Vec::new();
     for file in &graph.files {
         let Some(words) = words(&file.path) else { continue };
-        if !rows.iter().any(|r| r["file"].as_str() == Some(&file.path)) {
+        let seen = rows.iter().any(|r| r["file"].as_str() == Some(&file.path));
+        if !seen && !waits.iter().any(|wait| wait.file == file.path) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(base.join(&file.path)) else { continue };
@@ -186,81 +370,70 @@ fn row<'a>(rows: &'a [Value], body: &Body) -> Option<&'a Value> {
     })
 }
 
+/// What the source says a function waits for, when the profiler only timed it.
+fn read_from_source<'a>(
+    graph: &Graph,
+    body: &'a Body,
+    words: &Words,
+    rows: &[Value],
+    run: (f64, f64),
+) -> Option<Told<'a>> {
+    let (wall, profiled) = run;
+    let lines = |names: &[&str]| -> Vec<u32> {
+        body.lines.iter().filter(|(_, l)| calls(&format!("{l} "), names)).map(|(n, _)| *n).collect()
+    };
+    let row = row(rows, body)?;
+    let share = row["share"]
+        .as_f64()
+        .unwrap_or_else(|| if wall > 0.0 { row["self"].as_f64().unwrap_or(0.0) / wall } else { 0.0 });
+    let timed: Vec<(u64, f64)> =
+        row["lines"].as_array().into_iter().flatten().filter_map(|l| Some((l[0].as_u64()?, l[1].as_f64()?))).collect();
+    let said = [
+        (WaitKind::Lock, words.locks),
+        (WaitKind::Sleep, words.sleeps),
+        (WaitKind::Process, words.programs),
+        (WaitKind::Read, words.reads),
+    ];
+    let told = said.iter().find_map(|(kind, names)| {
+        let at = lines(names);
+        let spent = |line: &u32| timed.iter().filter(|(l, _)| *l == u64::from(*line)).map(|(_, s)| s).sum::<f64>();
+        let part = at.iter().map(spent).sum::<f64>();
+        let line = at.iter().copied().max_by(|a, b| spent(a).total_cmp(&spent(b)))?;
+        // That a line sleeps or takes a lock leaves no doubt about its time.
+        let sure = matches!(kind, WaitKind::Lock | WaitKind::Sleep);
+        (part >= MIN_SHARE && part >= 0.5 * share).then_some((*kind, line, part, sure))
+    });
+    let sleeps = lines(words.sleeps).first().copied();
+    let only = || sleeps.filter(|_| share >= MIN_SHARE && only_waits(body, words));
+    let (kind, line, share, measured) = told.or_else(|| Some((WaitKind::Sleep, only()?, share, false)))?;
+    let kind = problem(kind, repeats(graph, body, line), body.fixed(line), polls(body, line))?;
+    Some(Told { kind, body, line, share, seconds: share * profiled, measured, evidence: Vec::new() })
+}
+
 /// The waiting findings of a profiled run. `wall` and `cpu` are of the plain run; `profiled` is the
 /// time the shares of the rows are parts of.
 pub(super) fn find(
     base: &Path,
     graph: &Graph,
     rows: &[Value],
-    wall: f64,
-    cpu: Option<f64>,
+    waits: &[Wait],
+    (wall, cpu): (f64, Option<f64>),
     profiled: f64,
 ) -> Vec<Value> {
-    let bodies = bodies(base, graph, rows);
-    let mut out = Vec::new();
-    let mut candidates: Vec<(&Body, Vec<u32>)> = Vec::new();
+    let bodies = bodies(base, graph, rows, waits);
+    let mut told = measured(&bodies, graph, rows, waits, profiled);
+    let mut candidates: Vec<(&Body, u32)> = Vec::new();
     for body in &bodies {
-        let Some(words) = words(&body.file) else { continue };
-        let lines = |names: &[&str]| -> Vec<u32> {
-            body.lines.iter().filter(|(_, l)| calls(&format!("{l} "), names)).map(|(n, _)| *n).collect()
-        };
-        let sleeps = lines(words.sleeps);
-        let locks = lines(words.locks);
-        if sleeps.is_empty() && locks.is_empty() {
+        let Some(words) = words(&body.file).filter(|_| !told.iter().any(|known| std::ptr::eq(known.body, body))) else {
             continue;
-        }
-        let row = row(rows, body);
-        let share = row.map_or(0.0, |r| {
-            r["share"].as_f64().unwrap_or_else(|| {
-                let self_s = r["self"].as_f64().unwrap_or(0.0);
-                if wall > 0.0 { self_s / wall } else { 0.0 }
-            })
-        });
-        let timed: Vec<(u64, f64)> = row
-            .and_then(|r| r["lines"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|l| Some((l[0].as_u64()?, l[1].as_f64()?)))
-            .collect();
-        let on = |at: &[u32]| {
-            timed.iter().filter(|(l, _)| at.iter().any(|a| u64::from(*a) == *l)).map(|(_, s)| s).sum::<f64>()
         };
-        let held = |part: f64| part >= MIN_SHARE && part >= 0.5 * share;
-        let (slept, locked) = (on(&sleeps), on(&locks));
-        let found = if held(locked) {
-            Some(("lock-wait", locked, locks[0], "measured"))
-        } else if held(slept) {
-            Some((if polls(body, sleeps[0]) { "polling" } else { "idle-wait" }, slept, sleeps[0], "measured"))
-        } else if share >= MIN_SHARE && !sleeps.is_empty() && only_waits(body, &words) {
-            Some((if polls(body, sleeps[0]) { "polling" } else { "idle-wait" }, share, sleeps[0], "inferred"))
-        } else {
-            None
-        };
-        if let Some((kind, share, at, certainty)) = found {
-            let what = match kind {
-                "lock-wait" => "waiting for a lock",
-                "polling" => "sleeping in a loop that waits",
-                _ => "asleep",
-            };
-            let title = format!("{} · {:.1}% of the run {what}", body.name, share.min(1.0) * 100.0);
-            let note = match (kind, certainty) {
-                ("lock-wait", _) => "waits here for the lock",
-                (_, "measured") => "the time of this line is spent asleep",
-                _ => "the function does nothing but this wait",
-            };
-            out.push(issue(
-                kind,
-                format!("{kind}:{}::{}", body.file, body.name),
-                title,
-                &[body],
-                share,
-                vec![json!({"file": body.file, "line": at, "end_line": at, "note": note})],
-                (share * profiled, certainty),
-            ));
-        } else if !sleeps.is_empty() {
-            candidates.push((body, sleeps));
+        if let Some(found) = read_from_source(graph, body, &words, rows, (wall, profiled)) {
+            told.push(found);
+        } else if let Some((line, _)) = body.lines.iter().find(|(_, l)| calls(&format!("{l} "), words.sleeps)) {
+            candidates.push((body, *line));
         }
     }
+    let mut out: Vec<Value> = told.iter().map(issue).collect();
     // A sampler of the processor sees nothing while the program sleeps: what the plain run spent off the
     // processor is waiting, and the functions with a wait in them are where it can come from.
     let waiting = cpu.map_or(0.0, |cpu| (wall - cpu).max(0.0));
@@ -268,27 +441,24 @@ pub(super) fn find(
         candidates.truncate(MAX_CANDIDATES);
         let share = waiting / wall;
         let names: Vec<String> = candidates.iter().map(|(b, _)| format!("`{}`", b.name)).collect();
-        let locations = candidates
+        let locations: Vec<Value> = candidates
             .iter()
             .map(|(b, at)| {
-                json!({"file": b.file, "line": at[0], "end_line": at[0],
+                json!({"file": b.file, "line": at, "end_line": at,
                     "note": "contains a wait call (inferred from source, not timed)"})
             })
             .collect();
-        let targets: Vec<&Body> = candidates.iter().map(|(b, _)| *b).collect();
-        out.push(issue(
-            "idle-wait",
-            "idle-wait:run".to_owned(),
-            format!(
-                "{:.0}% of the run is waiting, not timed per function. May come from (inferred from source): {}",
-                share * 100.0,
-                names.join(", ")
-            ),
-            &targets,
-            share,
-            locations,
-            (waiting, "inferred"),
-        ));
+        let targets: Vec<Value> =
+            candidates.iter().map(|(b, _)| json!({"file": b.file, "name": b.name, "line": b.line})).collect();
+        let title = format!(
+            "{:.0}% of the run is waiting, not timed per function. May come from (inferred from source): {}",
+            share * 100.0,
+            names.join(", ")
+        );
+        out.push(json!({"id": "idle-wait:run", "kind": "idle-wait", "title": title, "targets": targets,
+            "share": share.clamp(0.0, 1.0), "strategies": ["concurrency"], "portable": false, "locations": locations,
+            "evidence": [{"label": "time waiting", "value": format!("{waiting:.3}s")}],
+            "risk": "medium", "blockers": [], "certainty": "inferred"}));
     }
     out
 }
@@ -302,7 +472,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(file), source).unwrap();
         let graph = Graph { files: vec![fa_graph::index_file(file, source, language)] };
-        find(dir.path(), &graph, rows.as_array().unwrap(), 1.0, Some(cpu), 1.0)
+        find(dir.path(), &graph, rows.as_array().unwrap(), &[], (1.0, Some(cpu)), 1.0)
             .iter()
             .map(|i| {
                 let text = |v: &Value| v.as_str().unwrap().to_owned();

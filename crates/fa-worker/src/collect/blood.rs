@@ -23,7 +23,13 @@ pub fn profile(
     ensure!(seen.samples > 0, "no samples taken: does the workload run long enough?");
     let declared = declared(root, &seen);
     let rows = rows(&seen, &declared, root, seconds);
-    Ok(super::answer(&seen, rows, |frame| known(frame, &declared), |_| None, seconds))
+    let waits = super::asked::waits(&seen, seconds, |frame| {
+        let row = declared.get(known(frame, &declared)?)?;
+        Some((row.file.clone(), row.name.clone(), row.line))
+    });
+    let mut answer = super::answer(&seen, rows, |frame| known(frame, &declared), |_| None, seconds);
+    answer["waits"] = serde_json::json!(waits);
+    Ok(answer)
 }
 
 #[cfg(windows)]
@@ -69,7 +75,13 @@ fn sample(
     let start = Command::new(&program, root).args(args).envs(envs).timeout(limit).keep_tail(64 * 1024);
     let (run, stacks) = fa_sys::sample::run(&start, &program, map.is_file().then_some(map.as_path()))?;
     ensure!(run.success(), "the profiling run failed. {}", run.failure_summary(6));
-    let seen = Seen { stacks: stacks.counts, waits: stacks.waits, lines: stacks.lines, samples: stacks.samples };
+    let seen = Seen {
+        stacks: stacks.counts,
+        waits: stacks.waits,
+        lines: stacks.lines,
+        samples: stacks.samples,
+        asked: stacks.asked,
+    };
     Ok((seen, run.sample.wall_s))
 }
 

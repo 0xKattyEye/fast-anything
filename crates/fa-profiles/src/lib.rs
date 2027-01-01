@@ -1,5 +1,5 @@
 //! The function profilers for the languages the worker does not sample itself. The worker runs
-//! the `fa-profiler` binary in a private copy of the project; it runs the command under the
+//! itself again with `--profiler` in a private copy of the project; it runs the command under the
 //! language's profiler and prints where the time went. Nothing here edits the user's code.
 
 mod backend;
@@ -24,4 +24,5 @@ mod swift;
 mod testing;
 mod util;
 
+pub use backend::{Wait, WaitKind};
 pub use measurement::measure_command;

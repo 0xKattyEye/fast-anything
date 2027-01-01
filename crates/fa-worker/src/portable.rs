@@ -776,10 +776,14 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     let mut functions = data["functions"].clone();
     let (index, links, graph) =
         if r.quick { (Value::Null, Value::Null, None) } else { describe(p, r, &data, &mut functions) };
+    let waits: Vec<fa_profiles::Wait> = serde_json::from_value(data["waits"].clone()).unwrap_or_default();
+    let profiled = data["profileSeconds"].as_f64().filter(|&s| s > 0.0).unwrap_or(sample.sample.wall_s);
+    if let Some(rows) = functions.as_array_mut() {
+        waits::without_joins(rows, &waits, profiled);
+    }
     let issues = match (&graph, functions.as_array()) {
         (Some(graph), Some(rows)) => {
-            let profiled = data["profileSeconds"].as_f64().filter(|&s| s > 0.0).unwrap_or(sample.sample.wall_s);
-            waits::find(&r.base, graph, rows, sample.sample.wall_s, sample.sample.cpu_s, profiled)
+            waits::find(&r.base, graph, rows, &waits, (sample.sample.wall_s, sample.sample.cpu_s), profiled)
         }
         _ => Vec::new(),
     };

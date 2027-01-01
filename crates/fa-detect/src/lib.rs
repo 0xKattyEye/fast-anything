@@ -83,7 +83,20 @@ pub fn detect(input: &DetectInput<'_>) -> Vec<Finding> {
     sort(&mut all);
     let mut merged = dedupe::dedupe(all, input.graph);
     sort(&mut merged);
+    polling_first(&mut merged);
     dedupe::fit_to_run(merged)
+}
+
+/// The time spent asking again and again is also the time of the timer that ends it. The asking can change.
+fn polling_first(findings: &mut Vec<Finding>) {
+    let at = |kind: &str| findings.iter().position(|f| f.detector == kind);
+    if let (Some(idle), Some(poll)) = (at("idle-wait"), at("polling"))
+        && idle < poll
+        && findings[idle].share + findings[poll].share > 1.0
+    {
+        let first = findings.remove(poll);
+        findings.insert(idle, first);
+    }
 }
 
 fn sort(findings: &mut [Finding]) {

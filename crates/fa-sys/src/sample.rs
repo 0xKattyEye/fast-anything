@@ -44,6 +44,10 @@ const PAUSE: Duration = Duration::from_millis(1);
 /// says little about all that went on since.
 const LATE: Duration = Duration::from_millis(50);
 
+/// How often the threads that wait are all looked at, and the most of them.
+const ROUND: Duration = Duration::from_millis(10);
+const SLEEPERS: usize = 48;
+
 /// The stacks a run was seen in, outermost function first, and the microseconds each stands for.
 ///
 /// A look stands for the time since the one before, and the threads that worked at that moment share
@@ -67,11 +71,14 @@ pub struct Stacks {
     /// For each function, the places it was at: its own line that ran, or the one with the call that
     /// was not over yet. A function that calls itself counts where it was last.
     pub lines: HashMap<String, BTreeMap<(String, u32), u64>>,
+    /// The stacks that ended in a call to Windows, each frame with its place: of threads that worked, and of
+    /// all that waited. Threads that wait at the same place at the same time count once.
+    pub asked: BTreeMap<Vec<Frame>, u64>,
 }
 
 /// A frame and the place in its source it was at.
-type Frame = (String, Place);
-type Place = Option<(String, u32)>;
+pub type Frame = (String, Place);
+pub type Place = Option<(String, u32)>;
 
 /// dbghelp may only be used by one thread at a time.
 static DBGHELP: Mutex<()> = Mutex::new(());
@@ -141,6 +148,8 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
     let mut home = 0;
     let mut waits: HashMap<Vec<u64>, (u64, u64)> = HashMap::new();
     let mut asleep: HashMap<u64, bool> = HashMap::new();
+    let mut blocked: HashMap<Vec<u64>, u64> = HashMap::new();
+    let mut round = (Instant::now(), ROUND);
     let mut last = Instant::now();
     let mut paused = Duration::ZERO;
     let mut checked_cycles = 0u64;
@@ -173,7 +182,8 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
             }
         }
         let mut busy = Vec::new();
-        for thread in threads.values_mut() {
+        let mut moving = HashSet::new();
+        for (&id, thread) in &mut threads {
             // The innermost frame says whether the thread worked or had just gone to wait.
             let before = thread.cycles;
             if worked(thread)
@@ -184,6 +194,7 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
                     checked_cycles = checked_cycles.saturating_add(thread.cycles.saturating_sub(before));
                 }
                 busy.push(stack);
+                moving.insert(id);
             }
         }
         let since = std::mem::replace(&mut last, Instant::now()).elapsed().min(LATE);
@@ -195,6 +206,23 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
         }
         for stack in busy {
             count(&mut seen, stack, part);
+        }
+        let (before, wait) = round;
+        if before.elapsed() >= wait && !paused.is_zero() {
+            let start = Instant::now();
+            let since = (start - before).min(wait + LATE);
+            let stacks: HashSet<Vec<u64>> = threads
+                .iter()
+                .filter(|(id, _)| !moving.contains(id))
+                .take(SLEEPERS)
+                .filter_map(|(_, thread)| read(&process, thread))
+                .filter(|stack| sleeps(&process, stack, &mut asleep))
+                .collect();
+            // A round over many threads is rarer, so that it never takes the time of the looks at the work.
+            round = (start, ROUND.max(start.elapsed() * 10));
+            for stack in stacks {
+                *blocked.entry(stack).or_default() += u64::try_from(since.as_micros()).unwrap_or(0);
+            }
         }
     }
     drop(ahead);
@@ -216,8 +244,11 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
         ..Stacks::default()
     };
     let mut places = HashMap::new();
-    let work = seen.into_iter().map(|(stack, count)| (stack, count, true));
-    for (stack, (count, times), worked) in work.chain(waits.into_iter().map(|(stack, count)| (stack, count, false))) {
+    let work = seen.into_iter().map(|(stack, count)| (stack, count, Look::Worked));
+    let work = work.chain(waits.into_iter().map(|(stack, count)| (stack, count, Look::Idle)));
+    for (stack, (count, times), look) in
+        work.chain(blocked.into_iter().map(|(stack, spent)| (stack, (spent, 0), Look::Blocked)))
+    {
         let frames: Vec<Frame> = stack
             .iter()
             .enumerate()
@@ -259,6 +290,12 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
                     .clone()
             })
             .collect();
+        if look == Look::Blocked || look == Look::Worked && frames.last().is_some_and(|(name, _)| system(name)) {
+            *stacks.asked.entry(frames.clone()).or_default() += count;
+        }
+        if look == Look::Blocked {
+            continue;
+        }
         let mut seen = HashSet::new();
         for (name, place) in frames.iter().rev() {
             if let Some(place) = place
@@ -268,13 +305,23 @@ pub fn run(command: &Command, program: &Path, map: Option<&Path>) -> Result<(Com
             }
         }
         let frames = frames.into_iter().map(|(name, _)| name).collect();
-        let kind = if worked { &mut stacks.counts } else { &mut stacks.waits };
+        let kind = if look == Look::Worked { &mut stacks.counts } else { &mut stacks.waits };
         *kind.entry(frames).or_default() += count;
         stacks.samples += times;
     }
     stacks.places = places;
     drop(symbols);
     Ok((done, stacks))
+}
+
+/// Which look a stack is from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Worked,
+    /// No thread worked, and this one says best why.
+    Idle,
+    /// One of the threads that waited.
+    Blocked,
 }
 
 /// Puts the thread that looks before the ones it looks at, which may keep every core busy. It
@@ -334,13 +381,27 @@ fn waiting(process: &Handle, threads: &HashMap<u32, Thread>, asleep: &mut HashMa
 
 /// Whether the innermost frame of a stack is a call a thread sleeps in.
 fn sleeps(process: &Handle, stack: &[u64], asleep: &mut HashMap<u64, bool>) -> bool {
-    stack.first().is_some_and(|&at| *asleep.entry(at).or_insert_with(|| waits(&name(process, at).0)))
+    let Some(&at) = stack.first() else { return false };
+    if let Some(&known) = asleep.get(&at) {
+        return known;
+    }
+    let name = name(process, at).0;
+    // Right after the start Windows may not know the name yet. It is asked again at the next look.
+    if !name.is_empty() {
+        asleep.insert(at, waits(&name));
+    }
+    waits(&name)
 }
 
 fn count(stacks: &mut HashMap<Vec<u64>, (u64, u64)>, stack: Vec<u64>, part: u64) {
     let row = stacks.entry(stack).or_default();
     row.0 += part;
     row.1 += 1;
+}
+
+/// Whether a function is the last step into Windows, such as `NtReadFile`.
+fn system(name: &str) -> bool {
+    ["Nt", "Zw"].iter().any(|start| name.strip_prefix(start).is_some_and(|rest| rest.starts_with(char::is_uppercase)))
 }
 
 /// Whether a function of Windows is one a thread sleeps in: it was seen on its way in or out, and
@@ -834,7 +895,7 @@ fn main() {
         };
         let all = (stacks.counts.values().sum::<u64>() + stacks.waits.values().sum::<u64>()) as f64;
         let rest = within(&stacks.waits, "fa_rest") / all * done.sample.wall_s;
-        assert!((1.1..1.9).contains(&rest), "a wait of 1.5 s was seen as {rest:.2} s");
+        assert!((1.1..1.9).contains(&rest), "a wait of 1.5 s was seen as {rest:.2} s: {:?}", stacks.waits);
         assert!(within(&stacks.counts, "fa_rest") < all * 0.02);
         // Three threads work side by side for some time: that time counts, not three times of it.
         let took: f64 = done.stdout.lines().last().unwrap().parse().unwrap();

@@ -181,7 +181,13 @@ fn from_issue(scan: &Scan, issue: &Issue) -> Finding {
 
 fn from_function(scan: &Scan, h: &Hot) -> Finding {
     let found = cause(scan, h);
-    let certainty = if found.kind == "hot-compute" { Certainty::Unknown } else { Certainty::Likely };
+    let counted = matches!(found.kind.as_str(), "disk" | "network" | "query" | "process")
+        && scan.facts(h).is_some_and(|facts| !facts.io.is_empty());
+    let certainty = match found.kind.as_str() {
+        "hot-compute" => Certainty::Unknown,
+        _ if counted => Certainty::Measured,
+        _ => Certainty::Likely,
+    };
     let mut row = draft(&found.kind, takes(h.symbol.subject(), found.share), found.share, certainty);
     let line = found.lines.first().map_or(h.symbol.line, |first| first.line);
     row.place = Some(Place { line: Some(line), ..Place::of(&h.symbol) });
@@ -266,6 +272,25 @@ pub fn findings(scan: &Scan) -> Findings {
         rows.push(from_issue(scan, issue));
         covered.extend(issue.targets.iter().map(|target| (target.clone(), issue.share)));
     }
+    for child in &scan.child_processes {
+        let share = if scan.seconds > 0.0 { (child.seconds / scan.seconds).min(1.0) } else { 0.0 };
+        if child.site.as_ref().is_some_and(|site| is_covered(&covered, site, share)) {
+            continue;
+        }
+        let mut row = draft("process", format!("Waits for the program {}", child.command), share, Certainty::Measured);
+        let runs = if child.count == 1 { "run" } else { "runs" };
+        row.evidence.push(format!("{} {runs}, {:.2} s in all", child.count, child.seconds));
+        row.place = child.site.as_ref().map(|site| Place { line: child.line.or(Some(site.line)), ..Place::of(site) });
+        row.lines = row
+            .place
+            .as_ref()
+            .and_then(|at| at.line)
+            .map(|line| HotLine { line, share, ..HotLine::default() })
+            .into_iter()
+            .collect();
+        covered.extend(child.site.iter().map(|site| (site.clone(), share)));
+        rows.push(row);
+    }
     let functions = if scan.level == Level::Workload { Vec::new() } else { by_cost(scan) };
     for h in functions {
         let share = share_of(scan, h);
@@ -296,18 +321,6 @@ pub fn findings(scan: &Scan) -> Findings {
             rows.push(draft("library", title, library.share, Certainty::Measured));
         }
     }
-    for child in &scan.child_processes {
-        let share = if scan.seconds > 0.0 { (child.seconds / scan.seconds).min(1.0) } else { 0.0 };
-        if child.site.as_ref().is_some_and(|site| is_covered(&covered, site, share)) {
-            continue;
-        }
-        let mut row = draft("process", format!("Waits for the program {}", child.command), share, Certainty::Measured);
-        let runs = if child.count == 1 { "run" } else { "runs" };
-        row.evidence.push(format!("{} {runs}, {:.2} s in all", child.count, child.seconds));
-        row.place = child.site.as_ref().map(|site| Place { line: child.line.or(Some(site.line)), ..Place::of(site) });
-        rows.push(row);
-    }
-
     // Code outside any function, where a script does much of its work.
     for (file, share) in scan.account.iter().flat_map(|part| &part.files).filter(|(_, share)| *share >= 0.1) {
         let mut row =

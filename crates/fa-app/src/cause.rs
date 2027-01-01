@@ -190,23 +190,29 @@ pub fn hot_lines(scan: &Scan, h: &Hot) -> Vec<HotLine> {
     h.lines.iter().flatten().take(3).map(line).collect()
 }
 
-/// What the work on a line is, and what to try about it.
-type Deed = (&'static str, &'static str);
-const QUERY: Deed = ("runs a database query", "Ask for many rows in one query, or keep an answer that repeats.");
-const REQUEST: Deed = ("makes a web request", "Ask for many items in one request, or keep an answer that repeats.");
-const FILES: Deed = ("works with files", "Do it once and keep the result, or handle many files at once.");
-const PROGRAM: Deed = ("starts a program", "Start it once and hand it many items.");
+/// What the work on a line is, what to try about it, and the kind of problem it makes of a function that
+/// does little else. Empty when it is computing like any other.
+type Deed = (&'static str, &'static str, &'static str);
+const QUERY: Deed =
+    ("runs a database query", "Ask for many rows in one query, or keep an answer that repeats.", "query");
+const REQUEST: Deed =
+    ("makes a web request", "Ask for many items in one request, or keep an answer that repeats.", "network");
+const FILES: Deed = ("works with files", "Do it once and keep the result, or handle many files at once.", "disk");
+const PROGRAM: Deed = ("starts a program", "Start it once and hand it many items.", "process");
 const REGEX: Deed = (
     "compiles a regular expression",
     "Reuse a compiled expression only for fixed patterns and flags. Preserve match state.",
+    "",
 );
-const ENCODE: Deed = ("converts data to or from text", "Convert once and pass the result on.");
-const SORT: Deed = ("sorts", "Sort once and keep the order, or pick only the few items that are needed.");
-const COPY: Deed = ("copies a whole structure", "Copy only what changes.");
-const SEARCH: Deed = ("searches a list item by item", "Build a set or a map once when the same list is asked often.");
-const MEMORY: Deed = ("allocates new memory", "Give it its full size once, or reuse a buffer.");
-const FORMAT: Deed = ("builds text from a format", "Write the parts directly when the format is fixed.");
-const LIST: Deed = ("builds a new list", "Keep the list while its input does not change, or do the work in one pass.");
+const ENCODE: Deed = ("converts data to or from text", "Convert once and pass the result on.", "");
+const SORT: Deed = ("sorts", "Sort once and keep the order, or pick only the few items that are needed.", "");
+const COPY: Deed = ("copies a whole structure", "Copy only what changes.", "");
+const SEARCH: Deed =
+    ("searches a list item by item", "Build a set or a map once when the same list is asked often.", "");
+const MEMORY: Deed = ("allocates new memory", "Give it its full size once, or reuse a buffer.", "");
+const FORMAT: Deed = ("builds text from a format", "Write the parts directly when the format is fixed.", "");
+const LIST: Deed =
+    ("builds a new list", "Keep the list while its input does not change, or do the work in one pass.", "");
 
 /// Calls whose name leaves no doubt about what they do: the files they are written in, the name, the deed,
 /// and whether the call is heavy. A heavy one says where the time is even next to other calls; a light one
@@ -289,11 +295,19 @@ fn deed_at(facts: Option<&Facts>, file: &str, line: u32) -> Option<(Deed, bool)>
     })
 }
 
+/// The one line of a function that waits for a file, a program, the network or a database.
+fn only_deed(facts: &Facts, file: &str) -> Option<u32> {
+    let waits = |line: &u32| deed_at(Some(facts), file, *line).is_some_and(|((.., kind), _)| !kind.is_empty());
+    let mut lines: Vec<u32> = facts.sites.iter().map(|site| site.line).filter(waits).collect();
+    lines.dedup();
+    if let [line] = lines[..] { Some(line) } else { None }
+}
+
 /// One line that takes most of a function's time is where to look, whatever else the function holds.
 fn line_advice(facts: Option<&Facts>, h: &Hot, lines: &[HotLine]) -> Option<String> {
     let first = lines.first().filter(|first| first.share >= whole(h) * 0.4)?;
     let place = format!("Start at line {}, {} of the run.", first.line, percent_1(first.share));
-    if let Some(((does, instead), in_loop)) = deed_at(facts, &h.symbol.file, first.line) {
+    if let Some(((does, instead, _), in_loop)) = deed_at(facts, &h.symbol.file, first.line) {
         let when = if in_loop { "on every pass of a loop" } else { "each time it runs" };
         return Some(format!("{place} It {does} {when}. {instead}"));
     }
@@ -477,11 +491,24 @@ pub fn cause(scan: &Scan, h: &Hot) -> Cause {
         .map(|issue| issue.kind.as_str())
         .or(pattern.map(|p| p.kind.as_str()))
         .or(issue.map(|issue| issue.kind.as_str()).filter(|kind| said(kind)))
-        .unwrap_or("hot-compute")
-        .to_string();
+        .unwrap_or("hot-compute");
     let share = share_of(scan, h);
     let charged = charged_share(scan, h);
-    let lines = hot_lines(scan, h);
+    let mut lines = hot_lines(scan, h);
+    // No sample told a line: the pattern has one, and so has the only call that waits.
+    let known = || pattern.map(|p| p.line).or_else(|| only_deed(facts?, &h.symbol.file));
+    if lines.is_empty()
+        && charged >= 0.05
+        && let Some(line) = known()
+    {
+        lines.push(HotLine { line, share, ..HotLine::default() });
+    }
+    // A function that computes little itself is as slow as what its busiest line asks for. Only a replay tells
+    // its own code from the built-ins it calls.
+    let light = scan.level != Level::Replay || h.share <= share * 0.5;
+    let asks = lines.first().filter(|first| light && first.share >= share * 0.6);
+    let asks = asks.and_then(|first| deed_at(facts, &h.symbol.file, first.line)).map(|((.., kind), _)| kind);
+    let kind = asks.filter(|asks| kind == "hot-compute" && !asks.is_empty()).unwrap_or(kind).to_string();
     let operation = operation(scan, h, issue, facts, share);
     let often = often(scan, h, share, facts);
     let advice = often.as_ref().and_then(|(_, text)| text.clone());
@@ -614,7 +641,7 @@ fn keep_calls(facts: Option<&Facts>, h: &Hot, lines: &[HotLine], site: Option<&S
     }
     let known = parts.len();
     let deed = first.and_then(|first| deed_at(facts, &h.symbol.file, first.line));
-    if let Some(((does, _), _)) = deed {
+    if let Some(((does, ..), _)) = deed {
         parts.push(format!("It {does}."));
     }
     let simple =

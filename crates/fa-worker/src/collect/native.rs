@@ -57,6 +57,9 @@ pub fn profile(
                 *known.entry(place).or_default() += count;
             }
         }
+        for (stack, count) in stacks.asked {
+            *all.asked.entry(stack).or_default() += count;
+        }
         all.samples += stacks.samples;
         wall += run.sample.wall_s;
         runs += 1;
@@ -175,6 +178,10 @@ fn answer(seen: &Seen, places: &HashMap<String, (String, u32)>, root: &Path, sec
     let library = |frame: &str| places.get(frame).and_then(|(file, _)| package(file));
     let mut answer = super::answer(seen, rows, resolve, library, seconds);
     answer["notes"] = json!(notes);
+    answer["waits"] = json!(super::asked::waits(seen, seconds, |frame| {
+        let row = own.get(frame)?;
+        Some((row.file.clone(), row.name.clone(), row.line))
+    }));
     answer
 }
 

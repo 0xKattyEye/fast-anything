@@ -1,6 +1,7 @@
 //! Function profilers built into the worker, for runtimes no other profiler covers. Each runs the
 //! workload once under the runtime's own means of watching it and answers like a custom collector.
 
+mod asked;
 pub mod blood;
 mod jvm;
 #[cfg(any(windows, test))]
@@ -22,6 +23,9 @@ type Stacks = BTreeMap<Vec<String>, u64>;
 /// Where each frame was in its source, and what it counts for there.
 type Places = HashMap<String, BTreeMap<(String, u32), u64>>;
 
+/// The stacks that ended in the system, each frame with its place, and the microseconds there.
+type Asked = BTreeMap<Vec<(String, Option<(String, u32)>)>, u64>;
+
 /// What a profiler saw of one or more runs.
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -30,6 +34,7 @@ pub struct Seen {
     waits: Stacks,
     lines: Places,
     samples: u64,
+    asked: Asked,
 }
 
 impl Seen {

@@ -21,8 +21,8 @@ pub enum Type {
 pub fn type_of(kind: &str) -> Type {
     match kind {
         "n-plus-one" | "repeated-io" | "repeated-call" => Type::Repeat,
-        "io-in-loop" => Type::Disk,
-        "sequential-waits" | "polling" | "idle-wait" | "await-in-loop" | "idle" => Type::Wait,
+        "io-in-loop" | "disk" => Type::Disk,
+        "sequential-waits" | "polling" | "idle-wait" | "await-in-loop" | "idle" | "network" | "query" => Type::Wait,
         "lock-wait" => Type::Lock,
         "slow-startup" => Type::Startup,
         "memory-churn" => Type::Memory,
@@ -44,6 +44,7 @@ pub fn is_counted(kind: &str) -> bool {
             | "sequential-waits"
             | "lock-wait"
             | "idle-wait"
+            | "polling"
             | "slow-startup"
             | "memory-churn"
     )
@@ -103,7 +104,7 @@ pub fn advice(kind: &str) -> Option<(&'static str, &'static str)> {
             "Check duplicate keys, missing rows, transaction boundaries and query counts.",
         ),
         "repeated-io" => (
-            "Test batching independent reads only if it preserves each request and its result.",
+            "Read it once and keep what was read, or ask for many items at once.",
             "Check freshness, permissions, retries and write ordering.",
         ),
         "sequential-waits" => (
@@ -213,6 +214,18 @@ pub fn advice(kind: &str) -> Option<(&'static str, &'static str)> {
         "await-in-loop" => (
             "Trace data dependencies between iterations before trying bounded parallel work.",
             "An await in a loop alone is no evidence that iterations are independent.",
+        ),
+        "disk" => (
+            "Read or write only the part that is needed, in large pieces, and keep what is used again.",
+            "Check that the file cannot change in between, and that everything written still arrives.",
+        ),
+        "network" => (
+            "Ask once for many items, keep answers that stay valid, or ask while other work goes on.",
+            "Keep timeouts, retries, limits of the service and the order of results.",
+        ),
+        "query" => (
+            "Ask for all rows in one query, and check that the columns searched have an index.",
+            "Keep the transaction, the order and the missing rows as they are.",
         ),
         "io-in-loop" => (
             "Measure the calls made per item and test batching if the reads are independent.",
