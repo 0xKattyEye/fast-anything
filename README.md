@@ -28,10 +28,12 @@
 
 Give it a command you already run. Fast Anything runs it in a private copy of your project and names what costs the time. You or your agent edit the code. Then it tells you whether the command is faster and still gives the same result. It never edits your code.
 
+**4.5.1 is a big update:** rewritten in Rust, with four functions in place of the old tools, eight languages down to the line, the cause and the waits, and no more automatic edits. See [what changed](CHANGELOG.md#451).
+
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/terminal.png">
-    <img src="docs/assets/terminal.gif" width="960" alt="fast find names the slow line, fast explain shows why, and fast check confirms the edit is faster with the same result">
+    <img src="docs/assets/terminal.gif" width="720" alt="fast find names the slow line, fast explain shows why, and fast check confirms the edit is faster with the same result">
   </picture>
 </p>
 
