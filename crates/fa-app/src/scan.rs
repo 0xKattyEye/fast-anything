@@ -220,9 +220,13 @@ pub struct Usage {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Part {
     pub kind: String,
     pub share: f64,
+    /// For code outside any function: the files it is in, with their part of the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<(String, f64)>,
 }
 
 /// Installed code the run spends time in, and the functions of the project that ask for it.

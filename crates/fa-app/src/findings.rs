@@ -306,6 +306,23 @@ pub fn findings(scan: &Scan) -> Findings {
         rows.push(row);
     }
 
+    // Code outside any function, where a script does much of its work.
+    for (file, share) in scan.account.iter().flat_map(|part| &part.files).filter(|(_, share)| *share >= 0.1) {
+        let mut row =
+            draft("top-level", takes(&format!("The top level of {file}"), *share), *share, Certainty::Unknown);
+        let code = scan.hot.iter().find(|h| h.symbol.file == *file && h.symbol.subject() == file);
+        row.lines = code.map(|h| hot_lines(scan, h)).unwrap_or_default();
+        row.place = Some(Place { file: file.clone(), function: None, line: row.lines.first().map(|line| line.line) });
+        if let Some(first) = row.lines.first().filter(|first| first.share >= share * 0.4) {
+            row.attempt = format!(
+                "Start at line {}, {} of the run. Check how often it runs and whether each pass is needed.",
+                first.line,
+                percent(first.share)
+            );
+        }
+        rows.push(row);
+    }
+
     let account = account(scan);
     for part in &account {
         let by: &[Type] = match part.kind.as_str() {
@@ -314,7 +331,8 @@ pub fn findings(scan: &Scan) -> Findings {
             "collector" => &[Type::Memory],
             _ => continue,
         };
-        let explained: f64 = rows.iter().filter(|row| by.contains(&row.family)).map(|row| row.share).sum();
+        let explains = |row: &&Finding| by.contains(&row.family) || row.kind == part.kind;
+        let explained: f64 = rows.iter().filter(explains).map(|row| row.share).sum();
         // Starting the runtime matters only when it is much of the run.
         let least = if part.kind == "outside" { 0.4 } else { 0.1 };
         if part.share >= least && explained < part.share * 0.5 {
@@ -514,4 +532,27 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
             .collect(),
         finding: finding.cloned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan;
+
+    #[test]
+    fn code_outside_functions_is_named_by_its_file_and_line() {
+        let symbol = Symbol { file: "app.py".into(), name: "<module>".into(), line: 1 };
+        let part = scan::Part { kind: "top-level".into(), share: 0.8, files: vec![("app.py".into(), 0.8)] };
+        let scan = Scan {
+            seconds: 1.0,
+            hot: vec![Hot { symbol, own: 0.8, lines: Some(vec![(3, 0.7)]), ..Hot::default() }],
+            account: vec![part],
+            ..Scan::default()
+        };
+        let found = findings(&scan).findings;
+        let [row] = found.as_slice() else { panic!("one problem, told once: {found:?}") };
+        assert_eq!(row.title, "The top level of app.py takes 80% of the run");
+        assert_eq!(row.place, Some(Place { file: "app.py".into(), function: None, line: Some(3) }));
+        assert!(row.attempt.starts_with("Start at line 3, 70% of the run."), "{}", row.attempt);
+    }
 }

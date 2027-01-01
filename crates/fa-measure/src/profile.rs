@@ -786,7 +786,9 @@ impl Merge<'_> {
         let watched = reports.iter().map(|r| r.watched_s).fold(0.0, f64::max);
         let ran = reports.iter().filter_map(|r| r.ran_s).fold(0.0, f64::max);
         if ran > 0.0 {
-            sample.wall_s = sample.wall_s.min(ran);
+            // The runtime starts slower with a probe in it. The clean run bounds that part.
+            let real = meta.clean_wall_s.map_or(ran, |clean| ran.min(clean.max(watched)));
+            sample.wall_s = sample.wall_s.min(real);
         } else if watched > 0.0
             && let Some(clean) = meta.clean_wall_s
         {

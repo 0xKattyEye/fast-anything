@@ -36,10 +36,15 @@ fn kind(stack: &[&FunctionStat]) -> Option<&'static str> {
 /// profile itself is left out, because that program's own time is there.
 pub fn of(p: &Profile, started: &Children) -> Vec<Value> {
     let mut seconds: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut files: BTreeMap<&str, f64> = BTreeMap::new();
     for stack in &p.stacks {
         let frames: Vec<&FunctionStat> = stack.frames.iter().filter_map(|&i| p.functions.get(i as usize)).collect();
         if let Some(kind) = kind(&frames).filter(|_| !frames.is_empty()) {
             *seconds.entry(kind).or_default() += stack.self_s;
+            let file = frames.iter().rev().find(|f| kind == "top-level" && f.origin == Origin::Project);
+            if let Some(f) = file {
+                *files.entry(f.symbol.file.as_str()).or_default() += stack.self_s;
+            }
         }
     }
     if let Some(idle) = seconds.get_mut("idle") {
@@ -54,7 +59,19 @@ pub fn of(p: &Profile, started: &Children) -> Vec<Value> {
     seconds.insert("outside", all - seen);
     let mut rows: Vec<(&str, f64)> = seconds.into_iter().filter(|(_, spent)| *spent >= all * 0.005).collect();
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-    rows.into_iter().map(|(kind, spent)| json!({"kind": kind, "share": spent / all})).collect()
+    let mut files: Vec<(&str, f64)> = files.into_iter().map(|(file, spent)| (file, spent / all)).collect();
+    files.retain(|(_, share)| *share >= 0.02);
+    files.sort_by(|a, b| b.1.total_cmp(&a.1));
+    files.truncate(5);
+    rows.into_iter()
+        .map(|(kind, spent)| {
+            let mut row = json!({"kind": kind, "share": spent / all});
+            if kind == "top-level" {
+                row["files"] = json!(files);
+            }
+            row
+        })
+        .collect()
 }
 
 /// The share of the run each library takes, the largest first, with the functions of the project that
@@ -150,6 +167,8 @@ mod tests {
             near(share("loading"), 0.3) && near(share("project"), 0.2) && near(share("top-level"), 0.1),
             "{rows:?}"
         );
+        let top = rows.iter().find(|r| r["kind"] == "top-level").unwrap();
+        assert_eq!(top["files"][0][0], "app.py", "{top}");
         assert!(near(share("collector"), 0.05) && near(share("library"), 0.1) && near(share("outside"), 0.249));
         assert!(of(&Profile::default(), &Children::default()).is_empty());
     }

@@ -194,8 +194,13 @@ fn time_in_the_probe_is_subtracted_from_the_wall_time_but_never_below_the_clean_
     assert_eq!(wall(1.2, Some(3.0)), 2.0, "a slow clean run adds nothing");
     assert_eq!(wall(1.2, None), 2.0);
     // The process that was started knows how long it ran, whatever another run took.
-    let r = ProbeReport { watched_s: 1.0, ran_s: Some(1.1), ..report(vec![pf("a.py", "f", 1, 1.0, 1.0)]) };
-    assert_eq!(assemble(&[r], &[], None, meta(2.0, Some(1.8))).sample.wall_s, 1.1);
+    let ran = |clean| {
+        let r = ProbeReport { watched_s: 1.0, ran_s: Some(1.1), ..report(vec![pf("a.py", "f", 1, 1.0, 1.0)]) };
+        assemble(&[r], &[], None, meta(2.0, Some(clean))).sample.wall_s
+    };
+    assert_eq!(ran(1.8), 1.1);
+    assert_eq!(ran(1.04), 1.04, "the runtime started slower under the probe");
+    assert_eq!(ran(0.5), 1.0, "never less than what was watched");
     assert!(probed(2.0, None, 0.4).notes.iter().any(|n| n.contains("20%")), "{:?}", probed(2.0, None, 0.4).notes);
     assert!(probed(2.0, None, 0.05).notes.is_empty(), "a small cost is not worth a note");
 }

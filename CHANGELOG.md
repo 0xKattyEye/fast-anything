@@ -161,7 +161,7 @@ Fast Anything 4 is free and open source. Run `fast-anything` to open the guided 
 
 ## 3.0.0
 
-V3 is a rewrite. It measures a real command, tries changes in private copies and delivers a verified patch. Coming from 1.x? Read [Moving from V1 to V3](docs/migrating-from-v1.md) first: the commands and the install have changed.
+V3 is a rewrite. It measures a real command, tries changes in private copies and delivers a verified patch. Coming from 1.x? Read [Moving from V1 to V3](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/docs/migrating-from-v1.md) first: the commands and the install have changed.
 
 ### Added
 

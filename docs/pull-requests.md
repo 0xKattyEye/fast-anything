@@ -46,4 +46,4 @@ A change to the policy, to `fast.toml`, to the packages, to the tests or to a sc
 
 ## GitHub Actions
 
-`fast pr --github` reads the pull request from the Actions event. It works only for a pull request that the owner of a private repository opened from a branch of that repository. The workflow in [.github/workflows](../.github/workflows/fast-anything-pr.yml) shows one setup. It never comments or edits anything.
+`fast pr --github` reads the pull request from the Actions event. It works only for a pull request that the owner of a private repository opened from a branch of that repository. The workflow in [.github/workflows](https://github.com/EL4CTEO/fast-anything/blob/master/.github/workflows/fast-anything-pr.yml) shows one setup. It never comments or edits anything.

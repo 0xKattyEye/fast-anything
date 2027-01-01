@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::findings::{Certainty, Findings};
+use crate::findings::{Certainty, Findings, Place};
 use crate::kinds;
 use crate::paths;
 use crate::scan::Scan;
@@ -32,25 +32,42 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
             finding.attempt =
                 "Go through the inner list once and index it by that key. Then look each match up in the index.".into();
         }
+        // Python is seen on the line after a slow comparison, when that line calls something.
+        if finding.kind == "top-level"
+            && let Some(first) = finding.lines.first_mut()
+            && let Some(above) = first.line.checked_sub(1).filter(|above| asks_a_list(text, *above))
+            && line_of(text, above)
+                .is_some_and(|code| code.trim_start().starts_with("if ") && code.trim_end().ends_with(':'))
+        {
+            first.line = above;
+            finding.place = Some(Place { line: Some(above), ..place.clone() });
+        }
+        let Some(place) = &finding.place else { continue };
         let calls = scan.hot.iter().find(|hot| place.is(&hot.symbol)).and_then(|hot| hot.calls);
         if finding.kind == "hot-compute"
             && calls.is_none_or(|calls| calls >= MANY)
             && finding.lines.iter().take(2).any(|line| searches(text, line.line))
+            || finding.kind == "top-level" && finding.lines.iter().take(1).any(|line| asks_a_list(text, line.line))
         {
+            let whole = finding.kind == "hot-compute";
             let kind = "linear-search-in-loop";
             finding.kind = kind.into();
             finding.family = kinds::type_of(kind);
             finding.label = kinds::name(kind);
             finding.certainty = Certainty::Likely;
-            finding.evidence.push("Every call goes through the list until it finds a match".into());
-            finding.attempt = "Index the list once by the value it is searched for, before the calls. Then look each \
-                               one up in the index."
-                .into();
+            let each = if whole { "call" } else { "pass" };
+            finding.evidence.push(format!("Every {each} goes through the list until it finds a match"));
+            finding.attempt = if whole {
+                "Index the list once by the value it is searched for, before the calls. Then look each one up in the index."
+            } else {
+                "Keep the values in a set as well, and ask the set."
+            }
+            .into();
             finding.keep = "Keep the first match when there are several, and the answer when there is none.".into();
             if finding.number <= 1 {
                 found.port = None;
             }
-        } else if finding.kind == "hot-compute"
+        } else if matches!(finding.kind.as_str(), "hot-compute" | "top-level")
             && let Some(what) = finding.lines.iter().take(1).find_map(|line| {
                 let code = without_texts(line_of(text, line.line)?);
                 let again = line.loop_depth.is_some_and(|depth| depth > 0) || code.contains("=>");
@@ -102,6 +119,23 @@ fn built(code: &str) -> Option<String> {
     });
     let found = COSTLY.as_ref()?.captures(code)?;
     found.get(1).or_else(|| found.get(2)).map(|name| name.as_str().to_string())
+}
+
+/// Whether this line asks if a list holds a value: `list.includes(x)`, or `x in name` where the name is a list.
+fn asks_a_list(text: &[String], line: u32) -> bool {
+    static ASKS: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\.(?:includes|indexOf)\(|\bin\s+([A-Za-z_]\w*)\s*(?:\W|$)").ok());
+    let code = line_of(text, line).map(without_texts).unwrap_or_default();
+    let code = code.trim();
+    let Some(found) = ASKS.as_ref().filter(|_| !code.starts_with("for ") || code.contains(".includes(")) else {
+        return false;
+    };
+    let Some(found) = found.captures(code) else { return false };
+    let Some(name) = found.get(1) else { return true };
+    text.iter().any(|line| {
+        let set = line.trim().strip_prefix(name.as_str()).map(str::trim_start).and_then(|rest| rest.strip_prefix('='));
+        set.is_some_and(|value| value.trim_start().starts_with(['[']) || value.trim_start().starts_with("list("))
+    })
 }
 
 /// Whether this line looks for one item of a list by comparing each: a loop that stops at the first match, or
@@ -187,7 +221,7 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{built, matched, searches, without_texts};
+    use super::{asks_a_list, built, matched, searches, without_texts};
 
     #[test]
     fn texts_are_left_out_and_code_stays() {
@@ -232,6 +266,15 @@ mod tests {
         ] {
             assert_eq!(built(code).as_deref(), what, "{code}");
         }
+    }
+
+    #[test]
+    fn a_question_to_a_list_is_told_from_one_to_a_set() {
+        let asks = |code: &str, line: u32| asks_a_list(&code.lines().map(String::from).collect::<Vec<_>>(), line);
+        assert!(asks("seen = []\nfor x in xs:\n    if x not in seen:", 3));
+        assert!(!asks("seen = set()\nfor x in xs:\n    if x not in seen:", 3));
+        assert!(!asks("xs = [1]\nfor x in xs:", 2));
+        assert!(asks("for (const i of n) if (!seen.includes(i)) seen.push(i);", 1));
     }
 
     #[test]

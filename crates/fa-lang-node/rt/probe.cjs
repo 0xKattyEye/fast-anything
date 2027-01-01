@@ -376,9 +376,9 @@ function start() {
     const addLines = (n, f, us) => {
       if (!funcs[f].project || !Array.isArray(n.positionTicks)) return;
       // The worker counts calls separately. A recovered sample is no longer the caller's own
-      // work, and identifies the callee but no particular line inside it.
+      // work, and identifies the callee but no particular line inside it, unless it was seen at one only.
       const change = lineChanges.get(n.id);
-      us -= change?.receivedUs || 0;
+      if (new Set(n.positionTicks.map((t) => t.line)).size !== 1) us -= change?.receivedUs || 0;
       if (!(us > 0)) return;
       const positions = change?.remaining
         ? Array.from(change.remaining, ([line, ticks]) => ({ line, ticks }))

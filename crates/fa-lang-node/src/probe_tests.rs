@@ -698,3 +698,21 @@ console.log(found);
     // The spacing of the samples is the one that was measured, not the one that was asked for.
     assert!(report.interval_s > 0.0 && report.interval_s < 0.05, "{}", report.interval_s);
 }
+
+/// The same for code outside any function: its caller is the loader of Node, and it has no name to be called by.
+#[test]
+fn time_in_a_built_in_goes_to_the_file_that_called_it_not_to_the_loader() {
+    let script = "const seen = [];\nfor (let i = 0; i < 20000; i++) if (!seen.includes(i)) seen.push(i);\n";
+    let p = Project::new(&[("top.cjs", script), ("top.mjs", script)]);
+    for file in ["top.cjs", "top.mjs"] {
+        let spec = p.spec(ProbeMode::Profile);
+        let out = p.run(&spec, &[file]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let report = p.report(&spec);
+        let top = function(&report, file, "(module)");
+        let sampled: f64 = report.functions.iter().map(|f| f.self_s).sum();
+        assert!(top.self_s > 0.05 && top.self_s > 0.5 * sampled, "{file}: {:.3} s of {sampled:.3} s", top.self_s);
+        let line = top.lines.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(line, _)| *line);
+        assert_eq!(line, Some(2), "{file}: {:?}", top.lines);
+    }
+}

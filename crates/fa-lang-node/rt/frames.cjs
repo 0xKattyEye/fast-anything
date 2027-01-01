@@ -9,6 +9,9 @@
 // Two facts in the profile show these samples. The caller's ticks sit on a line that calls the
 // function by name. And the samples next to them in time are the function's own. A sample is moved
 // to the function only when both hold, and never more samples than the ticks on such lines.
+//
+// The code of a file outside its functions has no name and no line that calls it: Node's loader runs it.
+// There the samples next to them in time decide alone, because the loader itself only waits for the file.
 "use strict";
 
 const SPECIAL = new Set(["(program)", "(idle)", "(garbage collector)"]);
@@ -26,6 +29,16 @@ function calledAs(functionName) {
 function calls(text, name) {
   const escaped = name.replace(/[$]/g, "\\$&");
   return new RegExp(`(?<![\\w$#])${escaped}\\s*(?:\\?\\.\\s*)?(?:\\(|\`|\\.(?:call|apply)\\s*\\()`).test(text);
+}
+
+/** The frame of Node's loader that runs files: the native call for a module, or the one for CommonJS. */
+function runsFiles(frame) {
+  return frame.url.startsWith("node:internal/modules/") || (!frame.url && /^evaluate(Sync)?$/.test(frame.functionName));
+}
+
+/** The code of a file outside its functions. */
+function isFile(frame) {
+  return !frame.functionName && frame.lineNumber === 0 && frame.url !== "" && !frame.url.startsWith("node:");
 }
 
 /**
@@ -50,6 +63,11 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
   // ticks each such line has left, and which lines name each child.
   const callers = new Map();
   for (const n of nodes) {
+    if (n.callFrame && runsFiles(n.callFrame) && selfUs.get(n.id) > 0) {
+      const files = (n.children || []).filter((c) => byId.get(c)?.callFrame && isFile(byId.get(c).callFrame));
+      if (files.length) callers.set(n.id, { left: null, named: new Map(files.map((c) => [c, []])) });
+      continue;
+    }
     if (!n.callFrame || !n.callFrame.url || !Array.isArray(n.positionTicks) || !n.positionTicks.length) continue;
     if (!(n.children || []).length || !(selfUs.get(n.id) > 0)) continue;
     const lines = linesOf(n.callFrame.url);
@@ -115,12 +133,14 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
       const lines = info.named.get(callee);
       for (let j = i; j <= end; j++) {
         if (samples[j] !== caller) continue;
-        const line = lines.find((l) => info.left.get(l) > 0);
-        if (line === undefined) break;
+        const line = info.left && lines.find((l) => info.left.get(l) > 0);
+        if (info.left && line === undefined) break;
         const us = Math.min(weightOf(j), selfUs.get(caller) || 0);
         if (!(us > 0)) continue;
-        info.left.set(line, info.left.get(line) - 1);
-        changes(caller).remaining = info.left;
+        if (info.left) {
+          info.left.set(line, info.left.get(line) - 1);
+          changes(caller).remaining = info.left;
+        }
         changes(callee).receivedUs += us;
         selfUs.set(caller, selfUs.get(caller) - us);
         selfUs.set(callee, (selfUs.get(callee) || 0) + us);
