@@ -471,15 +471,29 @@ namespace FastAnything
         /// One thread's stack of running calls. Every thread's is kept in All, so that Save, which
         /// runs on whichever thread ends the app (the --duration timer's), sees the calls still
         /// running on the others.
-        sealed class Frames
+        public sealed class Frames
         {
             public int[] Fn = new int[32];
             public long[] Start = new long[32], Child = new long[32];
+            public int[] Line = new int[32]; // the statement that made each call
             public volatile int Top;
         }
 
         [ThreadStatic] static Frames mine;
         static readonly List<Frames> All = new List<Frames>();
+
+        /// The calls running on this thread.
+        public static Frames Mine()
+        {
+            Frames f = mine;
+            if (f == null)
+            {
+                f = new Frames();
+                lock (Gate) All.Add(f);
+                mine = f;
+            }
+            return f;
+        }
 
         public static int Add(ScriptBlock f, int n)
         {
@@ -500,21 +514,17 @@ namespace FastAnything
 
         public static void Enter(int n)
         {
-            Frames f = mine;
-            if (f == null)
-            {
-                f = new Frames();
-                lock (Gate) All.Add(f);
-                mine = f;
-            }
+            Frames f = Mine();
             int top = f.Top;
             if (top == f.Fn.Length)
             {
                 Array.Resize(ref f.Fn, top * 2);
                 Array.Resize(ref f.Start, top * 2);
                 Array.Resize(ref f.Child, top * 2);
+                Array.Resize(ref f.Line, top * 2);
             }
             f.Fn[top] = n;
+            f.Line[top] = At.L;
             f.Child[top] = 0;
             depth[n]++;
             f.Start[top] = Clock.ElapsedTicks;
@@ -528,6 +538,8 @@ namespace FastAnything
             if (f == null || f.Top == 0) return;
             int top = f.Top - 1;
             int n = f.Fn[top];
+            At.Left(f);
+            At.L = f.Line[top];
             long took = now - f.Start[top];
             lock (Gate)
             {
@@ -539,8 +551,8 @@ namespace FastAnything
             }
         }
 
-        /// {"wall": seconds, "stats": {"<n>": [calls, own seconds, total seconds]}}. Calls still
-        /// running (the app was stopped) count up to now.
+        /// {"wall": seconds, "stats": {"<n>": [calls, own seconds, total seconds]}, ...what At adds}.
+        /// Calls still running (the app was stopped) count up to now.
         public static void Save(string path, double wall)
         {
             StringBuilder sb = new StringBuilder();
@@ -588,9 +600,158 @@ namespace FastAnything
                         .Append(((double)o[n] / Stopwatch.Frequency).ToString("R", inv)).Append(',')
                         .Append(((double)t[n] / Stopwatch.Frequency).ToString("R", inv)).Append(']');
                 }
-                sb.Append("}}");
+                sb.Append('}');
+                At.Write(sb);
+                sb.Append('}');
             }
             File.WriteAllText(path, sb.ToString());
+        }
+    }
+
+    // -------------------------------------------------------------------- time per statement
+
+    /// Which statement runs. The profiled scripts get  [FastAnything.At]::L=n;  before each one, which
+    /// costs next to nothing, and a thread reads it every few milliseconds. Statements that wait are
+    /// timed one by one, between W and E.
+    public static class At
+    {
+        public static int L;
+        static long[] spent = new long[256], waited = new long[256];
+        static int[] ran = new int[256], seen = new int[256];
+        static readonly Dictionary<int, HashSet<int>> Asked = new Dictionary<int, HashSet<int>>();
+        static readonly object Gate = new object();
+        static readonly Stopwatch Clock = Stopwatch.StartNew();
+        static Prof.Frames main;
+        static Thread sampler;
+        static volatile bool done;
+        static long last, top, from;
+        static int ticks, open, openDepth;
+
+        public static void Start()
+        {
+            main = Prof.Mine();
+            last = Clock.ElapsedTicks;
+            sampler = new Thread(delegate() { while (!done) { Thread.Sleep(1); Sample(); } });
+            sampler.IsBackground = true;
+            sampler.Start();
+        }
+
+        public static void Stop()
+        {
+            if (sampler == null) return;
+            done = true;
+            sampler.Join();
+            Sample();
+            lock (Gate) Close();
+        }
+
+        static void Room(int n)
+        {
+            if (n < spent.Length) return;
+            int size = 2 * n;
+            Array.Resize(ref spent, size);
+            Array.Resize(ref waited, size);
+            Array.Resize(ref ran, size);
+            Array.Resize(ref seen, size);
+        }
+
+        /// The time since the last look belongs to the statement that runs now and to those that
+        /// called their way to it.
+        static void Sample()
+        {
+            lock (Gate)
+            {
+                long now = Clock.ElapsedTicks, passed = now - last;
+                last = now;
+                int line = L, depth = main.Top;
+                ticks++;
+                Give(line, passed);
+                int[] callers = main.Line;
+                for (int i = 0; i < depth && i < callers.Length; i++) Give(callers[i], passed);
+                if (depth == 0) top += passed;
+                // the statement that waited ended without reaching E: it threw or returned
+                if (open != 0 && line != open && depth == openDepth) Close();
+            }
+        }
+
+        static void Give(int n, long passed)
+        {
+            if (n == 0) return;
+            Room(n);
+            if (seen[n] == ticks) return; // recursion counts once
+            seen[n] = ticks;
+            spent[n] += passed;
+        }
+
+        static void Close()
+        {
+            if (open != 0) waited[open] += Clock.ElapsedTicks - from;
+            open = 0;
+        }
+
+        /// A statement that waits starts. args: what it asks for, where reading that again does no harm.
+        public static void W(int n, object[] args)
+        {
+            L = n;
+            if (main == null || Prof.Mine() != main) return;
+            lock (Gate)
+            {
+                Close();
+                Room(n);
+                ran[n]++;
+                if (args != null)
+                {
+                    HashSet<int> set;
+                    if (!Asked.TryGetValue(n, out set)) Asked[n] = set = new HashSet<int>();
+                    StringBuilder key = new StringBuilder();
+                    foreach (object a in args) key.Append(a).Append('\x1f');
+                    set.Add(key.ToString().GetHashCode());
+                }
+                open = n;
+                openDepth = main.Top;
+                from = Clock.ElapsedTicks;
+            }
+        }
+
+        public static void E()
+        {
+            if (Prof.Mine() == main) lock (Gate) Close();
+        }
+
+        /// A call ends, and with it a wait that a return left open.
+        public static void Left(Prof.Frames f)
+        {
+            if (f == main && open != 0 && openDepth >= f.Top) lock (Gate) Close();
+        }
+
+        /// ,"top": seconds outside functions, "lines": {"<n>": seconds}, "waits": {"<n>": [seconds, times, different or null]}
+        public static void Write(StringBuilder sb)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            double each = 1.0 / Stopwatch.Frequency;
+            lock (Gate)
+            {
+                sb.Append(",\"top\":").Append((top * each).ToString("R", inv)).Append(",\"lines\":{");
+                string comma = "";
+                for (int n = 0; n < spent.Length; n++)
+                {
+                    if (spent[n] == 0) continue;
+                    sb.Append(comma).Append('"').Append(n).Append("\":").Append((spent[n] * each).ToString("R", inv));
+                    comma = ",";
+                }
+                sb.Append("},\"waits\":{");
+                comma = "";
+                for (int n = 0; n < ran.Length; n++)
+                {
+                    if (ran[n] == 0) continue;
+                    HashSet<int> set;
+                    sb.Append(comma).Append('"').Append(n).Append("\":[").Append((waited[n] * each).ToString("R", inv))
+                        .Append(',').Append(ran[n]).Append(',')
+                        .Append(Asked.TryGetValue(n, out set) ? set.Count.ToString(inv) : "null").Append(']');
+                    comma = ",";
+                }
+                sb.Append('}');
+            }
         }
     }
 
@@ -922,6 +1083,7 @@ namespace FastAnything
                 stop = new Timer(delegate { Finish(); Environment.Exit(0); }, null, (int)(after * 1000), Timeout.Infinite);
             }
             Wall.Start();
+            if (Mode == "profile") At.Start();
         }
 
         /// The wrapper for the function a marked line names (see powershell.rs).
@@ -941,6 +1103,7 @@ namespace FastAnything
         {
             if (Interlocked.Exchange(ref finished, 1) != 0) return;
             Wall.Stop();
+            At.Stop();
             if (Mode == "profile") Prof.Save(Env("FAST_ANYTHING_OUT"), Wall.Elapsed.TotalSeconds);
             if (Mode == "record") Rec.Save(Env("FAST_ANYTHING_RECORD_OUT"), Env("FAST_ANYTHING_RECORD_META"));
         }
