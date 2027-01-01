@@ -48,7 +48,7 @@ pub fn measure_command(argv: Vec<String>) -> Result<serde_json::Value> {
     let functions = measured_functions(lang, &hotspots);
     let interval = profile.called.as_ref().and_then(|called| called.interval);
     let called = profile.called.map(|called| called.json());
-    let mut out = serde_json::json!({"functions":functions,"notes":profile.notes,"wall":profile.wall,"called":called});
+    let mut out = serde_json::json!({"functions":functions,"notes":profile.notes,"wall":profile.wall,"called":called,"waits":profile.waits});
     if let Some(seconds) = interval {
         out["interval"] = seconds.into();
     }

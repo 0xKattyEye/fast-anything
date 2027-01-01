@@ -339,7 +339,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, functions, notes, called: None })
+    Ok(Profile { wall, functions, notes, called: None, waits: Vec::new() })
 }
 
 #[cfg(test)]

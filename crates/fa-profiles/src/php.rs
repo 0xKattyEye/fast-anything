@@ -232,7 +232,7 @@ pub fn profile(ctx: &Ctx, php: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, functions, notes: Vec::new(), called: None })
+    Ok(Profile { wall, functions, notes: Vec::new(), called: None, waits: Vec::new() })
 }
 
 #[cfg(test)]

@@ -1135,7 +1135,7 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
     } else {
         Vec::new()
     };
-    Ok(Profile { wall, functions, notes, called: None })
+    Ok(Profile { wall, functions, notes, called: None, waits: Vec::new() })
 }
 
 // ------------------------------------------------------------------ the typed entry point

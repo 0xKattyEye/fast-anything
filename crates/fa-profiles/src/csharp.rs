@@ -694,7 +694,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         // What everything is made of, texts and lists of the language itself, says nothing by its name.
         |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
     ));
-    Ok(Profile { wall, functions, notes, called })
+    Ok(Profile { wall, functions, notes, called, waits: Vec::new() })
 }
 
 // ------------------------------------------------------------------ editing the source

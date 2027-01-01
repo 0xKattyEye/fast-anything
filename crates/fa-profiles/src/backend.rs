@@ -30,6 +30,42 @@ pub enum Lang {
     PowerShell,
 }
 
+/// What a thread of the program did at a line while it did not compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitKind {
+    Sleep,
+    Lock,
+    Read,
+    Write,
+    Net,
+    Query,
+    Process,
+    /// Another thread or task of the program, whose own work is told where it is done.
+    Join,
+}
+
+/// Waiting that was measured at a line of the project: the innermost one on the stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Wait {
+    pub kind: WaitKind,
+    pub file: String,
+    /// The function, named as its row is.
+    pub name: String,
+    pub line: u32,
+    /// Seconds of the run during which some thread waited here. Threads that wait together count once.
+    pub seconds: f64,
+    /// How many times, when it was counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// How many different files, addresses, queries or programs were asked for, when that was seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<u64>,
+    /// The program that was started, without its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct Profile {
     pub wall: f64,
@@ -40,6 +76,8 @@ pub struct Profile {
     /// Which function called which, where the profiler reads whole stacks.
     #[serde(skip)]
     pub called: Option<crate::called::Called>,
+    #[serde(default)]
+    pub waits: Vec<Wait>,
 }
 
 /// Launchers that can't be unwrapped the way uv run or poetry run are (see python::unwrap_env_runner).

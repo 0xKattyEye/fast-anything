@@ -630,7 +630,7 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     called.add(IDLE, wall - stacks.iter().map(|(seconds, _)| seconds).sum::<f64>());
     let called = Some(called);
     let notes = outside_notes(&times, wall);
-    Ok(Profile { wall, functions, notes, called })
+    Ok(Profile { wall, functions, notes, called, waits: Vec::new() })
 }
 
 #[cfg(test)]

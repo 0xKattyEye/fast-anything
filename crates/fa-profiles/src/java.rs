@@ -423,7 +423,7 @@ pub(crate) fn profile_with(
             row
         })
         .collect();
-    Ok(Profile { wall, functions, notes: Vec::new(), called: None })
+    Ok(Profile { wall, functions, notes: Vec::new(), called: None, waits: Vec::new() })
 }
 
 // ------------------------------------------------------------------ editing the source
