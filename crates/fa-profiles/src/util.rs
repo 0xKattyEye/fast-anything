@@ -1,12 +1,145 @@
 //! Small helpers: paths, processes, number formatting.
 
 use anyhow::{Context, Result, anyhow};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Fast non-cryptographic hasher for internal integer and string-keyed profile tables.
+#[derive(Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word =
+                u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+            self.add(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+/// Stack-backed small set for deduplicating call-stack frames without heap allocation on typical stacks.
+pub struct SmallSeen<T: Copy + Eq + Hash> {
+    inline: [Option<T>; 16],
+    len: usize,
+    spill: Option<FastSet<T>>,
+}
+
+impl<T: Copy + Eq + Hash> SmallSeen<T> {
+    #[inline]
+    pub fn new() -> Self {
+        Self { inline: [None; 16], len: 0, spill: None }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        if let Some(spill) = &mut self.spill {
+            spill.clear();
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, value: T) -> bool {
+        if self.len == 0 {
+            self.inline[0] = Some(value);
+            self.len = 1;
+            return true;
+        }
+        if let Some(spill) = &mut self.spill {
+            return spill.insert(value);
+        }
+        for slot in &self.inline[..self.len] {
+            if *slot == Some(value) {
+                return false;
+            }
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = Some(value);
+            self.len += 1;
+            return true;
+        }
+        let mut spill: FastSet<T> = FastSet::with_capacity_and_hasher(32, BuildHasherDefault::default());
+        spill.insert(value);
+        for slot in &self.inline[..self.len] {
+            if let Some(v) = *slot {
+                spill.insert(v);
+            }
+        }
+        self.spill = Some(spill);
+        true
+    }
+}
 
 pub fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
