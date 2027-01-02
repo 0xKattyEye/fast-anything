@@ -18,7 +18,7 @@ use fa_core::protocol::HarnessReply;
 use fa_core::wire::{self, preview};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 /// Longest text a difference carries for one side.
 const SHOW: usize = 240;
@@ -255,16 +255,16 @@ fn sane_tolerance(t: f64) -> f64 {
 
 // ------------------------------------------------------------------------------------- paths
 
-/// One step into a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Seg {
-    Key(String),
+/// One step into a value, borrowed from the input values so building a path allocates nothing.
+#[derive(Debug, Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
     Index(usize),
-    /// A key that is not a string (a tuple, a number), written as it prints.
-    Raw(String),
+    /// A key that is not a string (a tuple, a number), written as it prints on diff.
+    Raw(&'a Value),
 }
 
-type Path = Vec<Seg>;
+type Path<'a> = Vec<PathSeg<'a>>;
 
 /// One step of an ignore pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,22 +334,25 @@ fn parse_patterns(texts: &[String]) -> Vec<Vec<Pat>> {
     texts.iter().filter_map(|t| parse_pattern(t)).collect()
 }
 
-fn pattern_matches(pattern: &[Pat], path: &[Seg]) -> bool {
-    pattern.len() == path.len()
-        && pattern.iter().zip(path).all(|(p, s)| match (p, s) {
-            (Pat::Key(k), Seg::Key(s)) => k == s,
-            (Pat::AnyKey, Seg::Key(_) | Seg::Raw(_)) => true,
-            (Pat::Index(n), Seg::Index(i)) => n == i,
-            (Pat::AnyIndex, Seg::Index(_)) => true,
-            _ => false,
-        })
+fn pat_matches_seg(pat: &Pat, seg: &PathSeg<'_>) -> bool {
+    match (pat, seg) {
+        (Pat::Key(k), PathSeg::Key(s)) => k == s,
+        (Pat::AnyKey, PathSeg::Key(_) | PathSeg::Raw(_)) => true,
+        (Pat::Index(n), PathSeg::Index(i)) => *n == *i,
+        (Pat::AnyIndex, PathSeg::Index(_)) => true,
+        _ => false,
+    }
 }
 
-fn is_ignored(ignore: &[Vec<Pat>], path: &[Seg]) -> bool {
+fn pattern_matches(pattern: &[Pat], path: &[PathSeg<'_>]) -> bool {
+    pattern.len() == path.len() && pattern.iter().zip(path).all(|(p, s)| pat_matches_seg(p, s))
+}
+
+fn is_ignored(ignore: &[Vec<Pat>], path: &[PathSeg<'_>]) -> bool {
     ignore.iter().any(|p| pattern_matches(p, path))
 }
 
-fn child_ignored(ignore: &[Vec<Pat>], path: &mut Path, seg: Seg) -> bool {
+fn child_ignored<'a>(ignore: &[Vec<Pat>], path: &mut Path<'a>, seg: PathSeg<'a>) -> bool {
     if ignore.is_empty() {
         return false;
     }
@@ -359,21 +362,51 @@ fn child_ignored(ignore: &[Vec<Pat>], path: &mut Path, seg: Seg) -> bool {
     hit
 }
 
-fn render_path(path: &[Seg]) -> String {
+fn child_ignored_index(ignore: &[Vec<Pat>], path: &[PathSeg<'_>], index: usize) -> bool {
+    if ignore.is_empty() {
+        return false;
+    }
+    ignore.iter().any(|p| {
+        p.len() == path.len() + 1
+            && match p.last() {
+                Some(Pat::AnyIndex) => true,
+                Some(Pat::Index(n)) => *n == index,
+                _ => false,
+            }
+            && p[..path.len()].iter().zip(path).all(|(pat, seg)| pat_matches_seg(pat, seg))
+    })
+}
+
+fn child_ignored_key(ignore: &[Vec<Pat>], path: &[PathSeg<'_>], key: &str) -> bool {
+    if ignore.is_empty() {
+        return false;
+    }
+    ignore.iter().any(|p| {
+        p.len() == path.len() + 1
+            && match p.last() {
+                Some(Pat::AnyKey) => true,
+                Some(Pat::Key(k)) => k == key,
+                _ => false,
+            }
+            && p[..path.len()].iter().zip(path).all(|(pat, seg)| pat_matches_seg(pat, seg))
+    })
+}
+
+fn render_path(path: &[PathSeg<'_>]) -> String {
     let mut out = String::from("$");
     for seg in path {
         match seg {
-            Seg::Key(k) if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_') => {
+            PathSeg::Key(k) if !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_') => {
                 out.push('.');
                 out.push_str(k);
             }
-            Seg::Key(k) => {
+            PathSeg::Key(k) => {
                 out.push('[');
                 out.push_str(&serde_json::to_string(k).unwrap_or_default());
                 out.push(']');
             }
-            Seg::Index(i) => out.push_str(&format!("[{i}]")),
-            Seg::Raw(text) => out.push_str(&format!("[{text}]")),
+            PathSeg::Index(i) => out.push_str(&format!("[{i}]")),
+            PathSeg::Raw(v) => out.push_str(&format!("[{}]", preview(v, 40))),
         }
     }
     out
@@ -484,22 +517,28 @@ fn kind(v: &Value) -> Kind {
 /// A number as the wire writes it.
 #[derive(Debug, Clone, PartialEq)]
 enum Num {
-    /// An integer, as normalised decimal text (any size).
-    Int(String),
+    /// A signed 64-bit integer from JSON (no allocation).
+    Int(i64),
+    /// An unsigned 64-bit integer from JSON (no allocation).
+    UInt(u64),
+    /// A normalised decimal BigInt from the wire (`{"$t": "int", "v": "..."}`).
+    BigInt(String),
     Float(f64),
 }
 
 fn num_of(v: &Value) -> Option<Num> {
     match v {
         Value::Number(n) => {
-            if n.is_f64() {
-                n.as_f64().map(Num::Float)
+            if let Some(i) = n.as_i64() {
+                Some(Num::Int(i))
+            } else if let Some(u) = n.as_u64() {
+                Some(Num::UInt(u))
             } else {
-                Some(Num::Int(n.to_string()))
+                n.as_f64().map(Num::Float)
             }
         }
         Value::Object(map) => match wire::tag(v) {
-            Some("int") => map.get("v")?.as_str().map(|s| Num::Int(normalise_int(s))),
+            Some("int") => map.get("v")?.as_str().map(|s| Num::BigInt(normalise_int(s))),
             Some("float") => match map.get("v")?.as_str()? {
                 "NaN" => Some(Num::Float(f64::NAN)),
                 "Infinity" => Some(Num::Float(f64::INFINITY)),
@@ -513,23 +552,96 @@ fn num_of(v: &Value) -> Option<Num> {
     }
 }
 
+/// Extracts a plain finite `f64` value (JSON float or non-shared wire float) when it cannot carry
+/// graph sharing or BigInt distinctions.
+fn as_plain_finite_float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) if n.is_f64() => n.as_f64().filter(|f| f.is_finite()),
+        Value::Object(map) if wire::tag(v) == Some("float") => {
+            let f = match map.get("v")?.as_str()? {
+                "-0.0" => -0.0,
+                other => other.trim().parse::<f64>().ok()?,
+            };
+            f.is_finite().then_some(f)
+        }
+        _ => None,
+    }
+}
+
+/// Writes `s` as a JSON string literal into `out`, matching `serde_json::to_string(s)`.
+fn write_json_string(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if s.is_char_boundary(i) {
+            out.push_str(&s[start..i]);
+            if let Some(seq) = esc {
+                // Safety/purity: ASCII escape sequences are valid UTF-8.
+                out.push_str(std::str::from_utf8(seq).unwrap_or_default());
+            } else {
+                let hi = HEX[usize::from(b >> 4)];
+                let lo = HEX[usize::from(b & 0x0f)];
+                out.push_str("\\u00");
+                out.push(char::from(hi));
+                out.push(char::from(lo));
+            }
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
+}
+
+/// Writes `v` as 16 lowercase hexadecimal digits into `out`.
+fn write_hex_u64(v: u64, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    let mut x = v;
+    for slot in buf.iter_mut().rev() {
+        *slot = HEX[(x & 0x0f) as usize];
+        x >>= 4;
+    }
+    out.push_str(std::str::from_utf8(&buf).unwrap_or_default());
+}
+
 /// Decimal integer text without a plus sign or leading zeros; `-0` is `0`.
 fn normalise_int(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    write_normalised_int(text, &mut out);
+    out
+}
+
+/// Writes decimal integer text without a plus sign or leading zeros; `-0` is `0`.
+fn write_normalised_int(text: &str, out: &mut String) {
     let t = text.trim();
     let (negative, digits) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return t.to_string();
+        out.push_str(t);
+        return;
     }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() {
-        "0".to_string()
-    } else if negative {
-        format!("-{trimmed}")
+        out.push('0');
     } else {
-        trimmed.to_string()
+        if negative {
+            out.push('-');
+        }
+        out.push_str(trimmed);
     }
 }
 
@@ -555,10 +667,10 @@ fn text_of<'v>(v: &'v Value, key: &str) -> &'v str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn items_of(v: &Value) -> Option<&Vec<Value>> {
+fn items_of(v: &Value) -> Option<&[Value]> {
     match v {
-        Value::Array(items) => Some(items),
-        _ => v.get("v")?.as_array(),
+        Value::Array(items) => Some(items.as_slice()),
+        _ => v.get("v")?.as_array().map(Vec::as_slice),
     }
 }
 
@@ -639,10 +751,15 @@ enum Sharing<'a> {
 }
 
 fn sharing(v: &Value) -> Sharing<'_> {
-    let id = v.get("id").and_then(Value::as_u64);
-    match (wire::tag(v), id) {
-        (Some("shared"), Some(id)) => Sharing::Shared(id, v.get("v").unwrap_or(&NULL)),
-        (Some("ref"), Some(id)) => Sharing::Ref(id),
+    match wire::tag(v) {
+        Some("shared") => match v.get("id").and_then(Value::as_u64) {
+            Some(id) => Sharing::Shared(id, v.get("v").unwrap_or(&NULL)),
+            None => Sharing::Plain,
+        },
+        Some("ref") => match v.get("id").and_then(Value::as_u64) {
+            Some(id) => Sharing::Ref(id),
+            None => Sharing::Plain,
+        },
         _ => Sharing::Plain,
     }
 }
@@ -656,11 +773,11 @@ enum KeyRef<'a> {
     Val(&'a Value),
 }
 
-impl KeyRef<'_> {
-    fn seg(self) -> Seg {
+impl<'a> KeyRef<'a> {
+    fn seg(self) -> PathSeg<'a> {
         match self {
-            KeyRef::Str(s) => Seg::Key(s.to_string()),
-            KeyRef::Val(v) => Seg::Raw(preview(v, 40)),
+            KeyRef::Str(s) => PathSeg::Key(s),
+            KeyRef::Val(v) => PathSeg::Raw(v),
         }
     }
 
@@ -675,19 +792,20 @@ impl KeyRef<'_> {
 /// The entries of a dict (plain or tagged) or a map, in the order the value has them (a plain
 /// object: sorted by key), without the entries an ignore path matches. `None` when the value is
 /// not written the way the wire table says.
-fn entries<'v>(v: &'v Value, ignore: &[Vec<Pat>], path: &mut Path) -> Option<Vec<(KeyRef<'v>, &'v Value)>> {
+fn entries<'v>(v: &'v Value, ignore: &[Vec<Pat>], path: &mut Path<'v>) -> Option<Vec<(KeyRef<'v>, &'v Value)>> {
     let mut out = Vec::new();
     let map = v.as_object()?;
     if wire::tag(v).is_none() {
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        for key in keys {
-            if !child_ignored(ignore, path, Seg::Key(key.clone())) {
-                out.push((KeyRef::Str(key), &map[key]));
+        out.reserve(map.len());
+        for (key, value) in map {
+            if !child_ignored_key(ignore, path, key) {
+                out.push((KeyRef::Str(key), value));
             }
         }
     } else {
-        for pair in map.get("v")?.as_array()? {
+        let pairs = map.get("v")?.as_array()?;
+        out.reserve(pairs.len());
+        for pair in pairs {
             let [key, value] = pair.as_array()?.as_slice() else { return None };
             let key = match key {
                 Value::String(s) => KeyRef::Str(s),
@@ -716,33 +834,75 @@ struct Canon<'a> {
 }
 
 impl Canon<'_> {
-    fn of(&self, v: &Value) -> String {
-        let mut out = String::new();
-        self.write(v, &mut Vec::new(), &mut out, 0);
-        out
-    }
-
-    /// The canonical text of one item of a bag: its key (if it has one) and its value.
-    fn item(&self, item: &Item<'_>, path: &mut Path) -> String {
-        let mut text = item.key.map(|k| self.key(k)).unwrap_or_default();
-        text.push('=');
-        path.push(item.key.map_or(Seg::Index(item.idx), KeyRef::seg));
-        self.write(item.val, path, &mut text, 0);
-        path.pop();
-        text
-    }
-
-    fn key(&self, key: KeyRef<'_>) -> String {
-        match key {
-            KeyRef::Str(s) => serde_json::to_string(s).unwrap_or_default(),
-            KeyRef::Val(v) => Canon { unordered: false, ignore: &[], skeleton: false, ..*self }.of(v),
+    /// Appends the canonical text of one item of a bag (its key if any, and its value) to `out`.
+    fn item_into<'a>(&self, item: &Item<'a>, path: &mut Path<'a>, out: &mut String) {
+        if let Some(k) = item.key {
+            self.write_key(k, out);
+        }
+        out.push('=');
+        if self.ignore.is_empty() {
+            self.write(item.val, path, out, 0);
+        } else {
+            path.push(item.key.map_or(PathSeg::Index(item.idx), KeyRef::seg));
+            self.write(item.val, path, out, 0);
+            path.pop();
         }
     }
 
-    fn write(&self, v: &Value, path: &mut Path, out: &mut String, depth: usize) {
+    fn write_key(&self, key: KeyRef<'_>, out: &mut String) {
+        match key {
+            KeyRef::Str(s) => write_json_string(s, out),
+            KeyRef::Val(v) => {
+                Canon { unordered: false, ignore: &[], skeleton: false, ..*self }.write(v, &mut Vec::new(), out, 0)
+            }
+        }
+    }
+
+    fn write<'a>(&self, v: &'a Value, path: &mut Path<'a>, out: &mut String, depth: usize) {
         if depth > MAX_DEPTH {
             out.push('~');
             return;
+        }
+        match v {
+            Value::Null => {
+                out.push('n');
+                return;
+            }
+            Value::Bool(b) => {
+                out.push(if *b { 't' } else { 'f' });
+                return;
+            }
+            Value::String(s) => {
+                out.push('s');
+                write_json_string(s, out);
+                return;
+            }
+            Value::Number(n) => {
+                if self.skeleton {
+                    out.push('N');
+                } else if let Some(i) = n.as_i64() {
+                    out.push('i');
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("{i}"));
+                } else if let Some(u) = n.as_u64() {
+                    out.push('i');
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("{u}"));
+                } else if let Some(f) = n.as_f64() {
+                    if f.is_nan() {
+                        out.push_str("fNaN");
+                    } else {
+                        out.push('f');
+                        write_hex_u64(f.to_bits(), out);
+                    }
+                } else {
+                    out.push('?');
+                }
+                return;
+            }
+            Value::Array(items) => {
+                self.write_sequence('L', items, path, out, depth, self.unordered);
+                return;
+            }
+            Value::Object(_) => {}
         }
         match sharing(v) {
             Sharing::Shared(_, inner) => return self.write(inner, path, out, depth + 1),
@@ -757,58 +917,187 @@ impl Canon<'_> {
             Kind::Bool => out.push(if v.as_bool() == Some(true) { 't' } else { 'f' }),
             Kind::Str => {
                 out.push('s');
-                out.push_str(&serde_json::to_string(v).unwrap_or_default());
+                if let Some(s) = v.as_str() {
+                    write_json_string(s, out);
+                } else {
+                    out.push_str(&serde_json::to_string(v).unwrap_or_default());
+                }
             }
             Kind::Num if self.distinct_bigint && wire::tag(v) == Some("int") => {
                 out.push('b');
-                out.push_str(&normalise_int(text_of(v, "v")));
+                write_normalised_int(text_of(v, "v"), out);
             }
             Kind::Num if self.skeleton => out.push('N'),
             Kind::Num => match num_of(v) {
-                Some(Num::Int(text)) => {
+                Some(Num::Int(i)) => {
+                    out.push('i');
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("{i}"));
+                }
+                Some(Num::UInt(u)) => {
+                    out.push('i');
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("{u}"));
+                }
+                Some(Num::BigInt(text)) => {
                     out.push('i');
                     out.push_str(&text);
                 }
                 Some(Num::Float(f)) if f.is_nan() => out.push_str("fNaN"),
-                Some(Num::Float(f)) => out.push_str(&format!("f{:016x}", f.to_bits())),
+                Some(Num::Float(f)) => {
+                    out.push('f');
+                    write_hex_u64(f.to_bits(), out);
+                }
                 None => out.push('?'),
             },
             Kind::List | Kind::Tuple | Kind::Set => {
                 let k = kind(v);
-                out.push(match k {
+                let tag = match k {
                     Kind::List => 'L',
                     Kind::Tuple => 'T',
                     _ => 'S',
-                });
+                };
+                out.push(tag);
                 if k == Kind::Set && v.get("frozen").and_then(Value::as_bool) == Some(true) {
                     out.push('!');
                 }
-                let mut parts = Vec::new();
-                for (i, item) in items_of(v).map_or(&[][..], Vec::as_slice).iter().enumerate() {
-                    if child_ignored(self.ignore, path, Seg::Index(i)) {
-                        continue;
-                    }
-                    path.push(Seg::Index(i));
-                    let mut s = String::new();
-                    self.write(item, path, &mut s, depth + 1);
-                    path.pop();
-                    parts.push(s);
+                let unordered = self.unordered || (k == Kind::Set && !self.ordered_sets);
+                if let Some(items) = items_of(v) {
+                    self.write_sequence_items(items, path, out, depth, unordered);
+                } else {
+                    out.push_str("[]");
                 }
-                if self.unordered || (k == Kind::Set && !self.ordered_sets) {
-                    parts.sort();
-                }
-                out.push('[');
-                out.push_str(&parts.join(","));
-                out.push(']');
             }
             Kind::Dict | Kind::Map => {
                 out.push(if kind(v) == Kind::Dict { 'D' } else { 'M' });
+                let no_ignore = self.ignore.is_empty();
+                if no_ignore
+                    && let Some(map) = v.as_object()
+                    && wire::tag(v).is_none()
+                {
+                    // Plain JSON objects (`serde_json::Map` = `BTreeMap`) are already sorted by key,
+                    // so their canonical order is identical whether `self.unordered` is set or not.
+                    out.push('{');
+                    for (key, value) in map {
+                        write_json_string(key, out);
+                        out.push(':');
+                        self.write(value, path, out, depth + 1);
+                        out.push(',');
+                    }
+                    out.push('}');
+                    return;
+                }
+                if !self.unordered {
+                    out.push('{');
+                    if no_ignore
+                        && wire::tag(v) == Some("dict")
+                        && let Some(pairs) = items_of(v)
+                    {
+                        for pair in pairs {
+                            if let [key, value] = pair.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                                match key {
+                                    Value::String(s) => write_json_string(s, out),
+                                    other => {
+                                        Canon { unordered: false, ignore: &[], skeleton: false, ..*self }
+                                            .write(other, path, out, 0);
+                                    }
+                                }
+                                out.push(':');
+                                self.write(value, path, out, depth + 1);
+                                out.push(',');
+                            }
+                        }
+                    } else if let Some(found) = entries(v, self.ignore, path) {
+                        for (key, value) in found {
+                            self.write_key(key, out);
+                            out.push(':');
+                            if no_ignore {
+                                self.write(value, path, out, depth + 1);
+                            } else {
+                                path.push(key.seg());
+                                self.write(value, path, out, depth + 1);
+                                path.pop();
+                            }
+                            out.push(',');
+                        }
+                    } else {
+                        out.push_str(&v.to_string());
+                    }
+                    out.push('}');
+                    return;
+                }
+                // Unordered dict/map: read pairs directly without allocating `entries()` when no
+                // ignore rules apply, detect already-sorted keys in O(k) to skip sorting, and use
+                // a single flat String arena instead of per-entry heap Strings when sorting is needed.
+                if no_ignore
+                    && wire::tag(v) == Some("dict")
+                    && let Some(pairs) = items_of(v)
+                {
+                    let mut all_str_pairs = true;
+                    let mut sorted = true;
+                    let mut prev_str: Option<&str> = None;
+                    for pair in pairs {
+                        let Some([key, _]) = pair.as_array().map(Vec::as_slice) else {
+                            all_str_pairs = false;
+                            break;
+                        };
+                        let Value::String(s) = key else {
+                            all_str_pairs = false;
+                            break;
+                        };
+                        if let Some(p) = prev_str
+                            && p > s.as_str()
+                        {
+                            sorted = false;
+                        }
+                        prev_str = Some(s.as_str());
+                    }
+                    if all_str_pairs {
+                        if sorted {
+                            out.push('{');
+                            for pair in pairs {
+                                let Some([key, value]) = pair.as_array().map(Vec::as_slice) else {
+                                    continue;
+                                };
+                                if let Value::String(s) = key {
+                                    write_json_string(s, out);
+                                    out.push(':');
+                                    self.write(value, path, out, depth + 1);
+                                    out.push(',');
+                                }
+                            }
+                            out.push('}');
+                            return;
+                        }
+                        let mut arena = String::new();
+                        let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(pairs.len());
+                        for pair in pairs {
+                            let Some([key, value]) = pair.as_array().map(Vec::as_slice) else {
+                                continue;
+                            };
+                            let start = arena.len();
+                            if let Value::String(s) = key {
+                                write_json_string(s, &mut arena);
+                            }
+                            arena.push(':');
+                            self.write(value, path, &mut arena, depth + 1);
+                            spans.push(start..arena.len());
+                        }
+                        spans.sort_by(|a, b| arena[a.clone()].cmp(&arena[b.clone()]));
+                        out.push('{');
+                        for span in spans {
+                            out.push_str(&arena[span]);
+                            out.push(',');
+                        }
+                        out.push('}');
+                        return;
+                    }
+                }
                 let mut parts = Vec::new();
                 if let Some(found) = entries(v, self.ignore, path) {
                     for (key, value) in found {
-                        path.push(key.seg());
-                        let mut s = self.key(key);
+                        let mut s = String::new();
+                        self.write_key(key, &mut s);
                         s.push(':');
+                        path.push(key.seg());
                         self.write(value, path, &mut s, depth + 1);
                         path.pop();
                         parts.push(s);
@@ -816,35 +1105,45 @@ impl Canon<'_> {
                 } else {
                     out.push_str(&v.to_string());
                 }
-                if self.unordered {
-                    parts.sort();
-                }
+                parts.sort();
                 out.push('{');
-                out.push_str(&parts.join(","));
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(part);
+                }
                 out.push('}');
             }
             Kind::Object | Kind::Other => {
                 out.push('O');
-                out.push_str(&serde_json::to_string(text_of(v, "class")).unwrap_or_default());
+                write_json_string(text_of(v, "class"), out);
                 out.push_str(wire::tag(v).unwrap_or(""));
-                let empty = Map::new();
-                let fields = if kind(v) == Kind::Object {
-                    v.get("fields").and_then(Value::as_object).unwrap_or(&empty)
-                } else {
-                    v.as_object().unwrap_or(&empty)
-                };
-                let names: BTreeSet<&String> = fields.keys().filter(|k| k.as_str() != wire::TAG).collect();
                 out.push('(');
-                for name in names {
-                    if child_ignored(self.ignore, path, Seg::Key(name.clone())) {
-                        continue;
+                let fields =
+                    if kind(v) == Kind::Object { v.get("fields").and_then(Value::as_object) } else { v.as_object() };
+                if let Some(fields) = fields {
+                    let no_ignore = self.ignore.is_empty();
+                    for (name, value) in fields {
+                        if name == wire::TAG {
+                            continue;
+                        }
+                        if !no_ignore {
+                            if child_ignored_key(self.ignore, path, name) {
+                                continue;
+                            }
+                            write_json_string(name, out);
+                            out.push(':');
+                            path.push(PathSeg::Key(name));
+                            self.write(value, path, out, depth + 1);
+                            path.pop();
+                        } else {
+                            write_json_string(name, out);
+                            out.push(':');
+                            self.write(value, path, out, depth + 1);
+                        }
+                        out.push(',');
                     }
-                    out.push_str(&serde_json::to_string(name).unwrap_or_default());
-                    out.push(':');
-                    path.push(Seg::Key(name.clone()));
-                    self.write(&fields[name], path, out, depth + 1);
-                    path.pop();
-                    out.push(',');
                 }
                 out.push(')');
             }
@@ -854,14 +1153,14 @@ impl Canon<'_> {
                 out.push_str(&v.get("shape").map(Value::to_string).unwrap_or_default());
                 out.push_str(if v.get("scalar").and_then(Value::as_bool) == Some(true) { "s" } else { "a" });
                 if !self.skeleton {
-                    out.push_str(&digest_of(text_of(v, "b64")));
+                    write_digest_of(text_of(v, "b64"), out);
                 }
             }
             Kind::Bytes => {
                 out.push('B');
                 out.push_str(text_of(v, "class"));
                 out.push(':');
-                out.push_str(&digest_of(text_of(v, "b64")));
+                write_digest_of(text_of(v, "b64"), out);
             }
             Kind::Text => {
                 out.push('X');
@@ -876,14 +1175,97 @@ impl Canon<'_> {
             }
         }
     }
+
+    fn write_sequence<'a>(
+        &self,
+        tag: char,
+        items: &'a [Value],
+        path: &mut Path<'a>,
+        out: &mut String,
+        depth: usize,
+        unordered: bool,
+    ) {
+        out.push(tag);
+        self.write_sequence_items(items, path, out, depth, unordered);
+    }
+
+    fn write_sequence_items<'a>(
+        &self,
+        items: &'a [Value],
+        path: &mut Path<'a>,
+        out: &mut String,
+        depth: usize,
+        unordered: bool,
+    ) {
+        let no_ignore = self.ignore.is_empty();
+        if !unordered {
+            out.push('[');
+            let mut first = true;
+            for (i, item) in items.iter().enumerate() {
+                if !no_ignore && child_ignored_index(self.ignore, path, i) {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                if no_ignore {
+                    self.write(item, path, out, depth + 1);
+                } else {
+                    path.push(PathSeg::Index(i));
+                    self.write(item, path, out, depth + 1);
+                    path.pop();
+                }
+            }
+            out.push(']');
+            return;
+        }
+        let mut arena = String::new();
+        let mut spans: Vec<(std::ops::Range<usize>, usize)> = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            if !no_ignore && child_ignored_index(self.ignore, path, i) {
+                continue;
+            }
+            let start = arena.len();
+            if no_ignore {
+                self.write(item, path, &mut arena, depth + 1);
+            } else {
+                path.push(PathSeg::Index(i));
+                self.write(item, path, &mut arena, depth + 1);
+                path.pop();
+            }
+            spans.push((start..arena.len(), i));
+        }
+        spans.sort_by(|a, b| arena[a.0.clone()].cmp(&arena[b.0.clone()]));
+        out.push('[');
+        for (i, (span, _)) in spans.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&arena[span.clone()]);
+        }
+        out.push(']');
+    }
 }
 
 /// Sixteen hex characters standing for the bytes a base64 text holds.
-fn digest_of(b64_text: &str) -> String {
+fn write_digest_of(b64_text: &str, out: &mut String) {
     match b64::decode(b64_text) {
-        Some(bytes) => blake3::hash(&bytes).to_hex().as_str()[..16].to_string(),
-        None => format!("raw:{b64_text}"),
+        Some(bytes) => {
+            let hash = blake3::hash(&bytes);
+            let bytes = hash.as_bytes();
+            write_hex_u64(u64::from_be_bytes(bytes[..8].try_into().unwrap_or([0; 8])), out);
+        }
+        None => {
+            out.push_str("raw:");
+            out.push_str(b64_text);
+        }
     }
+}
+
+/// True when `v` is a plain scalar JSON value that cannot hold wire references or sub-containers.
+fn is_plain_scalar(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_))
 }
 
 // ----------------------------------------------------------------------------------- walker
@@ -928,21 +1310,21 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn diff(&self, path: &[Seg], expected: String, got: String) -> ValueDiff {
+    fn diff(&self, path: &[PathSeg<'_>], expected: String, got: String) -> ValueDiff {
         if self.quiet {
             return ValueDiff { path: String::new(), expected: String::new(), got: String::new() };
         }
         ValueDiff { path: render_path(path), expected: cut(&expected), got: cut(&got) }
     }
 
-    fn diff_at(&self, path: &mut Path, seg: Seg, expected: String, got: String) -> ValueDiff {
+    fn diff_at<'a>(&self, path: &mut Path<'a>, seg: PathSeg<'a>, expected: String, got: String) -> ValueDiff {
         path.push(seg);
         let d = self.diff(path, expected, got);
         path.pop();
         d
     }
 
-    fn different(&self, path: &[Seg], a: &Value, b: &Value) -> ValueDiff {
+    fn different(&self, path: &[PathSeg<'_>], a: &Value, b: &Value) -> ValueDiff {
         if self.quiet {
             return self.diff(path, String::new(), String::new());
         }
@@ -950,16 +1332,58 @@ impl<'r> Walker<'r> {
     }
 
     /// Compares two whole values (the path `$`), unless the rules ignore the whole value.
-    fn root(&mut self, a: &Value, b: &Value) -> Option<ValueDiff> {
+    fn root<'a>(&mut self, a: &'a Value, b: &'a Value) -> Option<ValueDiff> {
         if is_ignored(self.ignore, &[]) {
             return None;
         }
-        self.cmp(a, b, &mut Vec::new(), 0)
+        let mut path = Vec::with_capacity(16);
+        self.cmp(a, b, &mut path, 0)
     }
 
-    fn cmp(&mut self, a: &Value, b: &Value, path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn cmp<'a>(&mut self, a: &'a Value, b: &'a Value, path: &mut Path<'a>, depth: usize) -> Option<ValueDiff> {
         if depth > MAX_DEPTH {
             return Some(self.diff(path, "a value nested too deeply to compare".into(), show(b)));
+        }
+        match (a, b) {
+            (Value::Null, Value::Null) => return None,
+            (Value::Bool(x), Value::Bool(y)) => return (x != y).then(|| self.different(path, a, b)),
+            (Value::String(x), Value::String(y)) => return (x != y).then(|| self.different(path, a, b)),
+            (Value::Number(_), Value::Number(_)) if a == b => return None,
+            (Value::Number(_), Value::Number(_)) if self.tol == 0.0 && !self.rules.distinct_bigint => {
+                return Some(self.different(path, a, b));
+            }
+            (Value::Array(_), Value::Array(_)) => {
+                return self.sequence(a, b, self.rules.unordered, path, depth);
+            }
+            (Value::Object(ma), Value::Object(mb)) => {
+                let (ta, tb) = (wire::tag(a), wire::tag(b));
+                let plain_obj = |t: Option<&str>| matches!(t, None | Some("dict" | "map" | "object" | "int" | "float"));
+                if plain_obj(ta) && plain_obj(tb) {
+                    return match (ta, tb) {
+                        (None, None) => self.plain_dicts(ma, mb, path, depth),
+                        (Some("dict"), Some("dict")) => self.dict_tagged(a, b, path, depth),
+                        (Some("object"), Some("object")) => self.object(a, b, path, depth),
+                        _ => {
+                            let (ka, kb) = (kind(a), kind(b));
+                            if ka != kb {
+                                return Some(self.different(path, a, b));
+                            }
+                            match ka {
+                                Kind::Num => self.numbers(a, b, path),
+                                Kind::Dict | Kind::Map => self.dict_tagged(a, b, path, depth),
+                                Kind::Other => {
+                                    if ta != tb {
+                                        return Some(self.different(path, a, b));
+                                    }
+                                    self.fields(ma, mb, path, depth)
+                                }
+                                _ => Some(self.different(path, a, b)),
+                            }
+                        }
+                    };
+                }
+            }
+            _ => {}
         }
         match (sharing(a), sharing(b)) {
             (Sharing::Plain, Sharing::Plain) => {}
@@ -1028,7 +1452,7 @@ impl<'r> Walker<'r> {
     /// was never written out (it lies in an ignored part, or the data is damaged) can only be the
     /// same as a reference to the same id. Kept out of `cmp` so that deep values cost less stack.
     #[inline(never)]
-    fn refs(&mut self, i: u64, j: u64, path: &Path) -> Option<ValueDiff> {
+    fn refs(&mut self, i: u64, j: u64, path: &[PathSeg<'_>]) -> Option<ValueDiff> {
         if (!self.links.at_a.contains_key(&i) || !self.links.at_b.contains_key(&j)) && i != j {
             return Some(self.diff(
                 path,
@@ -1041,7 +1465,7 @@ impl<'r> Walker<'r> {
 
     /// Records that the shared value `i` of the original is the shared value `j` of the candidate,
     /// or says they cannot be, because one of them is already paired with another.
-    fn link(&mut self, i: u64, j: u64, path: &Path) -> Option<ValueDiff> {
+    fn link(&mut self, i: u64, j: u64, path: &[PathSeg<'_>]) -> Option<ValueDiff> {
         let links = &mut self.links;
         let clash = links.ab.get(&i).is_some_and(|x| *x != j) || links.ba.get(&j).is_some_and(|y| *y != i);
         if clash {
@@ -1059,7 +1483,7 @@ impl<'r> Walker<'r> {
         None
     }
 
-    fn numbers(&self, a: &Value, b: &Value, path: &[Seg]) -> Option<ValueDiff> {
+    fn numbers(&self, a: &Value, b: &Value, path: &[PathSeg<'_>]) -> Option<ValueDiff> {
         if self.rules.distinct_bigint {
             let bigint = |v| wire::tag(v) == Some("int");
             if bigint(a) != bigint(b) {
@@ -1068,25 +1492,109 @@ impl<'r> Walker<'r> {
             }
         }
         let (Some(x), Some(y)) = (num_of(a), num_of(b)) else { return (a != b).then(|| self.different(path, a, b)) };
+        let int_as_f64 = |n: Num| match n {
+            Num::Int(i) => Some(i as f64),
+            Num::UInt(u) => Some(u as f64),
+            Num::BigInt(s) => int_as_float(&s),
+            Num::Float(_) => None,
+        };
         let equal = match (&x, &y) {
             (Num::Int(p), Num::Int(q)) => p == q,
+            (Num::UInt(p), Num::UInt(q)) => p == q,
+            (Num::Int(p), Num::UInt(q)) => *p >= 0 && (*p as u64) == *q,
+            (Num::UInt(p), Num::Int(q)) => *q >= 0 && *p == (*q as u64),
+            (Num::BigInt(p), Num::BigInt(q)) => p == q,
+            (Num::BigInt(s), Num::Int(i)) | (Num::Int(i), Num::BigInt(s)) => s.parse::<i64>().ok() == Some(*i),
+            (Num::BigInt(s), Num::UInt(u)) | (Num::UInt(u), Num::BigInt(s)) => s.parse::<u64>().ok() == Some(*u),
             (Num::Float(p), Num::Float(q)) => float_same(*p, *q, self.tol),
-            (Num::Int(s), Num::Float(f)) | (Num::Float(f), Num::Int(s)) => {
-                self.tol > 0.0 && int_as_float(s).is_some_and(|i| float_same(i, *f, self.tol))
+            (n, Num::Float(f)) | (Num::Float(f), n) => {
+                self.tol > 0.0 && int_as_f64(n.clone()).is_some_and(|i| float_same(i, *f, self.tol))
             }
         };
         (!equal).then(|| self.different(path, a, b))
     }
 
-    fn sequence(&mut self, a: &Value, b: &Value, unordered: bool, path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn sequence<'a>(
+        &mut self,
+        a: &'a Value,
+        b: &'a Value,
+        unordered: bool,
+        path: &mut Path<'a>,
+        depth: usize,
+    ) -> Option<ValueDiff> {
         let (Some(la), Some(lb)) = (items_of(a), items_of(b)) else {
             return (a != b).then(|| self.different(path, a, b));
         };
+        if !unordered {
+            let no_ignore = self.ignore.is_empty();
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            let mut seen_a = 0usize;
+            let mut seen_b = 0usize;
+            while ia < la.len() && ib < lb.len() {
+                if !no_ignore && child_ignored_index(self.ignore, path, ia) {
+                    ia += 1;
+                    continue;
+                }
+                if !no_ignore && child_ignored_index(self.ignore, path, ib) {
+                    ib += 1;
+                    continue;
+                }
+                let (va, vb) = (&la[ia], &lb[ib]);
+                if no_ignore
+                    && va == vb
+                    && (is_plain_scalar(va) && (self.tol == 0.0 || !matches!(va, Value::Number(_)))
+                        || plain_json_eq(va, vb, 64))
+                {
+                    ia += 1;
+                    ib += 1;
+                    seen_a += 1;
+                    seen_b += 1;
+                    continue;
+                }
+                path.push(PathSeg::Index(ia));
+                let found = self.cmp(va, vb, path, depth + 1);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+                ia += 1;
+                ib += 1;
+                seen_a += 1;
+                seen_b += 1;
+            }
+            while ia < la.len() && !no_ignore && child_ignored_index(self.ignore, path, ia) {
+                ia += 1;
+            }
+            while ib < lb.len() && !no_ignore && child_ignored_index(self.ignore, path, ib) {
+                ib += 1;
+            }
+            if ia < la.len() {
+                seen_a += 1;
+            } else if ib < lb.len() {
+                seen_b += 1;
+            }
+            let la_rem = la.len() - ia;
+            let lb_rem = lb.len() - ib;
+            if la_rem > 0 || lb_rem > 0 {
+                seen_a += la_rem.saturating_sub(1);
+                seen_b += lb_rem.saturating_sub(1);
+            }
+            if la_rem != lb_rem {
+                let side = |n: usize, v: &Value| {
+                    let word = if n == 1 { "item" } else { "items" };
+                    let head = format!("{n} {word}: ");
+                    cut(&format!("{head}{}", preview(v, SHOW.saturating_sub(head.chars().count()).max(20))))
+                };
+                return Some(self.diff(path, side(seen_a, a), side(seen_b, b)));
+            }
+            return None;
+        }
         let (xs, ys) = (pick_items(la, self.ignore, path), pick_items(lb, self.ignore, path));
-        if unordered { self.unordered(&xs, &ys, path, depth) } else { self.in_order(&xs, &ys, a, b, path, depth) }
+        self.unordered(&xs, &ys, path, depth)
     }
 
-    fn cmp_items(&mut self, x: Item<'_>, y: Item<'_>, path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn cmp_items<'a>(&mut self, x: Item<'a>, y: Item<'a>, path: &mut Path<'a>, depth: usize) -> Option<ValueDiff> {
         match (x.key, y.key) {
             (Some(kx), Some(ky)) => {
                 if !self.keys_equal(kx, ky, path, depth) {
@@ -1094,14 +1602,14 @@ impl<'r> Walker<'r> {
                 }
                 path.push(kx.seg());
             }
-            _ => path.push(Seg::Index(x.idx)),
+            _ => path.push(PathSeg::Index(x.idx)),
         }
         let found = self.cmp(x.val, y.val, path, depth + 1);
         path.pop();
         found
     }
 
-    fn keys_equal(&mut self, a: KeyRef<'_>, b: KeyRef<'_>, path: &mut Path, depth: usize) -> bool {
+    fn keys_equal<'a>(&mut self, a: KeyRef<'a>, b: KeyRef<'a>, path: &mut Path<'a>, depth: usize) -> bool {
         match (a, b) {
             (KeyRef::Str(p), KeyRef::Str(q)) => p == q,
             (KeyRef::Val(p), KeyRef::Val(q)) => {
@@ -1125,13 +1633,13 @@ impl<'r> Walker<'r> {
     }
 
     /// Items compared one by one, in the order they come.
-    fn in_order(
+    fn in_order<'a>(
         &mut self,
-        xs: &[Item<'_>],
-        ys: &[Item<'_>],
+        xs: &[Item<'a>],
+        ys: &[Item<'a>],
         a: &Value,
         b: &Value,
-        path: &mut Path,
+        path: &mut Path<'a>,
         depth: usize,
     ) -> Option<ValueDiff> {
         for (x, y) in xs.iter().zip(ys) {
@@ -1151,7 +1659,13 @@ impl<'r> Walker<'r> {
     }
 
     /// Items compared as bags.
-    fn unordered(&mut self, xs: &[Item<'_>], ys: &[Item<'_>], path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn unordered<'a>(
+        &mut self,
+        xs: &[Item<'a>],
+        ys: &[Item<'a>],
+        path: &mut Path<'a>,
+        depth: usize,
+    ) -> Option<ValueDiff> {
         if self.tol > 0.0 {
             if xs.len().max(ys.len()) > MATCH_LIMIT {
                 let note = "(more than 2,000 items: compared in order, not in any order)";
@@ -1161,14 +1675,18 @@ impl<'r> Walker<'r> {
                     d
                 });
             }
+            if let Some(done) = self.try_match_plain_floats(xs, ys) {
+                return done;
+            }
             return self.matching(xs, ys, path, depth);
         }
-        let (cx, cy) = (self.sorted_by_canon(xs, path), self.sorted_by_canon(ys, path));
+        let (arena_x, cx) = self.sorted_by_canon(xs, path);
+        let (arena_y, cy) = self.sorted_by_canon(ys, path);
         // walk both sorted lists: what is left over on either side has no partner
         let (mut only_x, mut only_y) = (Vec::new(), Vec::new());
         let (mut i, mut j) = (0, 0);
         while i < cx.len() && j < cy.len() {
-            match cx[i].0.cmp(&cy[j].0) {
+            match arena_x[cx[i].0.clone()].cmp(&arena_y[cy[j].0.clone()]) {
                 std::cmp::Ordering::Equal => {
                     if let Some(d) = self.cmp_items(cx[i].1, cy[j].1, path, depth) {
                         return Some(d);
@@ -1191,14 +1709,95 @@ impl<'r> Walker<'r> {
         self.report_unmatched(&only_x, &only_y, path)
     }
 
-    fn sorted_by_canon<'v>(&self, items: &[Item<'v>], path: &mut Path) -> Vec<(String, Item<'v>)> {
-        let canon = self.canon();
-        let mut out: Vec<(String, Item<'v>)> = items.iter().map(|item| (canon.item(item, path), *item)).collect();
-        out.sort_by(|p, q| p.0.cmp(&q.0));
-        out
+    /// Exact maximum-cardinality matching for bags of equal-length plain finite `f64` items when
+    /// `0 < tol < 1`. Under `tol < 1`, values of opposite signs never compare equal (zeros match
+    /// only zeros), and within each sign the compatibility relation is a unit-interval graph in
+    /// log-magnitude space, so an O(n) two-pointer scan on sorted values is exact.
+    fn try_match_plain_floats(&self, xs: &[Item<'_>], ys: &[Item<'_>]) -> Option<Option<ValueDiff>> {
+        if self.tol <= 0.0 || self.tol >= 1.0 || xs.len() != ys.len() || self.rules.distinct_bigint {
+            return None;
+        }
+        let mut ax: Vec<(f64, usize)> = Vec::with_capacity(xs.len());
+        for x in xs {
+            if x.key.is_some() {
+                return None;
+            }
+            ax.push((as_plain_finite_float(x.val)?, x.idx));
+        }
+        let mut ay: Vec<(f64, usize)> = Vec::with_capacity(ys.len());
+        for y in ys {
+            if y.key.is_some() {
+                return None;
+            }
+            ay.push((as_plain_finite_float(y.val)?, y.idx));
+        }
+        ax.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        ay.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        let tol = self.tol;
+        let (mut i, mut j, mut matched) = (0usize, 0usize, 0usize);
+        let n = ax.len();
+        while i < n && j < n {
+            let (a, b) = (ax[i].0, ay[j].0);
+            if a < 0.0 && b < 0.0 {
+                if float_same(a, b, tol) {
+                    matched += 1;
+                    i += 1;
+                    j += 1;
+                } else if b < a {
+                    j += 1;
+                } else {
+                    i += 1;
+                }
+            } else if a == 0.0 && b == 0.0 {
+                matched += 1;
+                i += 1;
+                j += 1;
+            } else if a > 0.0 && b > 0.0 {
+                if float_same(a, b, tol) {
+                    matched += 1;
+                    i += 1;
+                    j += 1;
+                } else if b < a {
+                    j += 1;
+                } else {
+                    i += 1;
+                }
+            } else if b > 0.0 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if matched == n {
+            return Some(None);
+        }
+        Some(Some(self.diff(&[], format!("{n} items"), format!("{matched} items matched"))))
     }
 
-    fn in_order_items(&mut self, xs: &[Item<'_>], ys: &[Item<'_>], path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn sorted_by_canon<'v>(
+        &self,
+        items: &[Item<'v>],
+        path: &mut Path<'v>,
+    ) -> (String, Vec<(std::ops::Range<usize>, Item<'v>)>) {
+        let canon = self.canon();
+        let mut arena = String::new();
+        let mut out: Vec<(std::ops::Range<usize>, Item<'v>)> = Vec::with_capacity(items.len());
+        for item in items {
+            let start = arena.len();
+            canon.item_into(item, path, &mut arena);
+            out.push((start..arena.len(), *item));
+        }
+        out.sort_by(|p, q| arena[p.0.clone()].cmp(&arena[q.0.clone()]));
+        (arena, out)
+    }
+
+    fn in_order_items<'a>(
+        &mut self,
+        xs: &[Item<'a>],
+        ys: &[Item<'a>],
+        path: &mut Path<'a>,
+        depth: usize,
+    ) -> Option<ValueDiff> {
         for (x, y) in xs.iter().zip(ys) {
             if let Some(d) = self.cmp_items(*x, *y, path, depth) {
                 return Some(d);
@@ -1213,12 +1812,12 @@ impl<'r> Walker<'r> {
 
     /// The difference to report when some items have no partner on the other side: the first one
     /// of each side, in the order the lists were written.
-    fn report_unmatched(&self, only_x: &[Item<'_>], only_y: &[Item<'_>], path: &mut Path) -> Option<ValueDiff> {
+    fn report_unmatched<'a>(&self, only_x: &[Item<'a>], only_y: &[Item<'a>], path: &mut Path<'a>) -> Option<ValueDiff> {
         let text = |item: Item<'_>| match item.key {
             Some(k) => cut(&format!("{}: {}", k.text(), preview(item.val, SHOW - 40))),
             None => show(item.val),
         };
-        let seg = |item: Item<'_>| item.key.map_or(Seg::Index(item.idx), KeyRef::seg);
+        let seg = |item: Item<'a>| item.key.map_or(PathSeg::Index(item.idx), KeyRef::seg);
         match (first_of(only_x), first_of(only_y)) {
             (Some(x), Some(y)) => Some(self.diff_at(path, seg(x), text(x), text(y))),
             (Some(x), None) => Some(self.diff_at(path, seg(x), text(x), "(no equal item on this side)".into())),
@@ -1229,46 +1828,100 @@ impl<'r> Walker<'r> {
 
     /// Bags compared with a tolerance: an item matches any item it is the same as, and every item
     /// needs its own partner (a matching, so a chain of near values cannot trick it).
-    fn matching(&mut self, xs: &[Item<'_>], ys: &[Item<'_>], path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn matching<'a>(
+        &mut self,
+        xs: &[Item<'a>],
+        ys: &[Item<'a>],
+        path: &mut Path<'a>,
+        depth: usize,
+    ) -> Option<ValueDiff> {
         let canon = self.canon();
-        let text_of_item = |item: &Item<'_>, path: &mut Path| canon.item(item, path);
-        // items that are exactly equal go together first: most of a big bag
-        let mut by_text: HashMap<String, Vec<usize>> = HashMap::new();
-        // Pop equal sort keys in their original order, including repeated references.
-        for (j, y) in ys.iter().enumerate().rev() {
-            by_text.entry(text_of_item(y, path)).or_default().push(j);
+        // Build one flat string arena of canonical keys for `ys`, sorted by key, so equal items
+        // pair without allocating a HashMap + per-item Vecs.
+        let mut arena_y = String::new();
+        let mut sorted_y: Vec<(std::ops::Range<usize>, usize)> = Vec::with_capacity(ys.len());
+        for (j, y) in ys.iter().enumerate() {
+            let start = arena_y.len();
+            canon.item_into(y, path, &mut arena_y);
+            sorted_y.push((start..arena_y.len(), j));
         }
+        sorted_y.sort_by(|p, q| arena_y[p.0.clone()].cmp(&arena_y[q.0.clone()]).then_with(|| p.1.cmp(&q.1)));
+        // Group runs of equal keys as index ranges into `sorted_y` so each pop returns the exact
+        // original `ys` index even when equal items are interleaved with other keys.
+        let mut runs_y: Vec<(std::ops::Range<usize>, usize, usize)> = Vec::new();
+        for (pos, (span, _)) in sorted_y.iter().enumerate() {
+            if let Some((prev_span, _, end)) = runs_y.last_mut()
+                && arena_y[prev_span.clone()] == arena_y[span.clone()]
+            {
+                *end = pos;
+            } else {
+                runs_y.push((span.clone(), pos, pos));
+            }
+        }
+        let mut scratch = String::new();
         let mut partner_of_x: Vec<Option<usize>> = vec![None; xs.len()];
         let mut taken_y = vec![false; ys.len()];
         for (i, x) in xs.iter().enumerate() {
-            if let Some(list) = by_text.get_mut(&text_of_item(x, path))
-                && let Some(j) = list.pop()
-            {
-                partner_of_x[i] = Some(j);
-                taken_y[j] = true;
+            scratch.clear();
+            canon.item_into(x, path, &mut scratch);
+            if let Ok(pos) = runs_y.binary_search_by(|(span, _, _)| arena_y[span.clone()].cmp(scratch.as_str())) {
+                let (_, next, end) = &mut runs_y[pos];
+                if *next <= *end {
+                    let j = sorted_y[*next].1;
+                    if *next == *end {
+                        *next = usize::MAX;
+                    } else {
+                        *next += 1;
+                    }
+                    partner_of_x[i] = Some(j);
+                    taken_y[j] = true;
+                }
             }
         }
         let left_x: Vec<usize> = (0..xs.len()).filter(|i| partner_of_x[*i].is_none()).collect();
         let left_y: Vec<usize> = (0..ys.len()).filter(|j| !taken_y[*j]).collect();
+        if left_x.is_empty() && left_y.is_empty() {
+            if !self.quiet {
+                for (x, partner) in xs.iter().zip(partner_of_x) {
+                    if let Some(j) = partner
+                        && let Some(diff) = self.cmp_items(*x, ys[j], path, depth)
+                    {
+                        return Some(diff);
+                    }
+                }
+            }
+            return None;
+        }
         // who may pair with whom: only items of the same shape (the same text once every number is
         // blanked out), and of those only the ones whose first number is close enough
         let skeleton = Canon { skeleton: true, ..self.canon() };
         let mut groups: HashMap<String, Group> = HashMap::new();
         for (slot, &j) in left_y.iter().enumerate() {
-            let text = skeleton.item(&ys[j], path);
+            scratch.clear();
+            skeleton.item_into(&ys[j], path, &mut scratch);
             let lead = self.lead_of_item(&ys[j], path);
-            groups.entry(text).or_default().add(slot, lead);
+            if let Some(group) = groups.get_mut(scratch.as_str()) {
+                group.add(slot, lead);
+            } else {
+                let mut group = Group::default();
+                group.add(slot, lead);
+                groups.insert(scratch.clone(), group);
+            }
         }
         for group in groups.values_mut() {
             group.sorted.sort_by(|p, q| p.0.total_cmp(&q.0));
         }
         let mut adjacent: Vec<Vec<usize>> = Vec::with_capacity(left_x.len());
+        let mut candidates = Vec::new();
         for &i in &left_x {
-            let text = skeleton.item(&xs[i], path);
+            scratch.clear();
+            skeleton.item_into(&xs[i], path, &mut scratch);
             let lead = self.lead_of_item(&xs[i], path);
             let mut row = Vec::new();
-            if let Some(group) = groups.get(&text) {
-                for slot in group.candidates(lead, self.tol) {
+            if let Some(group) = groups.get(scratch.as_str()) {
+                candidates.clear();
+                group.collect_candidates(lead, self.tol, &mut candidates);
+                for &slot in &candidates {
                     if self.items_same(xs[i], ys[left_y[slot]], path) {
                         row.push(slot);
                     }
@@ -1278,9 +1931,18 @@ impl<'r> Walker<'r> {
             adjacent.push(row);
         }
         let mut owner: Vec<Option<usize>> = vec![None; left_y.len()];
-        for u in 0..left_x.len() {
-            let mut seen = vec![false; left_y.len()];
-            augment(u, &adjacent, &mut seen, &mut owner);
+        let mut seen = vec![0u32; left_y.len()];
+        let mut mark = 0u32;
+        for (u, adj) in adjacent.iter().enumerate() {
+            if adj.is_empty() {
+                continue;
+            }
+            mark = mark.wrapping_add(1);
+            if mark == 0 {
+                seen.fill(0);
+                mark = 1;
+            }
+            augment(u, &adjacent, &mut seen, mark, &mut owner);
         }
         for (slot, who) in owner.iter().enumerate() {
             if let Some(u) = who {
@@ -1308,8 +1970,11 @@ impl<'r> Walker<'r> {
         None
     }
 
-    fn lead_of_item(&self, item: &Item<'_>, path: &mut Path) -> Option<f64> {
-        path.push(item.key.map_or(Seg::Index(item.idx), KeyRef::seg));
+    fn lead_of_item<'a>(&self, item: &Item<'a>, path: &mut Path<'a>) -> Option<f64> {
+        if self.ignore.is_empty() {
+            return self.lead_number(item.val, path, 0);
+        }
+        path.push(item.key.map_or(PathSeg::Index(item.idx), KeyRef::seg));
         let lead = self.lead_number(item.val, path, 0);
         path.pop();
         lead
@@ -1318,9 +1983,12 @@ impl<'r> Walker<'r> {
     /// The first number of a value, found the same way in two values that are the same, whatever
     /// order their parts were written in: entries by key, fields by name, lists in order (or not at
     /// all when lists compare in any order). `None` when there is no such number.
-    fn lead_number(&self, v: &Value, path: &mut Path, depth: usize) -> Option<f64> {
+    fn lead_number<'a>(&self, v: &'a Value, path: &mut Path<'a>, depth: usize) -> Option<f64> {
         if depth > 64 {
             return None;
+        }
+        if let Value::Number(n) = v {
+            return n.as_f64();
         }
         if let Sharing::Shared(_, inner) = sharing(v) {
             return self.lead_number(inner, path, depth + 1);
@@ -1328,48 +1996,97 @@ impl<'r> Walker<'r> {
         match kind(v) {
             Kind::Num => match num_of(v)? {
                 Num::Float(f) => Some(f),
-                Num::Int(text) => int_as_float(&text),
+                Num::Int(i) => Some(i as f64),
+                Num::UInt(u) => Some(u as f64),
+                Num::BigInt(text) => int_as_float(&text),
             },
             Kind::List | Kind::Tuple if !self.rules.unordered => {
+                let no_ignore = self.ignore.is_empty();
                 for (i, item) in items_of(v)?.iter().enumerate() {
-                    if child_ignored(self.ignore, path, Seg::Index(i)) {
+                    if !no_ignore && child_ignored_index(self.ignore, path, i) {
                         continue;
                     }
-                    path.push(Seg::Index(i));
-                    let found = self.lead_number(item, path, depth + 1);
-                    path.pop();
-                    if found.is_some() {
-                        return found;
+                    if no_ignore {
+                        let found = self.lead_number(item, path, depth + 1);
+                        if found.is_some() {
+                            return found;
+                        }
+                    } else {
+                        path.push(PathSeg::Index(i));
+                        let found = self.lead_number(item, path, depth + 1);
+                        path.pop();
+                        if found.is_some() {
+                            return found;
+                        }
                     }
                 }
                 None
             }
             Kind::Dict | Kind::Map => {
+                let no_ignore = self.ignore.is_empty();
+                if wire::tag(v).is_none() {
+                    let map = v.as_object()?;
+                    for (key, value) in map {
+                        if !no_ignore {
+                            if child_ignored_key(self.ignore, path, key) {
+                                continue;
+                            }
+                            path.push(PathSeg::Key(key));
+                            let lead = self.lead_number(value, path, depth + 1);
+                            path.pop();
+                            if lead.is_some() {
+                                return lead;
+                            }
+                        } else {
+                            let lead = self.lead_number(value, path, depth + 1);
+                            if lead.is_some() {
+                                return lead;
+                            }
+                        }
+                    }
+                    return None;
+                }
                 let mut found = entries(v, self.ignore, path)?;
-                found.sort_by_cached_key(|(key, _)| key.text());
+                found.sort_by(|(a, _), (b, _)| match (a, b) {
+                    (KeyRef::Str(x), KeyRef::Str(y)) => x.cmp(y),
+                    _ => a.text().cmp(&b.text()),
+                });
                 for (key, value) in found {
-                    path.push(key.seg());
-                    let lead = self.lead_number(value, path, depth + 1);
-                    path.pop();
-                    if lead.is_some() {
-                        return lead;
+                    if no_ignore {
+                        let lead = self.lead_number(value, path, depth + 1);
+                        if lead.is_some() {
+                            return lead;
+                        }
+                    } else {
+                        path.push(key.seg());
+                        let lead = self.lead_number(value, path, depth + 1);
+                        path.pop();
+                        if lead.is_some() {
+                            return lead;
+                        }
                     }
                 }
                 None
             }
             Kind::Object => {
                 let fields = v.get("fields")?.as_object()?;
-                let mut names: Vec<&String> = fields.keys().collect();
-                names.sort();
-                for name in names {
-                    if child_ignored(self.ignore, path, Seg::Key(name.clone())) {
-                        continue;
-                    }
-                    path.push(Seg::Key(name.clone()));
-                    let lead = self.lead_number(&fields[name], path, depth + 1);
-                    path.pop();
-                    if lead.is_some() {
-                        return lead;
+                let no_ignore = self.ignore.is_empty();
+                for (name, value) in fields {
+                    if !no_ignore {
+                        if child_ignored_key(self.ignore, path, name) {
+                            continue;
+                        }
+                        path.push(PathSeg::Key(name));
+                        let lead = self.lead_number(value, path, depth + 1);
+                        path.pop();
+                        if lead.is_some() {
+                            return lead;
+                        }
+                    } else {
+                        let lead = self.lead_number(value, path, depth + 1);
+                        if lead.is_some() {
+                            return lead;
+                        }
                     }
                 }
                 None
@@ -1378,25 +2095,221 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn items_same(&self, x: Item<'_>, y: Item<'_>, path: &mut Path) -> bool {
+    fn items_same<'a>(&self, x: Item<'a>, y: Item<'a>, path: &mut Path<'a>) -> bool {
         let mut fresh = Walker::new(self.rules, self.ignore);
         fresh.quiet = true;
         fresh.cmp_items(x, y, path, 1).is_none()
     }
 
-    fn dict(&mut self, a: &Value, b: &Value, path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn plain_dicts<'a>(
+        &mut self,
+        ma: &'a Map<String, Value>,
+        mb: &'a Map<String, Value>,
+        path: &mut Path<'a>,
+        depth: usize,
+    ) -> Option<ValueDiff> {
+        let no_ignore = self.ignore.is_empty();
+        let unordered = self.rules.unordered;
+        if ma.len() == mb.len() && ma.keys().eq(mb.keys()) {
+            let skip_scalar = !unordered && self.tol == 0.0;
+            for ((ka, va), (_, vb)) in ma.iter().zip(mb.iter()) {
+                if !no_ignore && child_ignored_key(self.ignore, path, ka) {
+                    continue;
+                }
+                if skip_scalar && is_plain_scalar(va) && va == vb {
+                    continue;
+                }
+                path.push(PathSeg::Key(ka));
+                let found = self.cmp(va, vb, path, depth + 1);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            return None;
+        }
+        // One sorted merge finds the earliest non-ignored key of `ma` missing from `mb`
+        // (reported first), else the earliest non-ignored key of `mb` missing from `ma`.
+        let mut ia = ma.iter();
+        let mut ib = mb.iter();
+        let (mut cur_a, mut cur_b) = (ia.next(), ib.next());
+        let mut missing_in_b: Option<(&'a String, &'a Value)> = None;
+        let mut missing_in_a: Option<(&'a String, &'a Value)> = None;
+        loop {
+            if let Some((ka, _)) = cur_a
+                && !no_ignore
+                && child_ignored_key(self.ignore, path, ka)
+            {
+                cur_a = ia.next();
+                continue;
+            }
+            if let Some((kb, _)) = cur_b
+                && !no_ignore
+                && child_ignored_key(self.ignore, path, kb)
+            {
+                cur_b = ib.next();
+                continue;
+            }
+            match (cur_a, cur_b) {
+                (Some((ka, va)), Some((kb, vb))) => match ka.cmp(kb) {
+                    std::cmp::Ordering::Equal => {
+                        cur_a = ia.next();
+                        cur_b = ib.next();
+                    }
+                    std::cmp::Ordering::Less => {
+                        missing_in_b = Some((ka, va));
+                        if missing_in_a.is_some() {
+                            break;
+                        }
+                        cur_a = ia.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        missing_in_a = Some((kb, vb));
+                        if missing_in_b.is_some() {
+                            break;
+                        }
+                        cur_b = ib.next();
+                    }
+                },
+                (None, Some((kb, vb))) => {
+                    if missing_in_a.is_none() {
+                        missing_in_a = Some((kb, vb));
+                    }
+                    break;
+                }
+                (Some((ka, va)), None) => {
+                    if missing_in_b.is_none() {
+                        missing_in_b = Some((ka, va));
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        if let Some((ka, va)) = missing_in_b {
+            return Some(self.diff_at(path, PathSeg::Key(ka), show(va), "(missing)".into()));
+        }
+        if let Some((kb, vb)) = missing_in_a {
+            return Some(self.diff_at(path, PathSeg::Key(kb), "(missing)".into(), show(vb)));
+        }
+        None
+    }
+
+    fn dict<'a>(&mut self, a: &'a Value, b: &'a Value, path: &mut Path<'a>, depth: usize) -> Option<ValueDiff> {
+        if wire::tag(a).is_none() && wire::tag(b).is_none() {
+            let (Some(ma), Some(mb)) = (a.as_object(), b.as_object()) else {
+                return (a != b).then(|| self.different(path, a, b));
+            };
+            return self.plain_dicts(ma, mb, path, depth);
+        }
+        self.dict_tagged(a, b, path, depth)
+    }
+
+    fn dict_tagged<'a>(&mut self, a: &'a Value, b: &'a Value, path: &mut Path<'a>, depth: usize) -> Option<ValueDiff> {
+        let no_ignore = self.ignore.is_empty();
+        let unordered = self.rules.unordered;
+        // String-keyed wire dicts (the standard Python/JS dict wire format) usually match
+        // key-for-key in order even when `unordered` is set. Walk their slices directly without
+        // allocating entry Vecs or HashMaps.
+        if wire::tag(a) == Some("dict")
+            && wire::tag(b) == Some("dict")
+            && let (Some(la), Some(lb)) = (items_of(a), items_of(b))
+            && la.len() == lb.len()
+        {
+            let mut lockstep = true;
+            let skip_scalar = no_ignore && self.tol == 0.0;
+            for (pa, pb) in la.iter().zip(lb.iter()) {
+                let (Some([ka, va]), Some([kb, vb])) =
+                    (pa.as_array().map(Vec::as_slice), pb.as_array().map(Vec::as_slice))
+                else {
+                    lockstep = false;
+                    break;
+                };
+                let (Value::String(sa), Value::String(sb)) = (ka, kb) else {
+                    lockstep = false;
+                    break;
+                };
+                if sa != sb {
+                    lockstep = false;
+                    break;
+                }
+                if !no_ignore && child_ignored_key(self.ignore, path, sa) {
+                    continue;
+                }
+                if skip_scalar && is_plain_scalar(va) && va == vb {
+                    continue;
+                }
+                path.push(PathSeg::Key(sa));
+                let found = self.cmp(va, vb, path, depth + 1);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            if lockstep {
+                return None;
+            }
+        }
+        // Unordered string-keyed wire dicts with different key orders: for small dicts (<= 16 keys)
+        // a single-pass bitmask scan beats allocating entry Vecs + two SipHash HashMaps.
+        if unordered
+            && no_ignore
+            && wire::tag(a) == Some("dict")
+            && wire::tag(b) == Some("dict")
+            && let (Some(la), Some(lb)) = (items_of(a), items_of(b))
+            && la.len() == lb.len()
+            && la.len() <= 16
+        {
+            let mut used: u16 = 0;
+            let mut all_matched = true;
+            for pa in la {
+                let Some([ka, va]) = pa.as_array().map(Vec::as_slice) else {
+                    all_matched = false;
+                    break;
+                };
+                let Value::String(sa) = ka else {
+                    all_matched = false;
+                    break;
+                };
+                let mut found = None;
+                for (idx, pb) in lb.iter().enumerate() {
+                    if (used & (1u16 << idx)) != 0 {
+                        continue;
+                    }
+                    if let Some([Value::String(sb), vb]) = pb.as_array().map(Vec::as_slice)
+                        && sb == sa
+                    {
+                        found = Some((idx, vb));
+                        break;
+                    }
+                }
+                let Some((idx, vb)) = found else {
+                    all_matched = false;
+                    break;
+                };
+                used |= 1u16 << idx;
+                path.push(PathSeg::Key(sa));
+                let found = self.cmp(va, vb, path, depth + 1);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            if all_matched {
+                return None;
+            }
+        }
         let (Some(ea), Some(eb)) = (entries(a, self.ignore, path), entries(b, self.ignore, path)) else {
             return (a != b).then(|| self.different(path, a, b));
         };
-        let unordered = self.rules.unordered;
         let all_strings = ea.iter().chain(eb.iter()).all(|(k, _)| matches!(k, KeyRef::Str(_)));
         if all_strings {
-            let lookup = |list: &[(KeyRef<'_>, &Value)]| -> HashMap<String, usize> {
+            fn lookup<'v>(list: &[(KeyRef<'v>, &Value)]) -> HashMap<&'v str, usize> {
                 list.iter()
                     .enumerate()
-                    .filter_map(|(n, (k, _))| if let KeyRef::Str(s) = k { Some(((*s).to_string(), n)) } else { None })
+                    .filter_map(|(n, (k, _))| if let KeyRef::Str(s) = k { Some((*s, n)) } else { None })
                     .collect()
-            };
+            }
             let (index_a, index_b) = (lookup(&ea), lookup(&eb));
             for (key, value) in &ea {
                 if let KeyRef::Str(s) = key
@@ -1423,14 +2336,19 @@ impl<'r> Walker<'r> {
                 }
             }
             if !unordered {
-                let names =
-                    |list: &[(KeyRef<'_>, &Value)]| list.iter().map(|(k, _)| k.text()).collect::<Vec<_>>().join(", ");
-                let (na, nb) = (names(&ea), names(&eb));
-                if na != nb {
+                let same_order = ea.len() == eb.len()
+                    && ea.iter().zip(&eb).all(|((ka, _), (kb, _))| match (ka, kb) {
+                        (KeyRef::Str(x), KeyRef::Str(y)) => x == y,
+                        _ => ka.text() == kb.text(),
+                    });
+                if !same_order {
+                    let names = |list: &[(KeyRef<'_>, &Value)]| {
+                        list.iter().map(|(k, _)| k.text()).collect::<Vec<_>>().join(", ")
+                    };
                     return Some(self.diff(
                         path,
-                        format!("keys in this order: {na}"),
-                        format!("keys in this order: {nb}"),
+                        format!("keys in this order: {}", names(&ea)),
+                        format!("keys in this order: {}", names(&eb)),
                     ));
                 }
             }
@@ -1440,52 +2358,100 @@ impl<'r> Walker<'r> {
         if unordered { self.unordered(&xs, &ys, path, depth) } else { self.in_order(&xs, &ys, a, b, path, depth) }
     }
 
-    fn object(&mut self, a: &Value, b: &Value, path: &mut Path, depth: usize) -> Option<ValueDiff> {
+    fn object<'a>(&mut self, a: &'a Value, b: &'a Value, path: &mut Path<'a>, depth: usize) -> Option<ValueDiff> {
         let (ca, cb) = (text_of(a, "class"), text_of(b, "class"));
         if ca != cb {
             return Some(self.diff(path, noted(a, &format!("[class {ca}]")), noted(b, &format!("[class {cb}]"))));
         }
-        let empty = Map::new();
-        let fa = a.get("fields").and_then(Value::as_object).unwrap_or(&empty);
-        let fb = b.get("fields").and_then(Value::as_object).unwrap_or(&empty);
-        self.fields(fa, fb, path, depth)
+        match (a.get("fields").and_then(Value::as_object), b.get("fields").and_then(Value::as_object)) {
+            (Some(fa), Some(fb)) => self.fields(fa, fb, path, depth),
+            (None, None) => None,
+            _ => {
+                let empty = Map::new();
+                let fa = a.get("fields").and_then(Value::as_object).unwrap_or(&empty);
+                let fb = b.get("fields").and_then(Value::as_object).unwrap_or(&empty);
+                let mut empty_path = Vec::new();
+                self.fields(fa, fb, &mut empty_path, depth).map(|mut d| {
+                    if d.path == "$" {
+                        d.path = render_path(path);
+                    } else if let Some(rest) = d.path.strip_prefix('$') {
+                        d.path = format!("{}{rest}", render_path(path));
+                    }
+                    d
+                })
+            }
+        }
     }
 
     /// Named fields, in no particular order, present on both sides or on neither.
-    fn fields(
+    fn fields<'a>(
         &mut self,
-        ma: &Map<String, Value>,
-        mb: &Map<String, Value>,
-        path: &mut Path,
+        ma: &'a Map<String, Value>,
+        mb: &'a Map<String, Value>,
+        path: &mut Path<'a>,
         depth: usize,
     ) -> Option<ValueDiff> {
-        let names: BTreeSet<&String> = ma.keys().chain(mb.keys()).filter(|k| k.as_str() != wire::TAG).collect();
-        for name in names {
-            if child_ignored(self.ignore, path, Seg::Key(name.clone())) {
-                continue;
-            }
-            match (ma.get(name), mb.get(name)) {
-                (Some(x), Some(y)) => {
-                    path.push(Seg::Key(name.clone()));
-                    let found = self.cmp(x, y, path, depth + 1);
-                    path.pop();
-                    if found.is_some() {
-                        return found;
+        let no_ignore = self.ignore.is_empty();
+        if no_ignore && ma.len() == mb.len() && ma == mb && plain_json_eq_map(ma, mb, 64) {
+            return None;
+        }
+        let skip_scalar = no_ignore && self.tol == 0.0 && !self.rules.unordered;
+        let mut ia = ma.iter().filter(|(k, _)| k.as_str() != wire::TAG);
+        let mut ib = mb.iter().filter(|(k, _)| k.as_str() != wire::TAG);
+        let mut cur_a = ia.next();
+        let mut cur_b = ib.next();
+        loop {
+            match (cur_a, cur_b) {
+                (Some((na, x)), Some((nb, y))) => {
+                    if !no_ignore {
+                        if child_ignored_key(self.ignore, path, na) {
+                            cur_a = ia.next();
+                            continue;
+                        }
+                        if child_ignored_key(self.ignore, path, nb) {
+                            cur_b = ib.next();
+                            continue;
+                        }
+                    }
+                    match na.cmp(nb) {
+                        std::cmp::Ordering::Equal => {
+                            if !(skip_scalar && is_plain_scalar(x) && x == y) {
+                                path.push(PathSeg::Key(na));
+                                let found = self.cmp(x, y, path, depth + 1);
+                                path.pop();
+                                if found.is_some() {
+                                    return found;
+                                }
+                            }
+                            cur_a = ia.next();
+                            cur_b = ib.next();
+                        }
+                        std::cmp::Ordering::Less => {
+                            return Some(self.diff_at(path, PathSeg::Key(na), show(x), "(missing)".into()));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            return Some(self.diff_at(path, PathSeg::Key(nb), "(missing)".into(), show(y)));
+                        }
                     }
                 }
-                (Some(x), None) => {
-                    return Some(self.diff_at(path, Seg::Key(name.clone()), show(x), "(missing)".into()));
+                (Some((na, x)), None) => {
+                    if no_ignore || !child_ignored_key(self.ignore, path, na) {
+                        return Some(self.diff_at(path, PathSeg::Key(na), show(x), "(missing)".into()));
+                    }
+                    cur_a = ia.next();
                 }
-                (None, Some(y)) => {
-                    return Some(self.diff_at(path, Seg::Key(name.clone()), "(missing)".into(), show(y)));
+                (None, Some((nb, y))) => {
+                    if no_ignore || !child_ignored_key(self.ignore, path, nb) {
+                        return Some(self.diff_at(path, PathSeg::Key(nb), "(missing)".into(), show(y)));
+                    }
+                    cur_b = ib.next();
                 }
-                (None, None) => {}
+                (None, None) => return None,
             }
         }
-        None
     }
 
-    fn bytes(&self, a: &Value, b: &Value, path: &[Seg]) -> Option<ValueDiff> {
+    fn bytes(&self, a: &Value, b: &Value, path: &[PathSeg<'_>]) -> Option<ValueDiff> {
         let (class_a, class_b) = (a.get("class").and_then(Value::as_str), b.get("class").and_then(Value::as_str));
         if class_a != class_b {
             let name = |c: Option<&str>| c.unwrap_or("bytes").to_string();
@@ -1509,7 +2475,7 @@ impl<'r> Walker<'r> {
         }
     }
 
-    fn ndarray(&self, a: &Value, b: &Value, path: &mut Path) -> Option<ValueDiff> {
+    fn ndarray(&self, a: &Value, b: &Value, path: &mut Path<'_>) -> Option<ValueDiff> {
         let scalar = |v: &Value| v.get("scalar").and_then(Value::as_bool) == Some(true);
         if text_of(a, "dtype") != text_of(b, "dtype") || a.get("shape") != b.get("shape") || scalar(a) != scalar(b) {
             return Some(self.different(path, a, b));
@@ -1523,9 +2489,9 @@ impl<'r> Walker<'r> {
             Some((class, size)) => element_text(bytes, index, class, size),
             None => bytes.get(index).map_or_else(|| "(nothing)".to_string(), |b| format!("byte 0x{b:02x}")),
         };
-        let place = |path: &mut Path, index: usize| {
+        let place = |path: &mut Path<'_>, index: usize| {
             for step in unravel(shape, index) {
-                path.push(Seg::Index(step));
+                path.push(PathSeg::Index(step));
             }
         };
         if self.tol > 0.0
@@ -1560,11 +2526,41 @@ impl<'r> Walker<'r> {
 }
 
 /// The items of a list an ignore path does not skip.
-fn pick_items<'v>(list: &'v [Value], ignore: &[Vec<Pat>], path: &mut Path) -> Vec<Item<'v>> {
+fn pick_items<'v>(list: &'v [Value], ignore: &[Vec<Pat>], path: &mut Path<'_>) -> Vec<Item<'v>> {
+    if ignore.is_empty() {
+        return list.iter().enumerate().map(|(i, val)| Item { idx: i, key: None, val }).collect();
+    }
     (0..list.len())
-        .filter(|i| !child_ignored(ignore, path, Seg::Index(*i)))
+        .filter(|i| !child_ignored_index(ignore, path, *i))
         .map(|i| Item { idx: i, key: None, val: &list[i] })
         .collect()
+}
+
+/// Structural equality for pure JSON subtrees that contain no wire-tagged (`"$t"`) objects
+/// anywhere inside. Any wire tag (such as `shared`, `ref`, `opaque`, or `dict`) returns `false`
+/// so normal comparison handles graph links and wire semantics.
+fn plain_json_eq(a: &Value, b: &Value, limit: usize) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(xa), Value::Array(xb)) => {
+            limit > 1 && xa.len() == xb.len() && xa.iter().zip(xb).all(|(x, y)| plain_json_eq(x, y, limit - 1))
+        }
+        (Value::Object(ma), Value::Object(mb)) => {
+            limit > 1 && !ma.contains_key(wire::TAG) && !mb.contains_key(wire::TAG) && plain_json_eq_map(ma, mb, limit)
+        }
+        _ => false,
+    }
+}
+
+fn plain_json_eq_map(ma: &Map<String, Value>, mb: &Map<String, Value>, limit: usize) -> bool {
+    limit > 1
+        && !ma.contains_key(wire::TAG)
+        && !mb.contains_key(wire::TAG)
+        && ma.len() == mb.len()
+        && ma.iter().zip(mb).all(|((ka, va), (kb, vb))| ka == kb && plain_json_eq(va, vb, limit - 1))
 }
 
 /// The item that comes first in the order the lists were written.
@@ -1599,33 +2595,34 @@ impl Group {
         }
     }
 
-    /// The slots an item with first number `lead` could be the same as. Every pair that is the
-    /// same is among them: two numbers within a relative tolerance `t` of each other lie within
-    /// `[v * (1 - t), v / (1 - t)]` of `v` (a window made a little wider to be safe).
-    fn candidates(&self, lead: Option<f64>, tolerance: f64) -> Vec<usize> {
-        let everything = || self.sorted.iter().map(|p| p.1).chain(self.anywhere.iter().copied()).collect();
-        let Some(v) = lead.filter(|v| v.is_finite() && tolerance < 0.5) else { return everything() };
+    /// Appends the slots an item with first number `lead` could be the same as into `out`.
+    /// Every pair that is the same is among them: two numbers within a relative tolerance `t` of
+    /// each other lie within `[v * (1 - t), v / (1 - t)]` of `v` (a window made a little wider to be safe).
+    fn collect_candidates(&self, lead: Option<f64>, tolerance: f64, out: &mut Vec<usize>) {
+        let Some(v) = lead.filter(|v| v.is_finite() && tolerance < 0.5) else {
+            out.extend(self.sorted.iter().map(|p| p.1).chain(self.anywhere.iter().copied()));
+            return;
+        };
         let (a, b) = (v * (1.0 - tolerance), v / (1.0 - tolerance));
         let slack = 1e-9 * v.abs() + f64::MIN_POSITIVE;
         let (lo, hi) = (a.min(b) - slack, a.max(b) + slack);
         let start = self.sorted.partition_point(|p| p.0 < lo);
-        let mut found: Vec<usize> = self.sorted[start..].iter().take_while(|p| p.0 <= hi).map(|p| p.1).collect();
-        found.extend(self.anywhere.iter().copied());
-        found
+        out.extend(self.sorted[start..].iter().take_while(|p| p.0 <= hi).map(|p| p.1));
+        out.extend(self.anywhere.iter().copied());
     }
 }
 
 /// One step of the search for a perfect pairing (Kuhn's algorithm): tries to give `u` a partner,
 /// moving others to a different one when needed.
-fn augment(u: usize, adjacent: &[Vec<usize>], seen: &mut [bool], owner: &mut [Option<usize>]) -> bool {
+fn augment(u: usize, adjacent: &[Vec<usize>], seen: &mut [u32], mark: u32, owner: &mut [Option<usize>]) -> bool {
     for &slot in &adjacent[u] {
-        if seen[slot] {
+        if seen[slot] == mark {
             continue;
         }
-        seen[slot] = true;
+        seen[slot] = mark;
         let free = match owner[slot] {
             None => true,
-            Some(other) => augment(other, adjacent, seen, owner),
+            Some(other) => augment(other, adjacent, seen, mark, owner),
         };
         if free {
             owner[slot] = Some(u);
@@ -1689,8 +2686,9 @@ pub fn compare(expected: &Answer, got: &Answer, rules: &Rules) -> Option<Mismatc
     }
     let ignore = parse_patterns(&rules.ignore);
     if expected.raised.is_none() {
-        let result = |a: &Answer| a.result.clone().unwrap_or(Value::Null);
-        let diff = Walker::new(rules, &ignore).root(&result(expected), &result(got));
+        let ea = expected.result.as_ref().unwrap_or(&NULL);
+        let ga = got.result.as_ref().unwrap_or(&NULL);
+        let diff = Walker::new(rules, &ignore).root(ea, ga);
         if let Some(d) = diff {
             return Some(mismatch(FailureKind::Result, &d.path, d.expected, d.got));
         }

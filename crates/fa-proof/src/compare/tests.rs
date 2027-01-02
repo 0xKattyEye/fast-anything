@@ -1230,3 +1230,82 @@ fn recorded_writes_the_candidate_no_longer_makes_are_found_when_the_referee_says
     assert_eq!(compare_dropped_writes(&Answer::timeout(), &candidate, |_| true), None);
     assert_eq!(dropped_effects(&candidate, &original), Vec::<u32>::new());
 }
+
+#[test]
+fn plain_float_matching_handles_signed_values_zeros_chains_and_edge_cases() {
+    let rules = Rules { unordered: true, float_tolerance: 1e-4, ..Rules::default() };
+
+    // Mixed negative, zero/-0.0, and positive values in shuffled order.
+    let a = json!([-100.0, -50.0, -0.0, 0.0, 0.001, 25.0, 1000.0, -1.0]);
+    let b = json!([1000.0001, -1.00001, 25.0002, 0.00100001, 0.0, -0.0, -50.0005, -100.001]);
+    assert_same(&a, &b, &rules);
+
+    // Opposite signs never match under tol < 1.0.
+    let pos = json!([10.0, 20.0]);
+    let neg = json!([-10.0, -20.0]);
+    assert_differ(&pos, &neg, &rules);
+
+    // Extra zero cannot pair with non-zero.
+    let two_zeros = json!([0.0, -0.0, 10.0]);
+    let one_zero = json!([10.0, 1e-9, 0.0]);
+    assert_differ(&two_zeros, &one_zero, &rules);
+
+    // Overlapping chain of 2 values within tolerance matches 1-to-1.
+    let chain_a = json!([1.0, 1.0 + 1.5e-4]);
+    let chain_b = json!([1.0 + 0.75e-4, 1.0 + 2.25e-4]);
+    assert_same(&chain_a, &chain_b, &rules);
+
+    // Endpoints beyond tolerance: neither 1.0 nor 1.0+0.2e-4 can match 1.0+1.6e-4.
+    let tight_a = json!([1.0, 1.0 + 0.2e-4]);
+    let tight_b = json!([1.0 + 0.8e-4, 1.0 + 1.6e-4]);
+    assert_differ(&tight_a, &tight_b, &rules);
+
+    // Wire floats mixed with plain JSON floats.
+    let mixed_a = json!([{"$t": "float", "v": "-12.5"}, 42.5]);
+    let mixed_b = json!([42.50001, {"$t": "float", "v": "-12.50001"}]);
+    assert_same(&mixed_a, &mixed_b, &rules);
+
+    // Different lengths still produce the exact first-in-order unmatched report.
+    let short_a = returned(json!([10.0, 20.0]));
+    let short_b = returned(json!([20.0001]));
+    let diff = must(compare(&short_a, &short_b, &rules));
+    assert_eq!(diff.path, "$[0]");
+}
+
+#[test]
+fn fast_paths_preserve_wire_sharing_opaque_and_shuffled_wire_dicts() {
+    // Equal plain containers must never bypass wire-tagged children (opaque or shared/ref).
+    let with_opaque = json!({"outer": {"inner": {"$t": "opaque", "class": "Lock"}}});
+    assert_differ(&with_opaque, &with_opaque, &exact());
+
+    let clash = json!([
+        shared(1, json!({"k": 1})),
+        shared(2, json!({"k": 1})),
+        {"a": shared(1, json!({"k": 1})), "b": {"nested": reference(1)}},
+    ]);
+    let clash_reordered = json!([
+        shared(1, json!({"k": 1})),
+        shared(2, json!({"k": 1})),
+        {"a": shared(2, json!({"k": 1})), "b": {"nested": reference(1)}},
+    ]);
+    assert_same(&clash, &clash, &exact());
+    assert_differ(&clash, &clash_reordered, &exact());
+
+    // Shuffled wire dicts (both <= 16 fast bitmask path and > 16 HashMap fallback path).
+    let unordered = any_order();
+    let small_a = json!({"$t": "dict", "v": [["a", 1], ["b", 2], ["c", 3]]});
+    let small_b = json!({"$t": "dict", "v": [["c", 3], ["a", 1], ["b", 2]]});
+    assert_same(&small_a, &small_b, &unordered);
+    let small_diff = json!({"$t": "dict", "v": [["c", 3], ["a", 99], ["b", 2]]});
+    assert_differ(&small_a, &small_diff, &unordered);
+    let d = must(compare(&returned(small_a.clone()), &returned(small_diff), &unordered));
+    assert_eq!(d.path, "$.a");
+
+    let big_pairs_a: Vec<Value> = (0..20).map(|i| json!([format!("k{i:02}"), i])).collect();
+    let big_pairs_b: Vec<Value> = (0..20).rev().map(|i| json!([format!("k{i:02}"), i])).collect();
+    let big_a = json!({"$t": "dict", "v": big_pairs_a});
+    let big_b = json!({"$t": "dict", "v": big_pairs_b});
+    assert_same(&big_a, &big_b, &unordered);
+    assert_differ(&big_a, &big_b, &exact());
+    assert_same(&big_a, &big_a, &exact());
+}
