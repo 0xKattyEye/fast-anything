@@ -6,6 +6,7 @@
 use crate::MIN_SHARE;
 use crate::ctx::{ev, pct};
 use crate::reach::{Claim, Reach};
+#[cfg(test)]
 use fa_core::Graph;
 use fa_core::finding::Finding;
 
@@ -43,11 +44,19 @@ fn absorb(keep: &mut Finding, other: Finding) {
 
 /// Merges findings that explain the same time (see [`Claim::same_time`]). `sorted` must be in the
 /// order findings are listed in (best first), so the better one of two is always the one kept.
+#[cfg(test)]
 pub(crate) fn dedupe(sorted: Vec<Finding>, graph: &Graph) -> Vec<Finding> {
+    if sorted.is_empty() {
+        return sorted;
+    }
     let reach = Reach::new(graph);
+    dedupe_with_reach(sorted, &reach)
+}
+
+pub(crate) fn dedupe_with_reach(sorted: Vec<Finding>, reach: &Reach<'_>) -> Vec<Finding> {
     let mut kept: Vec<(Finding, Claim)> = Vec::new();
     for f in sorted {
-        let claim = Claim::new(&f, &reach);
+        let claim = Claim::new(&f, reach);
         match kept.iter().position(|(_, k)| k.same_time(&claim)) {
             Some(at) => absorb(&mut kept[at].0, f),
             None => kept.push((f, claim)),

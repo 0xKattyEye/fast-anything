@@ -1,7 +1,7 @@
 //! `n-plus-one`: a loop that asks the database or the network for one thing at a time.
 
-use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, secs, share};
-use crate::io::bundles;
+use crate::ctx::{GraphIndex, allowed, ev, finish, make_id, num, one_line, pct, secs, share};
+use crate::io::bundles_with;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::IoKind;
 use fa_core::traits::{DetectInput, Detector};
@@ -25,12 +25,8 @@ pub const CACHE_SURE_PART: f64 = 0.0;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NPlusOne;
 
-impl Detector for NPlusOne {
-    fn id(&self) -> &'static str {
-        "n-plus-one"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl NPlusOne {
+    pub(crate) fn detect_with(&self, input: &DetectInput<'_>, graph: &GraphIndex<'_>) -> Vec<Finding> {
         let plays = allowed(input, &[PlayKind::BatchIo, PlayKind::Cache]);
         if plays.is_empty() {
             return Vec::new();
@@ -42,7 +38,7 @@ impl Detector for NPlusOne {
                 && g.distinct.is_none_or(|d| d >= MIN_DISTINCT)
         };
         let mut out = Vec::new();
-        for b in bundles(input, keep) {
+        for b in bundles_with(input, graph, keep) {
             let primary = b.primary();
             let (one, many, waits_on) = b.words();
             let n = b.count();
@@ -157,6 +153,17 @@ impl Detector for NPlusOne {
             }));
         }
         out
+    }
+}
+
+impl Detector for NPlusOne {
+    fn id(&self) -> &'static str {
+        "n-plus-one"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        self.detect_with(input, &graph)
     }
 }
 

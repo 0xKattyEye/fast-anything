@@ -2,9 +2,188 @@
 //! goes through before it leaves a detector.
 
 use fa_core::finding::{Evidence, Finding, Location, PlayKind};
+use fa_core::graph::{CallSite, FileIndex, Symbol};
 use fa_core::traits::DetectInput;
 use fa_core::units::{ByteSize, Fraction, Seconds};
 use fa_core::{Graph, Language, SymbolRef};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic hasher for internal integer and string keys.
+pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0xf135_7aea_2e97_a850;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        bytes = chunks.remainder();
+        let mut chunks = bytes.chunks_exact(4);
+        for chunk in &mut chunks {
+            self.add(u64::from(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])));
+        }
+        bytes = chunks.remainder();
+        let mut chunks = bytes.chunks_exact(2);
+        for chunk in &mut chunks {
+            self.add(u64::from(u16::from_ne_bytes([chunk[0], chunk[1]])));
+        }
+        if let Some(&b) = chunks.remainder().first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(crate) type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
+
+struct FileSymbols<'g> {
+    file: &'g FileIndex,
+    by_name: FxHashMap<&'g str, &'g Symbol>,
+}
+
+/// First-match lookup and lazy reverse-caller index over [`Graph`], avoiding repeated linear scans.
+pub(crate) struct GraphIndex<'g> {
+    graph: &'g Graph,
+    files: FxHashMap<&'g str, &'g FileIndex>,
+    symbols: RefCell<FxHashMap<&'g str, FileSymbols<'g>>>,
+    callers: RefCell<Option<FxHashMap<&'g str, Vec<(&'g FileIndex, &'g Symbol, &'g CallSite)>>>>,
+}
+
+impl<'g> GraphIndex<'g> {
+    pub(crate) fn new(graph: &'g Graph) -> Self {
+        let mut files: FxHashMap<&'g str, &'g FileIndex> =
+            FxHashMap::with_capacity_and_hasher(graph.files.len(), Default::default());
+        for file in &graph.files {
+            files.entry(file.path.as_str()).or_insert(file);
+        }
+        Self { graph, files, symbols: RefCell::new(FxHashMap::default()), callers: RefCell::new(None) }
+    }
+
+    pub(crate) fn file(&self, path: &str) -> Option<&'g FileIndex> {
+        self.files.get(path).copied()
+    }
+
+    pub(crate) fn find_parts(&self, file: &str, name: &str) -> Option<(&'g FileIndex, &'g Symbol)> {
+        let mut symbols = self.symbols.borrow_mut();
+        let entry = if let Some(entry) = symbols.get(file) {
+            entry
+        } else {
+            let &file_idx = self.files.get(file)?;
+            let mut by_name: FxHashMap<&'g str, &'g Symbol> =
+                FxHashMap::with_capacity_and_hasher(file_idx.symbols.len(), Default::default());
+            for sym in &file_idx.symbols {
+                by_name.entry(sym.name.as_str()).or_insert(sym);
+            }
+            symbols.entry(file_idx.path.as_str()).or_insert(FileSymbols { file: file_idx, by_name })
+        };
+        let &sym = entry.by_name.get(name)?;
+        Some((entry.file, sym))
+    }
+
+    pub(crate) fn find_id(&self, id: &str) -> Option<(&'g FileIndex, &'g Symbol)> {
+        let (file, name) = id.split_once("::")?;
+        self.find_parts(file, name)
+    }
+
+    /// Calls `f` with every `(caller_file, caller_symbol, call_site)` that resolves to `id`,
+    /// in the exact order of `Graph::callers(id)`, building the reverse index once on first use.
+    pub(crate) fn with_callers<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&[(&'g FileIndex, &'g Symbol, &'g CallSite)]) -> R,
+    ) -> R {
+        let mut guard = self.callers.borrow_mut();
+        let map = guard.get_or_insert_with(|| {
+            let mut rev: FxHashMap<&'g str, Vec<(&'g FileIndex, &'g Symbol, &'g CallSite)>> = FxHashMap::default();
+            for (file, sym) in self.graph.symbols() {
+                for call in &sym.calls {
+                    if let Some(resolved) = call.resolved.as_deref() {
+                        rev.entry(resolved).or_default().push((file, sym, call));
+                    }
+                }
+            }
+            rev
+        });
+        match map.get(id) {
+            Some(list) => f(list.as_slice()),
+            None => f(&[]),
+        }
+    }
+
+    pub(crate) fn has_callers_parts(&self, file: &str, name: &str) -> bool {
+        if self.callers.borrow().is_none() {
+            self.with_callers("", |_| ());
+        }
+        let guard = self.callers.borrow();
+        let Some(map) = guard.as_ref() else { return false };
+        with_joined_id(file, name, |key| map.contains_key(key))
+    }
+}
+
+/// Calls `f` with `"{file}::{name}"` formatted on the stack when `<= 128` bytes, avoiding heap allocation.
+pub(crate) fn with_joined_id<R>(file: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let total = file.len() + 2 + name.len();
+    if total <= 128 {
+        let mut buf = [0_u8; 128];
+        buf[..file.len()].copy_from_slice(file.as_bytes());
+        buf[file.len()] = b':';
+        buf[file.len() + 1] = b':';
+        buf[file.len() + 2..total].copy_from_slice(name.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..total]) {
+            return f(key);
+        }
+    }
+    f(&format!("{file}::{name}"))
+}
 
 /// A duration the way people read it (`42.1ms`, `1.25s`).
 pub(crate) fn secs(s: f64) -> String {
@@ -137,5 +316,37 @@ mod tests {
             ..Finding::default()
         });
         assert_eq!((g.estimate.low, g.estimate.high), (0.1, 0.2));
+    }
+
+    #[test]
+    fn graph_index_matches_graph_callers_order() {
+        use fa_core::Language;
+        use fa_core::graph::{CallSite, FileIndex, Symbol};
+
+        let c1 = CallSite { callee: "b".into(), line: 4, resolved: Some("a.py::b".into()), ..CallSite::default() };
+        let c2 = CallSite { callee: "b".into(), line: 9, resolved: Some("a.py::b".into()), ..CallSite::default() };
+        let graph = Graph {
+            files: vec![FileIndex {
+                path: "a.py".into(),
+                language: Language::Python,
+                hash: String::new(),
+                lines: 20,
+                parse_errors: 0,
+                imports: vec![],
+                symbols: vec![
+                    Symbol { name: "a".into(), line: 1, end_line: 5, calls: vec![c1.clone()], ..Symbol::default() },
+                    Symbol { name: "b".into(), line: 6, end_line: 8, ..Symbol::default() },
+                    Symbol { name: "c".into(), line: 9, end_line: 12, calls: vec![c2.clone()], ..Symbol::default() },
+                ],
+            }],
+        };
+        let index = GraphIndex::new(&graph);
+        let expected: Vec<(String, u32)> = graph.callers("a.py::b").into_iter().map(|(id, c)| (id, c.line)).collect();
+        let got: Vec<(String, u32)> = index.with_callers("a.py::b", |list| {
+            list.iter().map(|(f, s, c)| (format!("{}::{}", f.path, s.name), c.line)).collect()
+        });
+        assert_eq!(got, expected);
+        assert!(index.has_callers_parts("a.py", "b"));
+        assert!(!index.has_callers_parts("a.py", "missing"));
     }
 }

@@ -1,9 +1,10 @@
 //! `repeated-io`: queries or requests with recurring parameter sets.
 
-use crate::attrib::below_project;
-use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, place, secs, share, with_line};
-use crate::io::bundles;
-use crate::serialization::family;
+use crate::attrib::{StackNeeds, StackSummary};
+use crate::ctx::{
+    FxHashMap, GraphIndex, allowed, ev, finish, make_id, num, one_line, pct, place, secs, share, with_line,
+};
+use crate::io::bundles_with;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::{IoGroup, IoKind};
 use fa_core::traits::{DetectInput, Detector};
@@ -47,33 +48,50 @@ const PARSERS: [&str; 12] = [
 
 /// One file read many times from one function. Reading alone is often cheap: what follows is the cost,
 /// so where the function parses what it read, its measured time is the time that reading once would touch.
-fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
+fn reread(input: &DetectInput<'_>, graph: &GraphIndex<'_>, serial_first: Option<&[f64]>) -> Vec<Finding> {
     let plays = allowed(input, &[PlayKind::Cache]);
     if plays.is_empty() {
         return Vec::new();
     }
     let p = input.profile;
-    let parsing = below_project(p, |fs| family(fs).map(|_| ()), true);
+    if !p.io.iter().any(|g| g.kind == IoKind::FileRead && g.count >= MIN_COUNT) {
+        return Vec::new();
+    }
+    let mut written_by_key: FxHashMap<&str, u64> = FxHashMap::default();
+    for w in p.io.iter().filter(|w| w.kind == IoKind::FileWrite) {
+        *written_by_key.entry(w.key.as_str()).or_default() += w.count;
+    }
+    let mut fn_by_parts: FxHashMap<(&str, &str), usize> =
+        FxHashMap::with_capacity_and_hasher(p.functions.len(), Default::default());
+    for (i, f) in p.functions.iter().enumerate() {
+        fn_by_parts.entry((f.symbol.file.as_str(), f.symbol.name.as_str())).or_insert(i);
+    }
+    let owned_parsing;
+    let parsing: &[f64] = if let Some(s) = serial_first {
+        s
+    } else {
+        owned_parsing = StackSummary::build(p, StackNeeds::REREAD);
+        &owned_parsing.serial_first
+    };
     let mut out = Vec::new();
     for g in p.io.iter().filter(|g| g.kind == IoKind::FileRead && g.count >= MIN_COUNT) {
         let Some(site) = &g.site else { continue };
-        let id = site.id();
-        let Some((file, symbol)) = input.graph.find(&id) else { continue };
+        let Some((file, symbol)) = graph.find_parts(&site.file, &site.name) else { continue };
         // A file written between the reads has to be read again.
-        let written: u64 = p.io.iter().filter(|w| w.kind == IoKind::FileWrite && w.key == g.key).map(|w| w.count).sum();
+        let written: u64 = written_by_key.get(g.key.as_str()).copied().unwrap_or(0);
         if written * REPEAT_FACTOR >= g.count {
             continue;
         }
         let parses = symbol.calls.iter().any(|c| PARSERS.contains(&c.callee.as_str()));
-        let at = p.functions.iter().position(|f| f.symbol.id() == id);
+        let at = fn_by_parts.get(&(site.file.as_str(), site.name.as_str())).copied();
         let whole = at.map_or(0.0, |i| p.functions[i].total_s);
         let seconds = if parses { whole.max(g.total_s) } else { g.total_s };
         let sh = share(input, seconds);
         if sh < crate::MIN_SHARE {
             continue;
         }
-        let parser_s: f64 =
-            at.map_or(0.0, |i| parsing.iter().filter(|((o, ()), _)| *o as usize == i).map(|(_, s)| *s).sum());
+        let id = site.id();
+        let parser_s: f64 = at.and_then(|i| parsing.get(i).copied()).unwrap_or(0.0);
         let name = &symbol.name;
         let what = one_line(&g.key, 80);
         let mut evidence = vec![ev(REREAD, num(g.count)), ev("time opening and reading", secs(g.total_s))];
@@ -124,21 +142,22 @@ fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
     out
 }
 
-impl Detector for RepeatedIo {
-    fn id(&self) -> &'static str {
-        "repeated-io"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl RepeatedIo {
+    pub(crate) fn detect_with(
+        &self,
+        input: &DetectInput<'_>,
+        graph: &GraphIndex<'_>,
+        serial_first: Option<&[f64]>,
+    ) -> Vec<Finding> {
         let plays = allowed(input, &[PlayKind::Cache, PlayKind::BatchIo]);
         if plays.is_empty() {
             return Vec::new();
         }
-        let mut out = reread(input);
+        let mut out = reread(input, graph, serial_first);
         let keep = |g: &IoGroup| {
             matches!(g.kind, IoKind::Sql | IoKind::Http) && repeats(g) && share(input, g.total_s) >= crate::MIN_SHARE
         };
-        for b in bundles(input, keep) {
+        for b in bundles_with(input, graph, keep) {
             let primary = b.primary();
             let (one, many, waits_on) = b.words();
             let n = b.count();
@@ -221,6 +240,17 @@ impl Detector for RepeatedIo {
             }));
         }
         out
+    }
+}
+
+impl Detector for RepeatedIo {
+    fn id(&self) -> &'static str {
+        "repeated-io"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        self.detect_with(input, &graph, None)
     }
 }
 

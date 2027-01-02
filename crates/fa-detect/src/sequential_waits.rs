@@ -1,7 +1,7 @@
 //! `sequential-waits`: independent waits in async code that run one after another.
 
-use crate::ctx::{allowed, ev, finish, make_id, num, pct, place, secs, share, with_line};
-use crate::waiting::{Looped, looped, waited};
+use crate::ctx::{GraphIndex, allowed, ev, finish, make_id, num, pct, place, secs, share, with_line};
+use crate::waiting::{Looped, looped_with, waited};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::graph::{SmellKind, Symbol};
 use fa_core::profile::{IoGroup, IoKind};
@@ -31,12 +31,13 @@ pub const BATCH_HIGH_PART: f64 = 0.5;
 pub struct SequentialWaits;
 
 fn await_in_loop(sym: &Symbol, line: u32) -> bool {
-    let spans: Vec<(u32, u32)> =
-        sym.loops.iter().filter(|l| l.line <= line && line <= l.end_line).map(|l| (l.line, l.end_line)).collect();
-    sym.smells
-        .iter()
-        .filter(|s| s.kind == SmellKind::AwaitInLoop)
-        .any(|s| s.line.abs_diff(line) <= NEAR_LINES || spans.iter().any(|(from, to)| *from <= s.line && s.line <= *to))
+    sym.smells.iter().filter(|s| s.kind == SmellKind::AwaitInLoop).any(|s| {
+        s.line.abs_diff(line) <= NEAR_LINES
+            || sym
+                .loops
+                .iter()
+                .any(|l| l.line <= line && line <= l.end_line && l.line <= s.line && s.line <= l.end_line)
+    })
 }
 
 fn awaited_at(sym: &Symbol, line: u32) -> bool {
@@ -52,37 +53,34 @@ pub(crate) fn one_by_one(g: &IoGroup, at: &Looped<'_>) -> bool {
         && (await_in_loop(at.symbol, at.line) || (g.kind == IoKind::Sleep && at.awaited))
 }
 
-impl Detector for SequentialWaits {
-    fn id(&self) -> &'static str {
-        "sequential-waits"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl SequentialWaits {
+    pub(crate) fn detect_with(&self, input: &DetectInput<'_>, graph: &GraphIndex<'_>) -> Vec<Finding> {
         let plays = allowed(input, &[PlayKind::Concurrency, PlayKind::BatchIo]);
         if plays.is_empty() {
             return Vec::new();
         }
-        let mut by_site: BTreeMap<String, Vec<&IoGroup>> = BTreeMap::new();
+        let mut by_site: BTreeMap<String, Vec<(&IoGroup, Option<Looped<'_>>)>> = BTreeMap::new();
         for g in &input.profile.io {
             if matches!(g.kind, IoKind::Http | IoKind::Sql | IoKind::Sleep)
                 && let Some(site) = &g.site
             {
                 // The loop is often one call above the wait: `for (const id of ids) await price(id)`.
-                let up = looped(input.graph, g).filter(|at| at.climbed && at.awaited && one_by_one(g, at));
-                by_site.entry(up.map_or_else(|| site.id(), |at| at.id)).or_default().push(g);
+                let up = looped_with(graph, g).filter(|at| at.climbed && at.awaited && one_by_one(g, at));
+                by_site.entry(up.as_ref().map_or_else(|| site.id(), |at| at.id.clone())).or_default().push((g, up));
             }
         }
         let mut out = Vec::new();
         for (site_id, groups) in by_site {
-            let Some((file, sym)) = input.graph.find(&site_id) else { continue };
+            let Some((file, sym)) = graph.find_id(&site_id) else { continue };
             if !sym.is_async {
                 continue;
             }
-            let up = |g: &IoGroup| {
-                looped(input.graph, g).filter(|at| at.climbed && at.id == site_id && at.awaited && one_by_one(g, at))
-            };
-            let looped = |g: &IoGroup| {
-                if up(g).is_some() {
+            fn up_of<'a, 'g>(entry: &'a (&IoGroup, Option<Looped<'g>>), site_id: &str) -> Option<&'a Looped<'g>> {
+                entry.1.as_ref().filter(|at| at.id == site_id)
+            }
+            let looped = |entry: &(&IoGroup, Option<Looped<'_>>)| {
+                let g = entry.0;
+                if up_of(entry, &site_id).is_some() {
                     return true;
                 }
                 if g.key == crate::waiting::TIMER {
@@ -98,32 +96,35 @@ impl Detector for SequentialWaits {
                             && sym.loops.iter().any(|span| span.line <= line && line <= span.end_line))
                 })
             };
-            let line_of = |g: &IoGroup| up(g).map(|at| at.line).or(g.site_line);
+            let line_of =
+                |entry: &(&IoGroup, Option<Looped<'_>>)| up_of(entry, &site_id).map(|at| at.line).or(entry.0.site_line);
             let awaited =
                 |g: &IoGroup| g.key != crate::waiting::TIMER && g.site_line.is_some_and(|l| awaited_at(sym, l));
-            let mut chosen: Vec<&IoGroup> = groups.iter().copied().filter(|g| looped(g)).collect();
-            let keys: BTreeSet<&str> = groups.iter().copied().filter(|g| awaited(g)).map(|g| g.key.as_str()).collect();
+            let mut chosen: Vec<(&IoGroup, Option<Looped<'_>>)> =
+                groups.iter().filter(|entry| looped(entry)).map(|(g, up)| (*g, up.clone())).collect();
+            let keys: BTreeSet<&str> = groups.iter().filter(|(g, _)| awaited(g)).map(|(g, _)| g.key.as_str()).collect();
             let in_sequence = keys.len() >= MIN_SEQUENCE;
             if in_sequence {
-                for g in groups.iter().copied().filter(|g| awaited(g)) {
-                    if !chosen.iter().any(|c| std::ptr::eq(*c, g)) {
-                        chosen.push(g);
+                for &(g, _) in &groups {
+                    if awaited(g) && !chosen.iter().any(|(c, _)| std::ptr::eq(*c, g)) {
+                        chosen.push((g, None));
                     }
                 }
             }
             if chosen.is_empty() {
                 continue;
             }
-            let total = waited(input, &chosen);
+            let chosen_groups: Vec<&IoGroup> = chosen.iter().map(|(g, _)| *g).collect();
+            let total = waited(input, &chosen_groups);
             let sh = share(input, total);
-            let count: u64 = chosen.iter().map(|g| g.count).sum();
+            let count: u64 = chosen_groups.iter().map(|g| g.count).sum();
             if sh < MIN_WAIT_SHARE || count < 2 {
                 continue;
             }
             // With overlapping turned off, batching is the only cure left. It fits waits that are
             // the same call made again and again in a loop, not different calls in a row.
             let batching = plays[0] == PlayKind::BatchIo;
-            if batching && (count < MIN_BATCH_CALLS || !chosen.iter().all(|g| looped(g))) {
+            if batching && (count < MIN_BATCH_CALLS || !chosen.iter().all(looped)) {
                 continue;
             }
             let target = crate::ctx::symbol_ref(input.graph, &site_id).unwrap_or_default();
@@ -134,9 +135,9 @@ impl Detector for SequentialWaits {
                 (sh * SURE_PART, sh * (1.0 - 1.0 / overlap))
             };
             let mut locations = Vec::new();
-            for g in &chosen {
-                if let Some(line) = line_of(g) {
-                    let why = if looped(g) {
+            for entry in &chosen {
+                if let Some(line) = line_of(entry) {
+                    let why = if looped(entry) {
                         "awaited one at a time in a loop"
                     } else {
                         "awaited here, and does not depend on the other waits"
@@ -221,6 +222,17 @@ impl Detector for SequentialWaits {
             }));
         }
         out
+    }
+}
+
+impl Detector for SequentialWaits {
+    fn id(&self) -> &'static str {
+        "sequential-waits"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        self.detect_with(input, &graph)
     }
 }
 

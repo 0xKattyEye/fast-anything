@@ -62,10 +62,33 @@ pub fn detectors() -> Vec<Box<dyn Detector>> {
 /// dropped as a safety net. Findings that explain the same measured time are merged, and the
 /// total share never goes past the whole run.
 pub fn detect(input: &DetectInput<'_>) -> Vec<Finding> {
+    use attrib::{StackNeeds, StackSummary};
+    use fa_core::traits::Detector;
+    use waiting::{IdleWait, LockWait, Polling};
+
+    let reach = reach::Reach::new(input.graph);
+    let needs =
+        StackNeeds { idle: true, loading: true, foreign: true, serial: true, serial_first: true, library: true };
+    let summary = StackSummary::build(input.profile, needs);
+    let idle = (summary.idle_s > 0.0).then_some(summary.idle_s);
+    let locked = waiting::lock_seconds_with(input, reach.graph());
+    let locked_pairs: Vec<(String, f64)> = locked.iter().map(|(id, (s, _))| (id.clone(), *s)).collect();
+
     let mut all: Vec<Finding> = Vec::new();
-    for d in detectors() {
-        all.extend(d.detect(input));
-    }
+    all.extend(n_plus_one::NPlusOne.detect_with(input, reach.graph()));
+    all.extend(repeated_io::RepeatedIo.detect_with(input, reach.graph(), Some(&summary.serial_first)));
+    all.extend(sequential_waits::SequentialWaits.detect_with(input, reach.graph()));
+    all.extend(hot_compute::HotCompute.detect_with(input, &reach, &summary, &locked_pairs));
+    all.extend(repeated_call::RepeatedCall.detect_with(input, &reach));
+    all.extend(slow_startup::SlowStartup.detect(input));
+    all.extend(serialization::Serialization.detect_with(input, &summary));
+    all.extend(library_hotspot::LibraryHotspot.detect_with(input, &summary));
+    all.extend(slow_tests::SlowTests.detect(input));
+    all.extend(memory_churn::MemoryChurn.detect(input));
+    all.extend(Polling.detect_with(input, reach.graph(), idle));
+    all.extend(LockWait.detect_with(input, reach.graph(), &locked));
+    all.extend(IdleWait.detect_with(input, reach.graph(), &locked, idle));
+
     for f in &mut all {
         f.plays.retain(|p| input.config.play_enabled(*p));
     }
@@ -76,12 +99,14 @@ pub fn detect(input: &DetectInput<'_>) -> Vec<Finding> {
         .filter(|f| f.evidence.iter().any(|e| e.label == repeated_io::REREAD))
         .filter_map(|f| f.targets.first().map(fa_core::SymbolRef::id))
         .collect();
-    all.retain(|f| {
-        !matches!(f.detector.as_str(), "hot-compute" | "serialization")
-            || !f.targets.first().is_some_and(|t| reread.contains(&t.id()))
-    });
+    if !reread.is_empty() {
+        all.retain(|f| {
+            !matches!(f.detector.as_str(), "hot-compute" | "serialization")
+                || !f.targets.first().is_some_and(|t| reread.contains(&t.id()))
+        });
+    }
     sort(&mut all);
-    let mut merged = dedupe::dedupe(all, input.graph);
+    let mut merged = dedupe::dedupe_with_reach(all, &reach);
     sort(&mut merged);
     polling_first(&mut merged);
     dedupe::fit_to_run(merged)

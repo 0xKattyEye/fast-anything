@@ -2,12 +2,14 @@
 //! timed outside calls, lock waits from the time sampled on the line that takes the lock. The source
 //! only says which of the three the waiting is.
 
-use crate::ctx::{allowed, ev, finish, make_id, num, pct, place, secs, share, symbol_ref, with_line};
+use crate::ctx::{
+    FxHashSet, GraphIndex, allowed, ev, finish, make_id, num, pct, place, secs, share, symbol_ref, with_line,
+};
 use fa_core::finding::{Estimate, Evidence, Finding, FindingStatus, Level, Location, PlayKind};
-use fa_core::graph::{Graph, LoopInfo, SmellKind, Symbol};
+use fa_core::graph::{LoopInfo, SmellKind, Symbol};
 use fa_core::profile::{IoGroup, IoKind};
 use fa_core::traits::{DetectInput, Detector};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// A sleeping loop or a lock below this share of the run is not worth a change.
 pub const MIN_BLOCKED_SHARE: f64 = 0.05;
@@ -28,30 +30,32 @@ fn idle_s(input: &DetectInput<'_>) -> Option<f64> {
     (spent > 0.0).then_some(spent)
 }
 
+/// The seconds the run can have spent waiting on `groups`, using a precomputed `idle` reading.
+pub(crate) fn waited_with_idle(groups: &[&IoGroup], idle: Option<f64>) -> f64 {
+    let mut timers = 0.0_f64;
+    let mut rest = 0.0_f64;
+    for g in groups {
+        if g.key == TIMER {
+            timers += g.total_s;
+        } else {
+            rest += g.total_s;
+        }
+    }
+    timers.min(idle.unwrap_or(0.0)) + rest
+}
+
 /// The seconds the run can have spent waiting on `groups`. A callback timer only says when it fired:
 /// the program waited for it only as far as the sampler saw it idle.
 pub(crate) fn waited(input: &DetectInput<'_>, groups: &[&IoGroup]) -> f64 {
-    let (timers, rest): (Vec<&IoGroup>, Vec<&IoGroup>) = groups.iter().copied().partition(|g| g.key == TIMER);
-    let timers: f64 = timers.iter().map(|g| g.total_s).sum();
-    let timers = timers.min(idle_s(input).unwrap_or(0.0));
-    timers + rest.iter().map(|g| g.total_s).sum::<f64>()
+    waited_with_idle(groups, idle_s(input))
 }
 
 fn inner_loop(sym: &Symbol, line: u32) -> Option<&LoopInfo> {
     sym.loops.iter().filter(|l| l.line <= line && line <= l.end_line).min_by_key(|l| l.end_line - l.line)
 }
 
-/// The functions that hold `line` of `file`, the innermost first: the code of a wait may sit in a
-/// function written inside the one that matters (`new Promise((ok) => setTimeout(ok, 50))`).
-fn around<'g>(graph: &'g Graph, file: &str, line: u32) -> Vec<(String, &'g Symbol)> {
-    let Some(index) = graph.file(file) else { return Vec::new() };
-    let mut held: Vec<&Symbol> =
-        index.symbols.iter().filter(|s| s.is_callable() && s.line <= line && line <= s.end_line).collect();
-    held.sort_by_key(|s| s.lines());
-    held.into_iter().map(|s| (format!("{}::{}", index.path, s.name), s)).collect()
-}
-
 /// A loop that runs the wait, in the function itself or in one that calls it.
+#[derive(Clone)]
 pub(crate) struct Looped<'g> {
     pub id: String,
     pub symbol: &'g Symbol,
@@ -64,43 +68,79 @@ pub(crate) struct Looped<'g> {
     pub climbed: bool,
 }
 
-/// The nearest loop around the wait of `g`.
-pub(crate) fn looped<'g>(graph: &'g Graph, g: &IoGroup) -> Option<Looped<'g>> {
+/// The nearest loop around the wait of `g`, using a prebuilt [`GraphIndex`].
+pub(crate) fn looped_with<'g>(graph: &GraphIndex<'g>, g: &IoGroup) -> Option<Looped<'g>> {
     let (site, line) = (g.site.as_ref()?, g.site_line?);
-    let held = around(graph, &site.file, line);
-    let made = |id: String, symbol: &'g Symbol, line: u32, climbed: bool, awaited: bool| {
+    let mut held_ids: Vec<(&'g str, &'g str, &'g Symbol)> = Vec::new();
+    if let Some(index) = graph.file(&site.file) {
+        held_ids = index
+            .symbols
+            .iter()
+            .filter(|s| s.is_callable() && s.line <= line && line <= s.end_line)
+            .map(|s| (index.path.as_str(), s.name.as_str(), s))
+            .collect();
+        held_ids.sort_by_key(|(_, _, s)| s.lines());
+    }
+    let made = |file: &'g str, name: &str, symbol: &'g Symbol, line: u32, climbed: bool, awaited: bool| {
         let span = inner_loop(symbol, line)?.clone();
-        let (file, _) = graph.find(&id)?;
-        Some(Looped { id, symbol, file: &file.path, line, span, awaited, climbed })
+        Some(Looped { id: format!("{file}::{name}"), symbol, file, line, span, awaited, climbed })
     };
-    let mut level: Vec<String> = Vec::new();
-    for (id, symbol) in &held {
+    let mut level: Vec<(&'g str, &'g str)> = Vec::new();
+    for &(file, name, symbol) in &held_ids {
         let awaited = symbol.calls.iter().any(|c| c.line == line && c.awaited);
-        if let Some(found) = made(id.clone(), symbol, line, false, awaited) {
+        if let Some(found) = made(file, name, symbol, line, false, awaited) {
             return Some(found);
         }
-        level.push(id.clone());
+        level.push((file, name));
     }
-    if held.is_empty() {
-        level.push(site.id());
+    if held_ids.is_empty() {
+        let site_id = site.id();
+        let mut found = None;
+        graph.with_callers(&site_id, |callers| {
+            for &(caller_file, caller_sym, call) in callers {
+                if let Some(hit) =
+                    made(caller_file.path.as_str(), caller_sym.name.as_str(), caller_sym, call.line, true, call.awaited)
+                {
+                    found = Some(hit);
+                    return;
+                }
+            }
+        });
+        return found;
     }
-    let mut seen: BTreeSet<String> = level.iter().cloned().collect();
+    let mut seen: FxHashSet<(&'g str, &'g str)> = level.iter().copied().collect();
     for _ in 0..CALLERS_UP {
         let mut next = Vec::new();
-        for id in &level {
-            for (caller, call) in graph.callers(id) {
-                let Some((_, symbol)) = graph.find(&caller) else { continue };
-                // The call to what waits has to be the awaited one: in `await gather(*[price(i) for i in ids])`
-                // the await on that line is `gather`'s.
-                if let Some(found) = made(caller.clone(), symbol, call.line, true, call.awaited) {
-                    return Some(found);
+        for &(file, name) in &level {
+            let target_id = format!("{file}::{name}");
+            let mut found = None;
+            graph.with_callers(&target_id, |callers| {
+                for &(caller_file, caller_sym, call) in callers {
+                    if let Some(hit) = made(
+                        caller_file.path.as_str(),
+                        caller_sym.name.as_str(),
+                        caller_sym,
+                        call.line,
+                        true,
+                        call.awaited,
+                    ) {
+                        found = Some(hit);
+                        return;
+                    }
+                    let key = (caller_file.path.as_str(), caller_sym.name.as_str());
+                    if seen.insert(key) {
+                        next.push(key);
+                    }
                 }
-                if seen.insert(caller.clone()) {
-                    next.push(caller);
-                }
+            });
+            if found.is_some() {
+                return found;
             }
         }
         level = next;
+        if level.is_empty() {
+            break;
+        }
     }
     None
 }
@@ -110,16 +150,18 @@ fn lock_lines(symbol: &Symbol) -> impl Iterator<Item = u32> + '_ {
     symbol.smells.iter().filter(|s| s.kind == SmellKind::LockAcquire).map(|s| s.line)
 }
 
-/// Seconds sampled on the lock lines of each function, by id.
-pub(crate) fn lock_seconds(input: &DetectInput<'_>) -> BTreeMap<String, (f64, Vec<u32>)> {
+/// Seconds sampled on the lock lines of each function, using a prebuilt [`GraphIndex`].
+pub(crate) fn lock_seconds_with(input: &DetectInput<'_>, graph: &GraphIndex<'_>) -> BTreeMap<String, (f64, Vec<u32>)> {
     let mut out = BTreeMap::new();
     for f in &input.profile.functions {
-        let id = f.symbol.id();
-        let Some((_, symbol)) = input.graph.find(&id) else { continue };
+        if f.lines.is_empty() {
+            continue;
+        }
+        let Some((_, symbol)) = graph.find_parts(&f.symbol.file, &f.symbol.name) else { continue };
         let held: Vec<(u32, f64)> = lock_lines(symbol).filter_map(|l| f.lines.get(&l).map(|s| (l, *s))).collect();
         let spent: f64 = held.iter().map(|(_, s)| s).sum();
         if spent > 0.0 {
-            out.insert(id, (spent, held.into_iter().map(|(l, _)| l).collect()));
+            out.insert(f.symbol.id(), (spent, held.into_iter().map(|(l, _)| l).collect()));
         }
     }
     out
@@ -177,18 +219,18 @@ fn sleeps<'p>(
     out
 }
 
-fn timed(input: &DetectInput<'_>, groups: &[&IoGroup], least: f64) -> Option<(f64, f64, u64)> {
+fn timed(input: &DetectInput<'_>, groups: &[&IoGroup], least: f64, idle: Option<f64>) -> Option<(f64, f64, u64)> {
     let wall = input.profile.wall();
     // Sleeps of one thread cannot add up to more than the run: these overlapped.
     if groups.iter().map(|g| g.total_s).sum::<f64>() > OVERLAPPED * wall {
         return None;
     }
-    let total = waited(input, groups);
+    let total = waited_with_idle(groups, idle);
     let sh = share(input, total);
     (sh >= least).then(|| (total, sh, groups.iter().map(|g| g.count).sum()))
 }
 
-fn sleep_places(graph: &Graph, groups: &[&IoGroup], note: &str) -> Vec<Location> {
+fn sleep_places(graph: &GraphIndex<'_>, groups: &[&IoGroup], note: &str) -> Vec<Location> {
     let mut out: Vec<Location> = Vec::new();
     for g in groups {
         if let (Some(site), Some(line)) = (&g.site, g.site_line)
@@ -207,23 +249,24 @@ fn sleep_places(graph: &Graph, groups: &[&IoGroup], note: &str) -> Vec<Location>
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Polling;
 
-impl Detector for Polling {
-    fn id(&self) -> &'static str {
-        "polling"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl Polling {
+    pub(crate) fn detect_with<'g>(
+        &self,
+        input: &'g DetectInput<'g>,
+        graph: &GraphIndex<'g>,
+        idle: Option<f64>,
+    ) -> Vec<Finding> {
         let mut out = Vec::new();
-        for (id, groups) in sleeps(input, |g| looped(input.graph, g).filter(|l| l.span.polls).map(|l| l.id)) {
-            let Some((total, sh, count)) = timed(input, &groups, MIN_BLOCKED_SHARE) else { continue };
-            let Some(at) = looped(input.graph, groups[0]) else { continue };
+        for (id, groups) in sleeps(input, |g| looped_with(graph, g).filter(|l| l.span.polls).map(|l| l.id)) {
+            let Some((total, sh, count)) = timed(input, &groups, MIN_BLOCKED_SHARE, idle) else { continue };
+            let Some(at) = looped_with(graph, groups[0]) else { continue };
             if count < 2 {
                 continue;
             }
             let name = &at.symbol.name;
             let mut locations =
                 vec![place(at.file, at.span.line, at.span.end_line, "this loop sleeps until something is true")];
-            locations.extend(sleep_places(input.graph, &groups, "sleeps here between two looks"));
+            locations.extend(sleep_places(graph, &groups, "sleeps here between two looks"));
             out.extend(finding(
                 input,
                 Said {
@@ -253,33 +296,49 @@ impl Detector for Polling {
     }
 }
 
+impl Detector for Polling {
+    fn id(&self) -> &'static str {
+        "polling"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        self.detect_with(input, &graph, idle_s(input))
+    }
+}
+
 /// Finds time blocked on a lock.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LockWait;
 
-impl Detector for LockWait {
-    fn id(&self) -> &'static str {
-        "lock-wait"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl LockWait {
+    pub(crate) fn detect_with(
+        &self,
+        input: &DetectInput<'_>,
+        graph: &GraphIndex<'_>,
+        locked: &BTreeMap<String, (f64, Vec<u32>)>,
+    ) -> Vec<Finding> {
         let mut out = Vec::new();
-        for (id, (blocked, lines)) in lock_seconds(input) {
+        let mut sleep_by_site: Option<BTreeMap<(&str, &str), f64>> = None;
+        for (id, (blocked, lines)) in locked {
             // Several threads can be blocked at once, so the seconds can pass those of the run.
-            let sh = share(input, blocked);
+            let sh = share(input, *blocked);
             if sh < MIN_BLOCKED_SHARE {
                 continue;
             }
-            let Some((file, symbol)) = input.graph.find(&id) else { continue };
+            let Some((file, symbol)) = graph.find_id(id) else { continue };
             let name = &symbol.name;
-            let mut evidence = vec![ev("time blocked on the lock, all threads together", secs(blocked))];
-            let asleep: f64 = input
-                .profile
-                .io
-                .iter()
-                .filter(|g| g.kind == IoKind::Sleep && g.site.as_ref().is_some_and(|s| s.id() == id))
-                .map(|g| g.total_s)
-                .sum();
+            let mut evidence = vec![ev("time blocked on the lock, all threads together", secs(*blocked))];
+            let map = sleep_by_site.get_or_insert_with(|| {
+                let mut m: BTreeMap<(&str, &str), f64> = BTreeMap::new();
+                for g in input.profile.io.iter().filter(|g| g.kind == IoKind::Sleep) {
+                    if let Some(s) = &g.site {
+                        *m.entry((s.file.as_str(), s.name.as_str())).or_default() += g.total_s;
+                    }
+                }
+                m
+            });
+            let asleep = map.get(&(file.path.as_str(), name.as_str())).copied().unwrap_or(0.0);
             if asleep > 0.0 {
                 evidence.push(ev("of the same function, time asleep", secs(asleep)));
             }
@@ -289,14 +348,14 @@ impl Detector for LockWait {
                 Said {
                     detector: self.id(),
                     id: id.clone(),
-                    title: format!("threads are blocked for {} on a lock in `{name}`", secs(blocked)),
+                    title: format!("threads are blocked for {} on a lock in `{name}`", secs(*blocked)),
                     summary: format!(
                         "Threads that call `{name}` wait for one another at its lock: together they spent {} blocked, in \
                          a run of {}. Holding the lock for less, or not across slow work, lets them run side by side.",
-                        secs(blocked),
+                        secs(*blocked),
                         secs(input.profile.wall())
                     ),
-                    basis: format!("{} was sampled on the lines that take the lock.", secs(blocked)),
+                    basis: format!("{} was sampled on the lines that take the lock.", secs(*blocked)),
                     locations: lines.iter().map(|&l| place(&file.path, l, l, "threads wait here for the lock")).collect(),
                     evidence,
                     share: sh,
@@ -307,30 +366,52 @@ impl Detector for LockWait {
     }
 }
 
+impl Detector for LockWait {
+    fn id(&self) -> &'static str {
+        "lock-wait"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        let locked = lock_seconds_with(input, &graph);
+        self.detect_with(input, &graph, &locked)
+    }
+}
+
 /// Finds sleeps that no other finding explains.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IdleWait;
 
-impl Detector for IdleWait {
-    fn id(&self) -> &'static str {
-        "idle-wait"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
-        let locked = lock_seconds(input);
+impl IdleWait {
+    pub(crate) fn detect_with<'g>(
+        &self,
+        input: &'g DetectInput<'g>,
+        graph: &GraphIndex<'g>,
+        locked: &BTreeMap<String, (f64, Vec<u32>)>,
+        idle: Option<f64>,
+    ) -> Vec<Finding> {
         let explained = |g: &IoGroup| {
-            looped(input.graph, g).is_some_and(|l| l.span.polls || crate::sequential_waits::one_by_one(g, &l))
+            looped_with(graph, g).is_some_and(|l| l.span.polls || crate::sequential_waits::one_by_one(g, &l))
         };
         let grouped = sleeps(input, |g| {
-            let id = g.site.as_ref()?.id();
             let (site, line) = (g.site.as_ref()?, g.site_line?);
-            // Name the function a reader knows, not one written inside it.
-            let outer = around(input.graph, &site.file, line).pop().map_or(id.clone(), |(id, _)| id);
+            let outer = graph
+                .file(&site.file)
+                .and_then(|index| {
+                    index
+                        .symbols
+                        .iter()
+                        .filter(|s| s.is_callable() && s.line <= line && line <= s.end_line)
+                        .max_by_key(|s| s.lines())
+                        .map(|s| format!("{}::{}", index.path, s.name))
+                })
+                .unwrap_or_else(|| site.id());
+            let id = site.id();
             (!explained(g) && !locked.contains_key(&id)).then_some(outer)
         });
         let mut out = Vec::new();
         for (id, groups) in grouped {
-            let Some((total, sh, count)) = timed(input, &groups, MIN_IDLE_SHARE) else { continue };
+            let Some((total, sh, count)) = timed(input, &groups, MIN_IDLE_SHARE, idle) else { continue };
             let name = id.split_once("::").map_or(id.as_str(), |(_, n)| n).to_string();
             out.extend(finding(
                 input,
@@ -346,7 +427,7 @@ impl Detector for IdleWait {
                         pct(sh)
                     ),
                     basis: format!("{} of the run was measured asleep here.", pct(sh)),
-                    locations: sleep_places(input.graph, &groups, "sleeps here"),
+                    locations: sleep_places(graph, &groups, "sleeps here"),
                     evidence: vec![
                         ev("sleeps per run", num(count)),
                         ev("time asleep", secs(total)),
@@ -357,6 +438,19 @@ impl Detector for IdleWait {
             ));
         }
         out
+    }
+}
+
+impl Detector for IdleWait {
+    fn id(&self) -> &'static str {
+        "idle-wait"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let graph = GraphIndex::new(input.graph);
+        let idle = idle_s(input);
+        let locked = lock_seconds_with(input, &graph);
+        self.detect_with(input, &graph, &locked, idle)
     }
 }
 

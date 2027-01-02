@@ -1,7 +1,7 @@
 //! Outside calls (queries, requests) that happen inside a loop, grouped by the function a fix has
 //! to preserve. Shared by the `n-plus-one` and `repeated-io` detectors.
 
-use crate::ctx::{place, with_line};
+use crate::ctx::{FxHashMap, GraphIndex, place, with_line};
 use fa_core::SymbolRef;
 use fa_core::finding::Location;
 use fa_core::graph::{SmellKind, Symbol};
@@ -86,11 +86,10 @@ fn loop_without_line(sym: &Symbol) -> Option<(u32, u32, u32)> {
     Some((from, to, line))
 }
 
-fn hit_for(input: &DetectInput<'_>, g: &IoGroup) -> Option<Hit> {
+fn hit_for(graph: &GraphIndex<'_>, fn_totals: &FxHashMap<(&str, &str), f64>, g: &IoGroup) -> Option<Hit> {
     let site = g.site.as_ref()?;
-    let id = site.id();
-    let (file, sym) = input.graph.find(&id)?;
-    let site_ref = with_line(input.graph, site);
+    let (file, sym) = graph.find_parts(&site.file, &site.name)?;
+    let site_ref = SymbolRef { file: file.path.clone(), name: sym.name.clone(), line: sym.line };
     let noun = match g.kind {
         IoKind::Sql => "asks the database",
         IoKind::Http => "calls the server",
@@ -124,18 +123,21 @@ fn hit_for(input: &DetectInput<'_>, g: &IoGroup) -> Option<Hit> {
         return Some(Hit { target: site_ref.clone(), site: site_ref, in_site: true, line_known: false, locations });
     }
     // The site is not looping itself: look for a project caller that calls it from inside a loop.
-    let mut best: Option<(String, u32, f64)> = None;
-    for (caller_id, call) in input.graph.callers(&id) {
-        if call.loop_depth == 0 || caller_id == id {
-            continue;
+    let id = site.id();
+    let mut best: Option<(&fa_core::graph::FileIndex, &Symbol, u32, f64)> = None;
+    graph.with_callers(&id, |callers| {
+        for &(caller_file, caller_sym, call) in callers {
+            if call.loop_depth == 0 || (caller_file.path == site.file && caller_sym.name == site.name) {
+                continue;
+            }
+            let total = fn_totals.get(&(caller_file.path.as_str(), caller_sym.name.as_str())).copied().unwrap_or(0.0);
+            if best.as_ref().is_none_or(|(_, _, _, t)| total > *t) {
+                best = Some((caller_file, caller_sym, call.line, total));
+            }
         }
-        let total = input.profile.function(&caller_id).map_or(0.0, |f| f.total_s);
-        if best.as_ref().is_none_or(|(_, _, t)| total > *t) {
-            best = Some((caller_id, call.line, total));
-        }
-    }
-    let (caller_id, call_line, _) = best?;
-    let caller = crate::ctx::symbol_ref(input.graph, &caller_id)?;
+    });
+    let (caller_file, caller_sym, call_line, _) = best?;
+    let caller = SymbolRef { file: caller_file.path.clone(), name: caller_sym.name.clone(), line: caller_sym.line };
     let mut locations =
         vec![place(&caller.file, call_line, call_line, format!("`{}` is called from inside a loop here", sym.name))];
     if let Some(line) = g.site_line {
@@ -145,10 +147,19 @@ fn hit_for(input: &DetectInput<'_>, g: &IoGroup) -> Option<Hit> {
 }
 
 /// The groups that pass `keep` and sit inside a loop, bundled per target. Ordered by target id.
-pub(crate) fn bundles<'a>(input: &DetectInput<'a>, keep: impl Fn(&IoGroup) -> bool) -> Vec<Bundle<'a>> {
+pub(crate) fn bundles_with<'a>(
+    input: &DetectInput<'a>,
+    graph: &GraphIndex<'_>,
+    keep: impl Fn(&IoGroup) -> bool,
+) -> Vec<Bundle<'a>> {
+    let mut fn_totals: FxHashMap<(&str, &str), f64> =
+        FxHashMap::with_capacity_and_hasher(input.profile.functions.len(), Default::default());
+    for f in &input.profile.functions {
+        fn_totals.entry((f.symbol.file.as_str(), f.symbol.name.as_str())).or_insert(f.total_s);
+    }
     let mut by_target: BTreeMap<String, Bundle<'a>> = BTreeMap::new();
     for g in input.profile.io.iter().filter(|g| keep(g)) {
-        let Some(hit) = hit_for(input, g) else { continue };
+        let Some(hit) = hit_for(graph, &fn_totals, g) else { continue };
         let bundle = by_target.entry(hit.target.id()).or_insert_with(|| Bundle {
             target: hit.target.clone(),
             site: hit.site.clone(),

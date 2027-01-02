@@ -1,13 +1,12 @@
 //! `serialization`: time spent turning data into text or bytes and back (JSON, pickle, YAML, deep
 //! copies), charged to the project function that asks for it.
 
-use crate::attrib::below_project;
-use crate::ctx::{allowed, def_place, ev, finish, make_id, pct, place, secs, share, with_line};
+use crate::attrib::{StackNeeds, StackSummary};
+use crate::ctx::{GraphIndex, allowed, def_place, ev, finish, make_id, pct, place, secs, share, with_line};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::graph::SmellKind;
 use fa_core::profile::{FunctionStat, Origin};
 use fa_core::traits::{DetectInput, Detector};
-use std::collections::BTreeMap;
 
 /// Below this share of the run, swapping a serializer is not worth a change.
 pub const MIN_SERIALIZATION_SHARE: f64 = 0.05;
@@ -23,43 +22,68 @@ const CALL_MARKS: [&str; 6] = ["json.", "pickle", "deepcopy", "marshal", "yaml",
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Serialization;
 
-fn segments(path: &str) -> Vec<String> {
-    path.to_ascii_lowercase().replace('\\', "/").split('/').map(|s| s.trim_end_matches(".py").to_string()).collect()
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
+#[inline]
+fn trim_py_suffix(mut s: &str) -> &str {
+    while s.len() >= 3 && s.as_bytes()[s.len() - 3..].eq_ignore_ascii_case(b".py") {
+        s = &s[..s.len() - 3];
+    }
+    s
 }
 
 /// The serializer package names (lower case) that belong to the family.
 pub(crate) fn is_family_package(pkg: &str) -> bool {
-    let p = pkg.to_ascii_lowercase();
-    ["yaml", "ujson", "orjson", "simplejson", "rapidjson", "jsonpickle", "json5", "msgpack"]
-        .iter()
-        .any(|k| p.contains(k))
+    const PACKAGES: [&str; 8] =
+        ["yaml", "ujson", "orjson", "simplejson", "rapidjson", "jsonpickle", "json5", "msgpack"];
+    PACKAGES.iter().any(|k| contains_ignore_ascii_case(pkg, k))
 }
 
 /// The (de)serialization family a function belongs to, by its name, file or package.
 pub(crate) fn family(fs: &FunctionStat) -> Option<&'static str> {
-    let name = fs.symbol.name.to_ascii_lowercase();
-    let segs = segments(&fs.symbol.file);
-    let has = |s: &str| segs.iter().any(|x| x == s);
+    let name = fs.symbol.name.as_str();
+    let file = fs.symbol.file.as_str();
     let pkg = match &fs.origin {
-        Origin::Library(n) => n.to_ascii_lowercase(),
-        _ => String::new(),
+        Origin::Library(n) => n.as_str(),
+        _ => "",
     };
-    if name.contains("structuredclone") {
+    let has_seg = |target: &str| file.split(['/', '\\']).any(|seg| trim_py_suffix(seg).eq_ignore_ascii_case(target));
+
+    if contains_ignore_ascii_case(name, "structuredclone") {
         Some("structuredClone")
-    } else if name.contains("deepcopy") {
+    } else if contains_ignore_ascii_case(name, "deepcopy") {
         Some("deepcopy")
-    } else if name.contains("pickle") || has("pickle") || has("_pickle") {
+    } else if contains_ignore_ascii_case(name, "pickle") || has_seg("pickle") || has_seg("_pickle") {
         Some("pickle")
-    } else if name.contains("marshal") || has("marshal") {
+    } else if contains_ignore_ascii_case(name, "marshal") || has_seg("marshal") {
         Some("marshal")
-    } else if pkg.contains("yaml") || has("yaml") || name.starts_with("yaml.") {
+    } else if contains_ignore_ascii_case(pkg, "yaml") || has_seg("yaml") || starts_with_ignore_ascii_case(name, "yaml.")
+    {
         Some("yaml")
-    } else if name.starts_with("json.")
-        || name.starts_with("jsondecoder")
-        || name.starts_with("jsonencoder")
-        || is_family_package(&pkg)
-        || has("json")
-        || has("_json")
+    } else if starts_with_ignore_ascii_case(name, "json.")
+        || starts_with_ignore_ascii_case(name, "jsondecoder")
+        || starts_with_ignore_ascii_case(name, "jsonencoder")
+        || is_family_package(pkg)
+        || has_seg("json")
+        || has_seg("_json")
     {
         Some("json")
     } else {
@@ -67,43 +91,44 @@ pub(crate) fn family(fs: &FunctionStat) -> Option<&'static str> {
     }
 }
 
-impl Detector for Serialization {
-    fn id(&self) -> &'static str {
-        "serialization"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+impl Serialization {
+    pub(crate) fn detect_with(&self, input: &DetectInput<'_>, summary: &StackSummary<'_>) -> Vec<Finding> {
         let plays = allowed(input, &[PlayKind::SwapDependency, PlayKind::Algorithm]);
         if plays.is_empty() {
             return Vec::new();
         }
         let swap = plays[0] == PlayKind::SwapDependency;
         let p = input.profile;
-        let any = below_project(p, |fs| family(fs).map(|_| ()), false);
-        let by_family = below_project(p, family, false);
         let mut out = Vec::new();
-        for ((owner, ()), seconds) in any {
+        let mut graph_idx: Option<GraphIndex<'_>> = None;
+        for (owner, families) in summary.serial_by_family.iter().enumerate() {
+            if families.is_empty() {
+                continue;
+            }
+            let seconds = summary.serial_any[owner];
             let sh = share(input, seconds);
-            let Some(owner_fn) = p.functions.get(owner as usize) else { continue };
+            let Some(owner_fn) = p.functions.get(owner) else { continue };
             if sh < MIN_SERIALIZATION_SHARE {
                 continue;
             }
             let id = owner_fn.symbol.id();
             let target = with_line(input.graph, &owner_fn.symbol);
-            let families: BTreeMap<&str, f64> =
-                by_family.iter().filter(|((o, _), _)| *o == owner).map(|((_, f), s)| (*f, *s)).collect();
-            let mut names: Vec<&str> = families.keys().copied().collect();
-            names.sort_by(|a, b| families[b].total_cmp(&families[a]));
+            let mut names: Vec<&str> = families.iter().map(|(f, _)| *f).collect();
+            names.sort_by(|a, b| {
+                let sa = families.iter().find(|(f, _)| f == a).map_or(0.0, |(_, s)| *s);
+                let sb = families.iter().find(|(f, _)| f == b).map_or(0.0, |(_, s)| *s);
+                sb.total_cmp(&sa)
+            });
             let list = names.join(", ");
             let mut evidence = vec![ev("time encoding and decoding", secs(seconds)), ev("share of the run", pct(sh))];
-            for (f, s) in &families {
+            for (f, s) in families {
                 evidence.push(ev(&format!("of which {f}"), secs(*s)));
             }
             let mut locations = Vec::new();
-            if let Some((file, sym)) = input.graph.find(&id) {
+            let g = graph_idx.get_or_insert_with(|| GraphIndex::new(input.graph));
+            if let Some((file, sym)) = g.find_id(&id) {
                 for c in &sym.calls {
-                    let low = c.callee.to_ascii_lowercase();
-                    if CALL_MARKS.iter().any(|m| low.contains(m)) {
+                    if CALL_MARKS.iter().any(|m| contains_ignore_ascii_case(&c.callee, m)) {
                         locations.push(place(&file.path, c.line, c.line, format!("calls `{}`", c.callee)));
                     }
                 }
@@ -155,6 +180,21 @@ impl Detector for Serialization {
             }));
         }
         out
+    }
+}
+
+impl Detector for Serialization {
+    fn id(&self) -> &'static str {
+        "serialization"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        let plays = allowed(input, &[PlayKind::SwapDependency, PlayKind::Algorithm]);
+        if plays.is_empty() {
+            return Vec::new();
+        }
+        let summary = StackSummary::build(input.profile, StackNeeds::SERIALIZATION);
+        self.detect_with(input, &summary)
     }
 }
 

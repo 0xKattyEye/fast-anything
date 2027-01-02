@@ -1,6 +1,6 @@
 //! `memory-churn`: one place in the code that allocates most of what the run allocates.
 
-use crate::ctx::{bytes, def_place, ev, finish, make_id, num, pct, secs, share, with_line};
+use crate::ctx::{FxHashMap, bytes, def_place, ev, finish, make_id, num, pct, secs, share, with_line};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::{AllocStat, Origin};
 use fa_core::traits::{DetectInput, Detector};
@@ -30,24 +30,38 @@ impl Detector for MemoryChurn {
             return Vec::new();
         }
         // The probe may report one row per line: one function is the sum of its rows.
-        let mut by_symbol: BTreeMap<String, AllocStat> = BTreeMap::new();
+        let mut by_parts: FxHashMap<(&str, &str), (u64, u64)> =
+            FxHashMap::with_capacity_and_hasher(p.allocs.len(), Default::default());
         for a in &p.allocs {
-            let row = by_symbol
-                .entry(a.symbol.id())
-                .or_insert_with(|| AllocStat { symbol: a.symbol.clone(), ..AllocStat::default() });
-            row.bytes = row.bytes.saturating_add(a.bytes);
-            row.count = row.count.saturating_add(a.count);
+            let entry = by_parts.entry((a.symbol.file.as_str(), a.symbol.name.as_str())).or_default();
+            entry.0 = entry.0.saturating_add(a.bytes);
+            entry.1 = entry.1.saturating_add(a.count);
         }
-        let mut out = Vec::new();
-        for (id, a) in &by_symbol {
-            let part = a.bytes as f64 / total as f64;
-            // The place must also cost real time, like every other finding, and be project code:
-            // only that can change.
-            let Some(f) = p.function(id).filter(|f| f.origin == Origin::Project) else { continue };
-            let sh = share(input, f.total_s);
-            if part < MIN_ALLOC_PART || sh < crate::MIN_SHARE {
+        let mut by_symbol: BTreeMap<String, (AllocStat, &fa_core::profile::FunctionStat)> = BTreeMap::new();
+        let mut fn_by_parts: FxHashMap<(&str, &str), &fa_core::profile::FunctionStat> = FxHashMap::default();
+        for f in &p.functions {
+            if f.origin == Origin::Project {
+                fn_by_parts.entry((f.symbol.file.as_str(), f.symbol.name.as_str())).or_insert(f);
+            }
+        }
+        for ((file, name), (bytes, count)) in by_parts {
+            let part = bytes as f64 / total as f64;
+            if part < MIN_ALLOC_PART {
                 continue;
             }
+            let Some(&f) = fn_by_parts.get(&(file, name)) else { continue };
+            let sh = share(input, f.total_s);
+            if sh < crate::MIN_SHARE {
+                continue;
+            }
+            let sym = fa_core::SymbolRef::new(file, name, 0);
+            let id = sym.id();
+            by_symbol.insert(id, (AllocStat { symbol: sym, bytes, count }, f));
+        }
+        let mut out = Vec::new();
+        for (id, (a, f)) in &by_symbol {
+            let part = a.bytes as f64 / total as f64;
+            let sh = share(input, f.total_s);
             let name = &a.symbol.name;
             let basis = format!(
                 "`{name}` allocates {} ({} of everything allocated) and takes {} of the run. Allocating less may save part of its time; it is certain to lower memory use.",

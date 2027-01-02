@@ -1,12 +1,12 @@
 //! `slow-startup`: the run spends a large part of its time loading libraries before any work starts.
 
-use crate::ctx::{ev, finish, make_id, num, pct, place, secs, share};
+use crate::ctx::{FxHashMap, FxHashSet, GraphIndex, ev, finish, make_id, num, pct, place, secs, share};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::graph::SmellKind;
 use fa_core::profile::{ImportStat, Origin, Profile};
 use fa_core::short_hash;
 use fa_core::traits::{DetectInput, Detector};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Loading libraries must take at least this share of the run to matter.
 pub const MIN_IMPORT_SHARE: f64 = 0.15;
@@ -61,18 +61,19 @@ fn listed(imports: &[ImportStat]) -> Vec<&ImportStat> {
 }
 
 /// The project files this run loaded code from: a line in any other file loaded nothing.
-fn files_that_ran(p: &Profile) -> HashSet<&str> {
-    let modules = p.imports.iter().filter(|i| i.origin == Origin::Project).filter_map(|i| i.file.as_deref());
+fn files_that_ran<'a>(p: &'a Profile, imports: &'a [ImportStat]) -> FxHashSet<&'a str> {
+    let modules = imports.iter().filter(|i| i.origin == Origin::Project).filter_map(|i| i.file.as_deref());
     let sampled = p.functions.iter().filter(|f| f.origin == Origin::Project).map(|f| f.symbol.file.as_str());
-    let importing = p.imports.iter().filter_map(|i| i.site_file.as_deref());
+    let importing = imports.iter().filter_map(|i| i.site_file.as_deref());
     modules.chain(sampled).chain(importing).collect()
 }
 
 /// The top-level import lines in the project files that ran that load `module`, and whether each is
 /// marked as needed only by rarely-run code.
-fn import_lines(input: &DetectInput<'_>, ran: &HashSet<&str>, module: &str) -> Vec<(String, u32, bool)> {
+fn import_lines(graph: &GraphIndex<'_>, ran: &FxHashSet<&str>, module: &str) -> Vec<(String, u32, bool)> {
     let mut out = Vec::new();
-    for file in input.graph.files.iter().filter(|f| ran.contains(f.path.as_str())) {
+    for &path in ran {
+        let Some(file) = graph.file(path) else { continue };
         for imp in file.imports.iter().filter(|i| i.top_level && nested(&i.module, module)) {
             let marked = file.symbols.iter().flat_map(|s| s.smells.iter()).any(|s| {
                 s.kind == SmellKind::HeavyTopLevelImport && (s.line == imp.line || s.detail.contains(root(module)))
@@ -101,15 +102,15 @@ struct Loads<'p> {
     /// The modules each line loaded itself, by line.
     by_line: BTreeMap<Place<'p>, Vec<&'p ImportStat>>,
     /// The line that loaded each project file.
-    loader: HashMap<&'p str, Place<'p>>,
+    loader: FxHashMap<&'p str, Place<'p>>,
     /// The top-level lines, in files that ran, that name a module (or the project file it is).
-    asked: HashMap<String, Vec<Place<'p>>>,
+    asked: FxHashMap<String, Vec<Place<'p>>>,
 }
 
 impl<'p> Loads<'p> {
-    fn new(input: &DetectInput<'p>, ran: &HashSet<&str>) -> Loads<'p> {
-        let mut loads = Loads { by_line: BTreeMap::new(), loader: HashMap::new(), asked: HashMap::new() };
-        for import in &input.profile.imports {
+    fn new(imports: &'p [ImportStat], graph: &GraphIndex<'p>, ran: &FxHashSet<&str>) -> Loads<'p> {
+        let mut loads = Loads { by_line: BTreeMap::new(), loader: FxHashMap::default(), asked: FxHashMap::default() };
+        for import in imports {
             if let (Some(file), Some(line)) = (import.site_file.as_deref(), import.site_line) {
                 loads.by_line.entry((file, line)).or_default().push(import);
                 if let Some(own) = import.file.as_deref() {
@@ -117,15 +118,17 @@ impl<'p> Loads<'p> {
                 }
             }
         }
-        for file in input.graph.files.iter().filter(|f| ran.contains(f.path.as_str())) {
+        for &path in ran {
+            let Some(file) = graph.file(path) else { continue };
             for i in file.imports.iter().filter(|i| i.top_level) {
-                let inside = i.names.iter().map(|n| format!("{}.{}", i.module, n.split(" as ").next().unwrap_or(n)));
-                let names: Vec<String> = match &i.resolved {
-                    Some(own) => vec![own.clone()],
-                    None => std::iter::once(i.module.clone()).chain(inside).collect(),
-                };
-                for name in names {
-                    loads.asked.entry(name).or_default().push((file.path.as_str(), i.line));
+                if let Some(own) = &i.resolved {
+                    loads.asked.entry(own.clone()).or_default().push((file.path.as_str(), i.line));
+                } else {
+                    loads.asked.entry(i.module.clone()).or_default().push((file.path.as_str(), i.line));
+                    for n in &i.names {
+                        let name = format!("{}.{}", i.module, n.split(" as ").next().unwrap_or(n));
+                        loads.asked.entry(name).or_default().push((file.path.as_str(), i.line));
+                    }
                 }
             }
         }
@@ -172,13 +175,17 @@ impl<'p> Loads<'p> {
 
 /// The import lines that could wait until a function needs them, the ones that save most first. A line
 /// that only ran because of another one in the list is left out: its time is already in that one.
-fn deferrable<'p>(input: &DetectInput<'p>, ran: &HashSet<&str>) -> Vec<Line<'p>> {
-    let loads = Loads::new(input, ran);
+fn deferrable<'p>(
+    input: &DetectInput<'p>,
+    imports: &'p [ImportStat],
+    graph: &GraphIndex<'p>,
+    ran: &FxHashSet<&str>,
+) -> Vec<Line<'p>> {
+    let loads = Loads::new(imports, graph, ran);
     let can_wait = |&&(file, line): &&Place<'_>| {
-        let mut at = input.graph.files.iter().filter(|f| f.path == file).flat_map(|f| &f.imports);
-        at.any(|i| i.top_level && i.deferrable && i.line == line)
+        graph.file(file).is_some_and(|f| f.imports.iter().any(|i| i.top_level && i.deferrable && i.line == line))
     };
-    let lines: HashSet<Place<'_>> = loads.by_line.keys().filter(can_wait).copied().collect();
+    let lines: FxHashSet<Place<'_>> = loads.by_line.keys().filter(can_wait).copied().collect();
     let mut out = Vec::new();
     for (&at, modules) in loads.by_line.iter().filter(|(at, _)| lines.contains(*at)) {
         if loads.above(at.0).iter().any(|up| lines.contains(up)) {
@@ -198,7 +205,7 @@ fn deferrable<'p>(input: &DetectInput<'p>, ran: &HashSet<&str>) -> Vec<Line<'p>>
 
 /// The probe's own files are not the program's.
 fn probes_own(i: &ImportStat) -> bool {
-    let at = |s: &str| s.replace('\\', "/").contains(".fast/rt/");
+    let at = |s: &str| s.as_bytes().windows(9).any(|w| w == b".fast/rt/" || w == b".fast\\rt/");
     at(&i.module) || i.file.as_deref().is_some_and(at)
 }
 
@@ -211,77 +218,101 @@ fn top_level(name: &str) -> bool {
     name.starts_with("<module") || name == "(module)"
 }
 
-/// Seconds sampled while the top level of `file` itself was running: not in a function it called.
-/// A generator or a lambda written there is part of it.
-fn own_top_level(p: &Profile, file: &str) -> f64 {
-    let named = |i: &u32| {
-        p.functions
-            .get(*i as usize)
-            .filter(|f| f.origin == Origin::Project)
-            .filter(|f| !matches!(last_part(&f.symbol.name), "<genexpr>" | "<listcomp>" | "<lambda>" | "(anonymous)"))
-    };
-    p.stacks
-        .iter()
-        .filter(|s| {
-            s.frames.iter().rev().find_map(named).is_some_and(|f| f.symbol.file == file && top_level(&f.symbol.name))
-        })
-        .map(|s| s.self_s)
-        .sum()
+/// Single-pass aggregation of top-level own time per project file across all stacks.
+fn own_top_level_by_file<'a>(p: &'a Profile) -> FxHashMap<&'a str, f64> {
+    let mut by_file: FxHashMap<&'a str, f64> = FxHashMap::default();
+    for stack in &p.stacks {
+        if let Some(f) = stack.frames.iter().rev().find_map(|i| {
+            p.functions.get(*i as usize).filter(|f| f.origin == Origin::Project).filter(|f| {
+                !matches!(last_part(&f.symbol.name), "<genexpr>" | "<listcomp>" | "<lambda>" | "(anonymous)")
+            })
+        }) && top_level(&f.symbol.name)
+        {
+            *by_file.entry(f.symbol.file.as_str()).or_default() += stack.self_s;
+        }
+    }
+    by_file
 }
 
-/// The profile with only loading left in the import times. A project module's import also runs its
+/// The imports with only loading left in their times. A project module's import also runs its
 /// top level, and a script's whole work may happen there: the time in functions it calls and the time it
 /// waits are that work, not loading. A module that only functions use keeps all of it, since deferring
 /// its import does save that time.
-fn loading_only(input: &DetectInput<'_>) -> Profile {
-    let mut p = input.profile.clone();
-    p.imports.retain(|i| !probes_own(i));
-    if p.stacks.is_empty() {
-        return p;
+fn loading_only<'a>(input: &'a DetectInput<'a>, graph: &GraphIndex<'_>) -> Vec<ImportStat> {
+    let mut imports: Vec<ImportStat> = input.profile.imports.iter().filter(|i| !probes_own(i)).cloned().collect();
+    if input.profile.stacks.is_empty() || imports.is_empty() {
+        return imports;
     }
-    let ran = files_that_ran(input.profile);
+    let ran = files_that_ran(input.profile, &imports);
     let can_wait = |i: &ImportStat| match (i.site_file.as_deref(), i.site_line) {
-        (Some(file), Some(line)) => input
-            .graph
-            .file(file)
-            .is_some_and(|f| f.imports.iter().any(|x| x.top_level && x.deferrable && x.line == line)),
-        _ => import_lines(input, &ran, &i.module).iter().any(|(_, _, marked)| *marked),
+        (Some(file), Some(line)) => {
+            graph.file(file).is_some_and(|f| f.imports.iter().any(|x| x.top_level && x.deferrable && x.line == line))
+        }
+        _ => import_lines(graph, &ran, &i.module).iter().any(|(_, _, marked)| *marked),
     };
-    // What is taken off each import, which also comes off the totals of those that loaded it.
-    let mut taken: Vec<f64> = p
-        .imports
+    let mut need_top_level = false;
+    let can_wait_flags: Vec<bool> = imports
         .iter()
         .map(|i| {
+            let project_file = i.origin == Origin::Project && i.file.is_some();
+            let cw = project_file && can_wait(i);
+            if project_file && !cw {
+                need_top_level = true;
+            }
+            cw
+        })
+        .collect();
+    let top_by_file = if need_top_level { own_top_level_by_file(input.profile) } else { FxHashMap::default() };
+    let mut top_waits_by_file: FxHashMap<&str, f64> = FxHashMap::default();
+    if need_top_level && !input.profile.io.is_empty() {
+        for g in &input.profile.io {
+            if let Some(site) = &g.site
+                && top_level(&site.name)
+            {
+                *top_waits_by_file.entry(site.file.as_str()).or_default() += g.total_s;
+            }
+        }
+    }
+    // What is taken off each import, which also comes off the totals of those that loaded it.
+    let mut taken: Vec<f64> = imports
+        .iter()
+        .zip(&can_wait_flags)
+        .map(|(i, &cw)| {
             let Some(file) = i.file.as_deref().filter(|_| i.origin == Origin::Project) else { return 0.0 };
-            if can_wait(i) {
+            if cw {
                 return 0.0;
             }
-            let waits: f64 = input
-                .profile
-                .io
-                .iter()
-                .filter(|g| g.site.as_ref().is_some_and(|s| s.file == file && top_level(&s.name)))
-                .map(|g| g.total_s)
-                .sum();
-            (i.self_s - (own_top_level(input.profile, file) - waits).max(0.0)).max(0.0)
+            let waits = top_waits_by_file.get(file).copied().unwrap_or(0.0);
+            let own = top_by_file.get(file).copied().unwrap_or(0.0);
+            (i.self_s - (own - waits).max(0.0)).max(0.0)
         })
         .collect();
     let off: Vec<f64> = taken.clone();
-    for (at, seconds) in off.iter().enumerate().filter(|(_, s)| **s > 0.0) {
-        // Walk up the chain of files that loaded this one.
-        let mut seen = HashSet::new();
-        let mut next = p.imports[at].site_file.clone().or_else(|| p.imports[at].imported_by.clone());
-        while let Some(file) = next.filter(|f| seen.insert(f.clone())) {
-            let Some(up) = p.imports.iter().position(|i| i.file.as_deref() == Some(file.as_str())) else { break };
-            taken[up] += if up == at { 0.0 } else { *seconds };
-            next = p.imports[up].site_file.clone().or_else(|| p.imports[up].imported_by.clone());
+    let mut first_by_file: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(imports.len(), Default::default());
+    for (idx, imp) in imports.iter().enumerate() {
+        if let Some(file) = imp.file.as_deref() {
+            first_by_file.entry(file).or_insert(idx);
         }
     }
-    for (at, i) in p.imports.iter_mut().enumerate() {
+    for (at, &seconds) in off.iter().enumerate() {
+        if seconds <= 0.0 {
+            continue;
+        }
+        // Walk up the chain of files that loaded this one.
+        let mut seen = FxHashSet::default();
+        let mut next = imports[at].site_file.as_deref().or(imports[at].imported_by.as_deref());
+        while let Some(file) = next.filter(|f| seen.insert(*f)) {
+            let Some(&up) = first_by_file.get(file) else { break };
+            taken[up] += if up == at { 0.0 } else { seconds };
+            next = imports[up].site_file.as_deref().or(imports[up].imported_by.as_deref());
+        }
+    }
+    for (at, i) in imports.iter_mut().enumerate() {
         i.self_s = (i.self_s - off[at]).max(0.0);
         i.total_s = (i.total_s - taken[at]).max(0.0);
     }
-    p
+    imports
 }
 
 impl Detector for SlowStartup {
@@ -290,26 +321,35 @@ impl Detector for SlowStartup {
     }
 
     fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
-        let loaded = loading_only(input);
-        let input = &DetectInput { profile: &loaded, graph: input.graph, config: input.config };
         let p = input.profile;
+        if p.imports.is_empty() {
+            return Vec::new();
+        }
+        // Loading only subtracts non-negative time from each import's `self_s`, so the raw sum of
+        // non-probe import self times is an exact upper bound on the adjusted loading time.
+        let raw_all_s: f64 = p.imports.iter().filter(|i| !probes_own(i)).map(|i| i.self_s).sum();
+        if raw_all_s < MIN_IMPORT_SECONDS || share(input, raw_all_s) < MIN_IMPORT_SHARE {
+            return Vec::new();
+        }
+        let graph = GraphIndex::new(input.graph);
+        let imports = loading_only(input, &graph);
         // Own time never overlaps between imports, so it adds up to the whole cost.
-        let all_s: f64 = p.imports.iter().map(|i| i.self_s).sum();
+        let all_s: f64 = imports.iter().map(|i| i.self_s).sum();
         let sh = share(input, all_s);
         if all_s < MIN_IMPORT_SECONDS || sh < MIN_IMPORT_SHARE {
             return Vec::new();
         }
-        let heavy = listed(&p.imports);
+        let heavy = listed(&imports);
         let mut evidence = vec![
             ev("time loading libraries", secs(all_s)),
             ev("share of the run", pct(sh)),
-            ev("imports counted", num(p.imports.len() as u64)),
+            ev("imports counted", num(imports.len() as u64)),
         ];
         let mut locations = Vec::new();
-        let ran = files_that_ran(p);
+        let ran = files_that_ran(p, &imports);
         // Python tells which line loaded what. For the others the code map has to find the lines.
-        let told = p.imports.iter().any(|i| i.site_file.is_some());
-        let lazy = deferrable(input, &ran);
+        let told = imports.iter().any(|i| i.site_file.is_some());
+        let lazy = deferrable(input, &imports, &graph, &ran);
         // What the lines take that no other line would load instead, and what all of them take.
         let sure_s: f64 = lazy.iter().filter(|l| l.also.is_none()).map(|l| l.seconds).sum();
         let mut marked_s: f64 = lazy.iter().map(|l| l.seconds).sum();
@@ -331,7 +371,7 @@ impl Detector for SlowStartup {
             if told {
                 continue;
             }
-            let lines = import_lines(input, &ran, &imp.module);
+            let lines = import_lines(&graph, &ran, &imp.module);
             if lines.iter().any(|(_, _, marked)| *marked) {
                 marked_s += imp.total_s;
             }

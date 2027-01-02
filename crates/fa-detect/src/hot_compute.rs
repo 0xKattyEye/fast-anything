@@ -16,16 +16,14 @@
 //! never creates a region by itself, and a smell only counts when it sits in a function that has
 //! real time of its own.
 
-use crate::attrib::below_project;
-use crate::ctx::{allowed, ev, finish, language_of, make_id, num, pct, place, secs, share, with_line};
-use crate::reach::Reach;
-use crate::serialization::family;
+use crate::attrib::{BucketKey, StackNeeds, StackSummary};
+use crate::ctx::{FxHashMap, allowed, ev, finish, language_of, make_id, num, pct, place, secs, share};
+use crate::reach::{BitSet, Reach};
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, Location, PlayKind};
 use fa_core::graph::{CallSite, Effects, SmellKind, Symbol};
 use fa_core::profile::{FunctionStat, Origin, Profile};
 use fa_core::traits::{DetectInput, Detector};
 use fa_core::{Language, SymbolRef};
-use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A region must hold at least this share of the run.
 pub const MIN_REGION_SHARE: f64 = 0.05;
@@ -114,66 +112,78 @@ fn at_line(f: &FunctionStat, symbol: &Symbol, kind: SmellKind, line: u32) -> Opt
 
 /// The project call tree as the profile saw it.
 struct Tree {
-    id_of: Vec<String>,
+    fn_sym_id: Vec<u32>,
     /// Children of each project function, as (index, seconds on behalf of the parent).
-    children: HashMap<u32, Vec<(u32, f64)>>,
-    has_parent: HashSet<u32>,
+    children: Vec<Vec<(u32, f64)>>,
+    has_parent: Vec<bool>,
 }
 
 impl Tree {
-    fn build(p: &Profile) -> Tree {
+    fn build(p: &Profile, reach: &Reach<'_>) -> Tree {
+        let n = p.functions.len();
         let project = |i: u32| p.functions.get(i as usize).is_some_and(|f| f.origin == Origin::Project);
-        let mut sums: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+        let mut children: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+        let mut has_parent = vec![false; n];
+        let mut has_edges = false;
         for e in &p.edges {
             if project(e.caller) && project(e.callee) && e.caller != e.callee {
-                *sums.entry((e.caller, e.callee)).or_default() += e.total_s;
+                has_edges = true;
+                children[e.caller as usize].push((e.callee, e.total_s));
             }
         }
-        if sums.is_empty() {
+        if !has_edges {
             // No project-to-project edges: read the call tree off the stacks instead. Each stack
             // counts once for every project function that directly follows another on it.
             for stack in &p.stacks {
-                let chain: Vec<u32> = stack.frames.iter().copied().filter(|i| project(*i)).collect();
-                for pair in chain.windows(2) {
-                    if pair[0] != pair[1] {
-                        *sums.entry((pair[0], pair[1])).or_default() += stack.self_s;
+                let mut prev: Option<u32> = None;
+                for &idx in &stack.frames {
+                    if project(idx) {
+                        if let Some(a) = prev
+                            && a != idx
+                        {
+                            children[a as usize].push((idx, stack.self_s));
+                        }
+                        prev = Some(idx);
                     }
                 }
             }
         }
-        let mut children: HashMap<u32, Vec<(u32, f64)>> = HashMap::new();
-        let mut has_parent = HashSet::new();
-        for ((a, b), s) in sums {
-            children.entry(a).or_default().push((b, s));
-            has_parent.insert(b);
-        }
-        for list in children.values_mut() {
-            list.sort_by(|x, y| y.1.total_cmp(&x.1));
-        }
-        Tree { id_of: p.functions.iter().map(|f| f.symbol.id()).collect(), children, has_parent }
-    }
-
-    /// `f` and every project function below it in the profile.
-    fn below(&self, f: u32) -> Vec<u32> {
-        let mut seen = vec![f];
-        let mut known: HashSet<u32> = HashSet::from([f]);
-        let mut at = 0;
-        while at < seen.len() {
-            for (c, _) in self.children.get(&seen[at]).into_iter().flatten() {
-                if known.insert(*c) {
-                    seen.push(*c);
+        for (caller, list) in children.iter_mut().enumerate() {
+            if list.len() <= 1 {
+                if let Some(&(b, _)) = list.first() {
+                    has_parent[b as usize] = true;
+                }
+                continue;
+            }
+            list.sort_by_key(|x| x.0);
+            let mut write = 0;
+            for read in 1..list.len() {
+                if list[read].0 == list[write].0 {
+                    list[write].1 += list[read].1;
+                } else {
+                    has_parent[list[write].0 as usize] = true;
+                    write += 1;
+                    list[write] = list[read];
                 }
             }
-            at += 1;
+            has_parent[list[write].0 as usize] = true;
+            list.truncate(write + 1);
+            if list.len() > 1 {
+                list.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            }
+            let _ = caller;
         }
-        seen
+        let fn_sym_id = p.functions.iter().map(|f| reach.intern_parts(&f.symbol.file, &f.symbol.name)).collect();
+        Tree { fn_sym_id, children, has_parent }
     }
 }
 
 struct Region {
     root: u32,
-    /// Ids of the project functions inside it (graph reachability plus the profile's call tree).
-    members: HashSet<String>,
+    /// Interned Reach id of `root` (its graph-reachable set is lazily read from `Reach`).
+    root_sym: u32,
+    /// Interned Reach ids of functions observed in the profile call tree below `root`.
+    extra_members: BitSet,
     /// The project functions the profile saw below the root, the root first.
     below: Vec<u32>,
     /// Seconds in the region spent waiting on outside calls made by its functions.
@@ -186,117 +196,195 @@ struct Region {
     entry: bool,
 }
 
+impl Region {
+    fn contains(&self, reach: &Reach<'_>, sid: usize) -> bool {
+        self.extra_members.contains(sid) || reach.with_reach_bits(self.root_sym, |rbits| rbits.contains(sid))
+    }
+}
+
+struct WaitingIndex {
+    /// Bitset over Reach ids that have non-zero waiting time.
+    sym_bits: BitSet,
+    /// Waiting seconds indexed by Reach id.
+    by_sym: Vec<f64>,
+}
+
+impl WaitingIndex {
+    fn build(p: &Profile, reach: &Reach<'_>, locked: &[(String, f64)]) -> Self {
+        let mut map: FxHashMap<u32, f64> = FxHashMap::default();
+        for g in &p.io {
+            if g.key != crate::waiting::TIMER
+                && let Some(site) = &g.site
+            {
+                let sid = reach.intern_parts(&site.file, &site.name);
+                *map.entry(sid).or_default() += g.total_s;
+            }
+        }
+        for (id, s) in locked {
+            let sid = reach.intern(id);
+            *map.entry(sid).or_default() += *s;
+        }
+        if map.is_empty() {
+            return Self { sym_bits: BitSet::default(), by_sym: Vec::new() };
+        }
+        let max_id = map.keys().copied().max().unwrap_or(0) as usize;
+        let mut sym_bits = BitSet::with_capacity_bits(max_id + 1);
+        let mut by_sym = vec![0.0_f64; max_id + 1];
+        for (sid, s) in map {
+            sym_bits.insert(sid as usize);
+            by_sym[sid as usize] = s;
+        }
+        Self { sym_bits, by_sym }
+    }
+
+    fn waiting_in_union(&self, a: &BitSet, b: &BitSet) -> f64 {
+        if self.sym_bits.words().is_empty() {
+            return 0.0;
+        }
+        let aw = a.words();
+        let bw = b.words();
+        let mut sum = 0.0_f64;
+        for (wi, &w) in self.sym_bits.words().iter().enumerate() {
+            let mut hit = w & (aw.get(wi).copied().unwrap_or(0) | bw.get(wi).copied().unwrap_or(0));
+            let base = wi * 64;
+            while hit != 0 {
+                let tz = hit.trailing_zeros() as usize;
+                sum += self.by_sym[base + tz];
+                hit &= hit - 1;
+            }
+        }
+        sum
+    }
+}
+
 struct Walk<'a, 'b> {
     input: &'a DetectInput<'b>,
     reach: &'a Reach<'b>,
     tree: Tree,
-    /// Seconds below each project function by library (or serializer) bucket.
-    foreign: BTreeMap<(u32, String), f64>,
-    /// The same seconds with each stack counted once, whatever number of libraries it passes.
-    foreign_any: BTreeMap<(u32, ()), f64>,
-    /// The part of each project function's time in which it waits for Python to load a module.
-    loading: HashMap<u32, f64>,
-    /// Seconds each function spent blocked on a lock.
-    locked: BTreeMap<String, f64>,
-    seen: HashSet<u32>,
+    waiting: WaitingIndex,
+    summary: &'a StackSummary<'b>,
+    seen: Vec<bool>,
+    below_stamp: Vec<u32>,
+    below_gen: u32,
+    below_queue: Vec<u32>,
+    below_sym_bits: BitSet,
+    per_bucket: Vec<(BucketKey<'b>, f64)>,
     regions: Vec<Region>,
 }
 
-/// For each project function, the part of its stacks where a module is being loaded below it. That is
-/// start-up, and `slow-startup` tells which lines ask for it. Stacks are cut to the heaviest, so this
-/// is a part and not a number of seconds.
-fn loading(p: &Profile) -> HashMap<u32, f64> {
-    let mut spent: HashMap<u32, (f64, f64)> = HashMap::new();
-    for stack in &p.stacks {
-        let importer = |i: &u32| {
-            p.functions.get(*i as usize).is_some_and(|f| f.symbol.file.starts_with("<frozen importlib._bootstrap"))
-        };
-        let last = stack.frames.iter().rposition(importer);
-        let mut told = HashSet::new();
-        for (at, &f) in stack.frames.iter().enumerate() {
-            if p.functions.get(f as usize).is_some_and(|s| s.origin == Origin::Project) && told.insert(f) {
-                let (all, below) = spent.entry(f).or_default();
-                *all += stack.self_s;
-                if last.is_some_and(|last| at < last) {
-                    *below += stack.self_s;
+impl Walk<'_, '_> {
+    fn collect_below(&mut self, f: u32) {
+        self.below_queue.clear();
+        self.below_gen = self.below_gen.wrapping_add(1);
+        if self.below_gen == 0 {
+            self.below_stamp.fill(0);
+            self.below_gen = 1;
+        }
+        let stamp = self.below_gen;
+        self.below_stamp[f as usize] = stamp;
+        self.below_queue.push(f);
+        let mut head = 0;
+        while head < self.below_queue.len() {
+            let cur = self.below_queue[head] as usize;
+            head += 1;
+            for &(c, _) in &self.tree.children[cur] {
+                if self.below_stamp[c as usize] != stamp {
+                    self.below_stamp[c as usize] = stamp;
+                    self.below_queue.push(c);
                 }
             }
         }
     }
-    spent.into_iter().filter(|(_, (all, _))| *all > 0.0).map(|(f, (all, below))| (f, below / all)).collect()
-}
-
-fn bucket(fs: &fa_core::profile::FunctionStat) -> Option<String> {
-    match &fs.origin {
-        Origin::Library(name) => Some(name.clone()),
-        Origin::Runtime => family(fs).map(str::to_string),
-        Origin::Project => None,
-    }
-}
-
-impl Walk<'_, '_> {
-    fn members(&self, f: u32) -> HashSet<String> {
-        let id = &self.tree.id_of[f as usize];
-        let mut set = self.reach.from(id);
-        for i in self.tree.below(f) {
-            set.insert(self.tree.id_of[i as usize].clone());
-        }
-        set
-    }
 
     /// Whether the time under `f` is computing in project code (not waiting, not inside a library).
-    fn holds(&self, f: u32) -> Option<Region> {
+    fn holds(&mut self, f: u32) -> Option<Region> {
         let p = self.input.profile;
         let fs = &p.functions[f as usize];
         if fs.total_s <= 0.0 {
             return None;
         }
-        let members = self.members(f);
-        // A callback timer runs beside the code: its time is not time the code was stopped.
-        let outside: f64 = p
-            .io
-            .iter()
-            .filter(|g| g.key != crate::waiting::TIMER && g.site.as_ref().is_some_and(|s| members.contains(&s.id())))
-            .map(|g| g.total_s)
-            .sum();
-        let waiting = outside + self.locked.iter().filter(|(id, _)| members.contains(*id)).map(|(_, s)| s).sum::<f64>();
-        let loading = self.loading.get(&f).copied().unwrap_or(0.0);
+        let loading = self.summary.loading.get(f as usize).copied().unwrap_or(0.0);
+        if 1.0 - loading < MIN_CPU_PART {
+            return None;
+        }
+        self.collect_below(f);
+        let root_sym = self.tree.fn_sym_id[f as usize];
+
+        let waiting = if self.waiting.sym_bits.words().is_empty() {
+            0.0
+        } else {
+            self.below_sym_bits.words_mut().clear();
+            for &b in &self.below_queue {
+                self.below_sym_bits.insert(self.tree.fn_sym_id[b as usize] as usize);
+            }
+            self.reach.with_reach_bits(root_sym, |rbits| self.waiting.waiting_in_union(rbits, &self.below_sym_bits))
+        };
         if (fs.total_s - waiting.min(fs.total_s)) / fs.total_s - loading < MIN_CPU_PART {
             return None;
         }
-        let below = self.tree.below(f);
-        let below_set: HashSet<u32> = below.iter().copied().collect();
-        let in_region = |owner: &u32| below_set.contains(owner);
-        let foreign_s: f64 =
-            self.foreign_any.iter().filter(|((o, ()), _)| in_region(o)).map(|(_, s)| *s).sum::<f64>().min(fs.total_s);
+
+        let mut foreign_s = 0.0_f64;
+        for &o in &self.below_queue {
+            if let Some(&s) = self.summary.foreign_any.get(o as usize) {
+                foreign_s += s;
+            }
+        }
+        let foreign_s = foreign_s.min(fs.total_s);
         if foreign_s >= LIBRARY_PART * fs.total_s {
             return None;
         }
-        let mut per_bucket: BTreeMap<&str, f64> = BTreeMap::new();
-        for ((owner, key), s) in &self.foreign {
-            if in_region(owner) {
-                *per_bucket.entry(key.as_str()).or_default() += s;
+        self.per_bucket.clear();
+        for &o in &self.below_queue {
+            if let Some(list) = self.summary.foreign.get(o as usize) {
+                for &(key, s) in list {
+                    if let Some(slot) = self.per_bucket.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 += s;
+                    } else {
+                        self.per_bucket.push((key, s));
+                    }
+                }
             }
         }
-        let top_foreign =
-            per_bucket.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, s)| (name.to_string(), s));
-        Some(Region { root: f, members, below, waiting_s: waiting, foreign_s, top_foreign, entry: false })
+        let top_foreign = self
+            .per_bucket
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(name, s)| (name.label(), s));
+        if self.waiting.sym_bits.words().is_empty() {
+            self.below_sym_bits.words_mut().clear();
+        }
+        for &b in &self.below_queue {
+            self.below_sym_bits.insert(self.tree.fn_sym_id[b as usize] as usize);
+        }
+        Some(Region {
+            root: f,
+            root_sym,
+            extra_members: self.below_sym_bits.clone(),
+            below: self.below_queue.clone(),
+            waiting_s: waiting,
+            foreign_s,
+            top_foreign,
+            entry: false,
+        })
     }
 
     fn explore(&mut self, f: u32) {
-        if !self.seen.insert(f) {
+        if self.seen[f as usize] {
             return;
         }
+        self.seen[f as usize] = true;
         let p = self.input.profile;
         let fs = &p.functions[f as usize];
         let sh = p.share(fs.total_s);
         if sh < MIN_REGION_SHARE {
             return;
         }
-        let kids = self.tree.children.get(&f).cloned().unwrap_or_default();
-        let has_dominant_child = kids.first().is_some_and(|(_, t)| *t >= DOMINANT_CHILD * fs.total_s);
-        let entry =
-            !self.tree.has_parent.contains(&f) && self.input.graph.callers(&fs.symbol.id()).is_empty() && sh >= 0.5;
+        let has_dominant_child =
+            self.tree.children[f as usize].first().is_some_and(|(_, t)| *t >= DOMINANT_CHILD * fs.total_s);
+        let entry = !self.tree.has_parent[f as usize]
+            && !self.reach.graph().has_callers_parts(&fs.symbol.file, &fs.symbol.name)
+            && sh >= 0.5;
         if entry || sh >= WRAPPER_SHARE {
             // A wrapper is never the region just for calling everything: look inside, dominant child
             // first. Only a wrapper that does real work of its own, with no child holding the time,
@@ -313,9 +401,11 @@ impl Walk<'_, '_> {
             // A function that only runs its steps one after the other holds no loop a fix has to
             // preserve: the steps are the regions, unless none of them holds enough by itself.
             let before = self.regions.len();
-            if self.only_sequences(f, &kids) {
-                for (c, _) in &kids {
-                    self.explore(*c);
+            let n_kids = self.tree.children[f as usize].len();
+            if self.only_sequences(f) {
+                for idx in 0..n_kids {
+                    let c = self.tree.children[f as usize][idx].0;
+                    self.explore(c);
                 }
             }
             if self.regions.len() == before {
@@ -323,33 +413,47 @@ impl Walk<'_, '_> {
             }
             return;
         }
-        for (c, _) in kids {
+        let n_kids = self.tree.children[f as usize].len();
+        for idx in 0..n_kids {
+            let c = self.tree.children[f as usize][idx].0;
             self.explore(c);
         }
     }
 
     /// Whether `f` does next to nothing itself and calls each step that takes time outside any loop.
-    fn only_sequences(&self, f: u32, kids: &[(u32, f64)]) -> bool {
+    fn only_sequences(&self, f: u32) -> bool {
         let p = self.input.profile;
+        let kids = &self.tree.children[f as usize];
         let fs = &p.functions[f as usize];
-        let Some((_, symbol)) = self.input.graph.find(&fs.symbol.id()) else { return false };
-        let last = |name: &str| name.rsplit(['.', ':']).next().unwrap_or(name).to_owned();
-        let calls = |child: &SymbolRef, s: &CallSite| {
-            s.resolved.as_deref().map_or_else(|| last(&s.callee) == last(&child.name), |id| id == child.id())
+        let Some((_, symbol)) = self.reach.graph().find_parts(&fs.symbol.file, &fs.symbol.name) else {
+            return false;
+        };
+        fn last(name: &str) -> &str {
+            name.rsplit(['.', ':']).next().unwrap_or(name)
+        }
+        let calls = |child: &SymbolRef, s: &CallSite| match s.resolved.as_deref() {
+            Some(id) => id.split_once("::").is_some_and(|(file, name)| file == child.file && name == child.name),
+            None => last(&s.callee) == last(&child.name),
         };
         // A decorator or a dispatcher calls whatever it was given, under a name of its own. With no call
         // in a loop it only passes the time on, to however many functions there are.
         let passes_on = symbol.calls.iter().all(|s| s.loop_depth == 0);
         let named = |c: u32| symbol.calls.iter().any(|s| calls(&p.functions[c as usize].symbol, s));
         let dispatches = passes_on && kids.iter().any(|(c, _)| !named(*c));
-        let steps: Vec<_> = kids.iter().filter(|(_, t)| dispatches || p.share(*t) >= MIN_REGION_SHARE).collect();
-        let covered: f64 = steps.iter().map(|(_, t)| t).sum();
+        let mut steps: Vec<(u32, f64)> = Vec::new();
+        let mut covered = 0.0_f64;
+        for &(c, t) in kids {
+            if dispatches || p.share(t) >= MIN_REGION_SHARE {
+                steps.push((c, t));
+                covered += t;
+            }
+        }
         if covered < DOMINANT_CHILD * fs.total_s {
             return false;
         }
-        steps.iter().all(|(c, seconds)| {
+        steps.into_iter().all(|(c, seconds)| {
             // A helper that others call too stays part of each caller's region.
-            let step = &p.functions[*c as usize];
+            let step = &p.functions[c as usize];
             if step.total_s > 1.05 * seconds {
                 return false;
             }
@@ -357,6 +461,82 @@ impl Walk<'_, '_> {
             let mut sites = symbol.calls.iter().filter(|s| calls(child, s)).peekable();
             (dispatches || sites.peek().is_some()) && sites.all(|s| s.loop_depth == 0)
         })
+    }
+}
+
+impl HotCompute {
+    pub(crate) fn detect_with<'a>(
+        &self,
+        input: &'a DetectInput<'a>,
+        reach: &Reach<'a>,
+        summary: &'a StackSummary<'a>,
+        locked: &[(String, f64)],
+    ) -> Vec<Finding> {
+        let p = input.profile;
+        let tree = Tree::build(p, reach);
+        let waiting = WaitingIndex::build(p, reach, locked);
+        let mut walk = Walk {
+            input,
+            reach,
+            tree,
+            waiting,
+            summary,
+            seen: vec![false; p.functions.len()],
+            below_stamp: vec![0; p.functions.len()],
+            below_gen: 0,
+            below_queue: Vec::with_capacity(32),
+            below_sym_bits: BitSet::default(),
+            per_bucket: Vec::with_capacity(8),
+            regions: Vec::new(),
+        };
+        let by_total = |a: &u32, b: &u32| p.functions[*b as usize].total_s.total_cmp(&p.functions[*a as usize].total_s);
+        let mut roots: Vec<u32> = (0..p.functions.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .filter(|i| p.functions[*i as usize].origin == Origin::Project && !walk.tree.has_parent[*i as usize])
+            .collect();
+        roots.sort_by(by_total);
+        for r in roots {
+            walk.explore(r);
+        }
+        // Functions only reachable through a cycle (mutual recursion) have no root above them.
+        // Anything inside a region already found stays inside it: the walk stopped there on purpose.
+        let mut rest: Vec<u32> = (0..p.functions.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .filter(|i| {
+                let f = &p.functions[*i as usize];
+                f.origin == Origin::Project && !walk.seen[*i as usize] && p.share(f.total_s) >= MIN_REGION_SHARE
+            })
+            .filter(|i| {
+                let sid = walk.tree.fn_sym_id[*i as usize] as usize;
+                !walk.regions.iter().any(|r| r.contains(walk.reach, sid))
+            })
+            .collect();
+        rest.sort_by(by_total);
+        for r in rest {
+            walk.explore(r);
+        }
+        let regions = std::mem::take(&mut walk.regions);
+        let total = |r: &Region| p.functions[r.root as usize].total_s;
+        // A region whose root sits inside another region is part of that one. Two regions that
+        // contain each other (mutual recursion) are one: the bigger stays.
+        let kept: Vec<&Region> = regions
+            .iter()
+            .enumerate()
+            .filter(|(at, r)| {
+                let sid = walk.tree.fn_sym_id[r.root as usize] as usize;
+                !regions.iter().enumerate().any(|(other_at, k)| {
+                    k.root != r.root
+                        && k.contains(reach, sid)
+                        && (!r.contains(reach, walk.tree.fn_sym_id[k.root as usize] as usize)
+                            || total(k) > total(r)
+                            || (total(k) == total(r) && other_at < *at))
+                })
+            })
+            .map(|(_, r)| r)
+            .collect();
+        let mut out: Vec<Finding> = kept.into_iter().filter_map(|r| build(input, reach, r)).collect();
+        out.sort_by(|a, b| b.share.total_cmp(&a.share).then_with(|| a.id.cmp(&b.id)));
+        out
     }
 }
 
@@ -469,61 +649,14 @@ impl Detector for HotCompute {
     }
 
     fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
-        let p = input.profile;
+        if input.profile.functions.is_empty() {
+            return Vec::new();
+        }
         let reach = Reach::new(input.graph);
-        let mut walk = Walk {
-            input,
-            reach: &reach,
-            tree: Tree::build(p),
-            loading: loading(p),
-            locked: crate::waiting::lock_seconds(input).into_iter().map(|(id, (s, _))| (id, s)).collect(),
-            foreign: below_project(p, bucket, false),
-            foreign_any: below_project(p, |fs| bucket(fs).map(|_| ()), true),
-            seen: HashSet::new(),
-            regions: Vec::new(),
-        };
-        let by_total = |a: &u32, b: &u32| p.functions[*b as usize].total_s.total_cmp(&p.functions[*a as usize].total_s);
-        let mut roots: Vec<u32> = (0..p.functions.len())
-            .filter_map(|i| u32::try_from(i).ok())
-            .filter(|i| p.functions[*i as usize].origin == Origin::Project && !walk.tree.has_parent.contains(i))
-            .collect();
-        roots.sort_by(by_total);
-        for r in roots {
-            walk.explore(r);
-        }
-        // Functions only reachable through a cycle (mutual recursion) have no root above them.
-        // Anything inside a region already found stays inside it: the walk stopped there on purpose.
-        let mut rest: Vec<u32> = (0..p.functions.len())
-            .filter_map(|i| u32::try_from(i).ok())
-            .filter(|i| p.functions[*i as usize].origin == Origin::Project && !walk.seen.contains(i))
-            .filter(|i| !walk.regions.iter().any(|r| r.members.contains(&walk.tree.id_of[*i as usize])))
-            .collect();
-        rest.sort_by(by_total);
-        for r in rest {
-            walk.explore(r);
-        }
-        let regions = std::mem::take(&mut walk.regions);
-        let total = |r: &Region| p.functions[r.root as usize].total_s;
-        // A region whose root sits inside another region is part of that one. Two regions that
-        // contain each other (mutual recursion) are one: the bigger stays.
-        let kept: Vec<&Region> = regions
-            .iter()
-            .enumerate()
-            .filter(|(at, r)| {
-                let id = &walk.tree.id_of[r.root as usize];
-                !regions.iter().enumerate().any(|(other_at, k)| {
-                    k.root != r.root
-                        && k.members.contains(id)
-                        && (!r.members.contains(&walk.tree.id_of[k.root as usize])
-                            || total(k) > total(r)
-                            || (total(k) == total(r) && other_at < *at))
-                })
-            })
-            .map(|(_, r)| r)
-            .collect();
-        let mut out: Vec<Finding> = kept.into_iter().filter_map(|r| build(input, &reach, r)).collect();
-        out.sort_by(|a, b| b.share.total_cmp(&a.share).then_with(|| a.id.cmp(&b.id)));
-        out
+        let summary = StackSummary::build(input.profile, StackNeeds::HOT_COMPUTE);
+        let locked: Vec<(String, f64)> =
+            crate::waiting::lock_seconds_with(input, reach.graph()).into_iter().map(|(id, (s, _))| (id, s)).collect();
+        self.detect_with(input, &reach, &summary, &locked)
     }
 }
 
@@ -569,8 +702,12 @@ fn port_estimate(
 fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<Finding> {
     let p = input.profile;
     let root = &p.functions[region.root as usize];
-    let id = root.symbol.id();
-    let target = with_line(input.graph, &root.symbol);
+    let (root_file, root_sym) = reach.graph().find_parts(&root.symbol.file, &root.symbol.name).unzip();
+    let target = match (root_file, root_sym) {
+        (Some(file), Some(sym)) => SymbolRef::new(&file.path, &sym.name, sym.line),
+        _ => root.symbol.clone(),
+    };
+    let id = format!("{}::{}", root.symbol.file, root.symbol.name);
     let cpu_s = (root.total_s - region.waiting_s).max(0.0);
     let sh = share(input, cpu_s);
     let total_sh = share(input, root.total_s);
@@ -594,7 +731,7 @@ fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<
     let mut holders: Vec<&str> = Vec::new();
     for (i, self_s) in &hot {
         let f = &p.functions[*i as usize];
-        if let Some((file, sym)) = input.graph.find(&f.symbol.id()) {
+        if let Some((file, sym)) = reach.graph().find_parts(&f.symbol.file, &f.symbol.name) {
             for s in sym.smells.iter().filter(|s| ALGORITHMIC.contains(&s.kind)) {
                 let spent = at_line(f, sym, s.kind, s.line);
                 if spent.is_some_and(|spent| spent < HOT_SELF * root.total_s) {

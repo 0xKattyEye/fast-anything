@@ -1,6 +1,6 @@
 //! `repeated-call`: a pure project function called many times with the same arguments.
 
-use crate::ctx::{ev, finish, make_id, num, pct, secs, share, with_line};
+use crate::ctx::{ev, finish, make_id, num, pct, secs, share};
 use crate::reach::Reach;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
 use fa_core::profile::Origin;
@@ -22,39 +22,35 @@ fn unhashable(hint: &str) -> bool {
     let h = hint.trim();
     ["list", "dict", "set", "List", "Dict", "Set", "bytearray"]
         .iter()
-        .any(|k| h == *k || h.starts_with(&format!("{k}[")))
+        .any(|k| h.strip_prefix(k).is_some_and(|rest| rest.is_empty() || rest.starts_with('[')))
 }
 
-impl Detector for RepeatedCall {
-    fn id(&self) -> &'static str {
-        "repeated-call"
-    }
-
-    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
-        let reach = Reach::new(input.graph);
+impl RepeatedCall {
+    pub(crate) fn detect_with(&self, input: &DetectInput<'_>, reach: &Reach<'_>) -> Vec<Finding> {
         let mut out = Vec::new();
+        let mut reads_global = Vec::new();
         for f in input.profile.functions.iter().filter(|f| f.origin == Origin::Project) {
             let (Some(calls), Some(distinct)) = (f.calls, f.distinct_args) else { continue };
             let sh = share(input, f.total_s);
             if calls < MIN_CALLS || distinct.max(1) * REPEAT_FACTOR > calls || sh < crate::MIN_SHARE {
                 continue;
             }
-            let id = f.symbol.id();
-            let Some((file, sym)) = input.graph.find(&id) else { continue };
-            let deep = reach.deep_effects(&id);
-            if !deep.is_pure() {
+            let Some((file, sym)) = reach.graph().find_parts(&f.symbol.file, &f.symbol.name) else { continue };
+            let sym_id = reach.intern_parts(&f.symbol.file, &f.symbol.name);
+            if !reach.deep_reads_global_if_pure(sym_id, &mut reads_global) {
                 continue;
             }
+            let id = format!("{}::{}", file.path, sym.name);
             let distinct = distinct.max(1);
             let mut blockers = Vec::new();
             if !sym.effects.reads_self.is_empty() {
                 blockers
                     .push(format!("reads {}: a cache must also key on that state", sym.effects.reads_self.join(", ")));
             }
-            if !deep.reads_global.is_empty() {
+            if !reads_global.is_empty() {
                 blockers.push(format!(
                     "reads shared state ({}): a cache must be cleared when it changes",
-                    deep.reads_global.join(", ")
+                    reads_global.join(", ")
                 ));
             }
             for p in &sym.params {
@@ -84,7 +80,7 @@ impl Detector for RepeatedCall {
                      Measure hits, elapsed time and retained memory with a bounded cache."
                 ),
                 workload: input.profile.workload.clone(),
-                targets: vec![with_line(input.graph, &f.symbol)],
+                targets: vec![fa_core::SymbolRef::new(&file.path, &sym.name, sym.line)],
                 locations: vec![crate::ctx::place(
                     &file.path,
                     sym.line,
@@ -107,6 +103,20 @@ impl Detector for RepeatedCall {
             }));
         }
         out
+    }
+}
+
+impl Detector for RepeatedCall {
+    fn id(&self) -> &'static str {
+        "repeated-call"
+    }
+
+    fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
+        if input.profile.functions.is_empty() || input.graph.files.is_empty() {
+            return Vec::new();
+        }
+        let reach = Reach::new(input.graph);
+        self.detect_with(input, &reach)
     }
 }
 
