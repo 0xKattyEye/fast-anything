@@ -1099,4 +1099,17 @@ mod tests {
         assert!(near(times["main.main"].total, 0.04));
         assert_eq!(outside_notes(&times, 0.1), ["lint.findProject spends 100% of its time in os.Stat"]);
     }
+
+    #[test]
+    fn spent_deduplicates_recursive_first_frame_after_deep_stack_spill() {
+        let deep_names: Vec<String> = (0..20).map(|i| format!("main.deep{i}")).collect();
+        let mut known_set: HashSet<&str> = deep_names.iter().map(String::as_str).collect();
+        known_set.insert("main.rec");
+        let deep_stack: Vec<Frame> = deep_names.iter().enumerate().map(|(i, n)| (n.clone(), (i + 1) as u32)).collect();
+        let recursive_stack: Vec<Frame> = vec![("main.rec".to_owned(), 10), ("main.rec".to_owned(), 20)];
+        let stacks = vec![(1.0, deep_stack), (1.0, recursive_stack)];
+        let times = spent(&stacks, &known_set);
+        assert!((times["main.rec"].total - 1.0).abs() < 1e-9, "got {:?}", times["main.rec"]);
+        assert!((times["main.rec"].own - 1.0).abs() < 1e-9, "got {:?}", times["main.rec"]);
+    }
 }

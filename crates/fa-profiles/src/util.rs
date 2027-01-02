@@ -98,7 +98,7 @@ impl<T: Copy + Eq + Hash> SmallSeen<T> {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.spill.as_ref().map_or(self.len == 0, FastSet::is_empty)
     }
 
     #[inline]
@@ -111,13 +111,13 @@ impl<T: Copy + Eq + Hash> SmallSeen<T> {
 
     #[inline]
     pub fn insert(&mut self, value: T) -> bool {
+        if let Some(spill) = &mut self.spill {
+            return spill.insert(value);
+        }
         if self.len == 0 {
             self.inline[0] = Some(value);
             self.len = 1;
             return true;
-        }
-        if let Some(spill) = &mut self.spill {
-            return spill.insert(value);
         }
         for slot in &self.inline[..self.len] {
             if *slot == Some(value) {
@@ -341,5 +341,48 @@ mod tests {
         assert!(!stopped);
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("out"), "{:?}", out.stdout);
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("err"), "{:?}", out.stderr);
+    }
+
+    #[test]
+    fn small_seen_remains_exact_after_spill_and_clear_reuse() {
+        const NAMES: [&str; 24] = [
+            "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+            "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23",
+        ];
+        let mut seen = SmallSeen::<&str>::new();
+        assert!(seen.is_empty());
+        for (i, &name) in NAMES[..20].iter().enumerate() {
+            assert!(seen.insert(name), "first insert {i}");
+            assert!(!seen.is_empty());
+        }
+        seen.clear();
+        assert!(seen.is_empty());
+
+        assert!(seen.insert("first"));
+        assert!(!seen.is_empty());
+        assert!(!seen.insert("first"), "duplicate first frame after spill+clear must be rejected");
+        assert!(!seen.is_empty());
+
+        seen.clear();
+        assert!(seen.is_empty());
+        assert!(seen.insert("other"));
+        assert!(!seen.is_empty());
+        assert!(!seen.insert("other"));
+
+        // Multiple spill -> clear -> recursive cycles.
+        for round in 0..3 {
+            seen.clear();
+            assert!(seen.is_empty());
+            for &name in &NAMES[..20 + round] {
+                assert!(seen.insert(name));
+                assert!(!seen.is_empty());
+            }
+            seen.clear();
+            assert!(seen.is_empty());
+            let rec = NAMES[20 + round];
+            assert!(seen.insert(rec));
+            assert!(!seen.is_empty());
+            assert!(!seen.insert(rec), "round {round}: recursive frame after spill+clear must not reinsert");
+        }
     }
 }
